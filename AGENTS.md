@@ -55,8 +55,8 @@ Tauri 2.0 desktop app for translating Japanese web novels into Korean. The React
 | Provider type | Client | Notes |
 |---|---|---|
 | `gemini` | `GeminiClient` | Google GenAI request and SSE format |
-| `openrouter` | `OpenRouterClient::new()` | OpenRouter endpoint and OpenAI Chat format |
-| `anthropic`, `openai`, `custom` | `OpenRouterClient::new_with_base_url()` | OpenAI-compatible base URL |
+| `openrouter` | `OpenAICompatibleClient::new_openrouter()` | OpenRouter endpoint and OpenAI Chat format |
+| `anthropic`, `openai`, `custom` | `OpenAICompatibleClient::new_with_base_url()` | OpenAI-compatible base URL |
 | `openai-oauth` | `CodexClient` | OAuth tokens refreshed through `openai_oauth` |
 
 ### Translation invariants
@@ -68,13 +68,12 @@ Tauri 2.0 desktop app for translating Japanese web novels into Korean. The React
 
 ## Working Rules
 
-- Use `import type` for TypeScript type-only imports.
 - Keep tab navigation on `uiStore.currentTab`; do not introduce router-based tab switching.
 - Keep frontend code focused on rendering, local interaction, and invoking backend commands.
 - Put backend business logic in `src-tauri/src/services/`.
 - Return `Result<T, String>` from Tauri commands.
 - Use the existing `OnceLock` DB pool and `AtomicBool` control flags instead of introducing a new shared-state pattern.
-- Use `@tauri-apps/plugin-dialog` for dialogs instead of browser `confirm()`, `alert()`, or `prompt()`.
+- Use `@tauri-apps/plugin-dialog` for dialogs (browser `alert`/`confirm`/`prompt` are blocked by ESLint `no-alert`).
 
 ## Safety Boundaries
 
@@ -101,13 +100,15 @@ Tauri 2.0 desktop app for translating Japanese web novels into Korean. The React
 
 - For code changes, run the relevant checks before closing the task:
   ```bash
-  pnpm run lint
-  pnpm run build
+  pnpm lint
+  pnpm tsc --noEmit
+  pnpm test
+  node --test scripts/render-homebrew-cask.test.mjs
+  pnpm build
   cd src-tauri && cargo test
-  cd src-tauri && cargo clippy -- -D warnings
+  cd src-tauri && cargo clippy --all-targets -- -D warnings
   ```
 - For docs-only changes, state that runtime verification was skipped because application behavior did not change.
-- `.github/workflows/ci.yml` runs on `push` only for `main` and on `pull_request` only for PRs whose base branch is `main`. While a stacked PR targets another feature branch, a push to the stacked PR's head branch starts no CI. When the lower PR merges and its head branch is deleted, GitHub retargets the stacked PR to `main`. The retarget is an `edited` event, which the default `pull_request` types do not include, so it starts no CI (observed on PR #138). To get CI, push a new commit to the stacked PR's head branch after the retarget, for example a merge of `origin/main`. That push is a `synchronize` event. No force-push is needed.
 
 ## After Code Changes
 
