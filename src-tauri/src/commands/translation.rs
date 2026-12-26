@@ -5,7 +5,7 @@ use tauri::AppHandle;
 use crate::commands::series::reset_translation_control_flags;
 use crate::models::translation::TranslationResult;
 use crate::services::chapter_persistence::{
-    extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
+    chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
 };
 use crate::services::translator::{StreamingTranslationRequest, TranslatorService};
 
@@ -39,12 +39,12 @@ pub struct TranslateParagraphsStreamingRequest {
 }
 
 fn canonical_translation_input(chapter: &PersistedChapter, has_subtitle: bool) -> Vec<String> {
-    let mut paragraphs = vec![chapter.title.clone().unwrap_or_default()];
-    if has_subtitle {
-        paragraphs.push(chapter.subtitle.clone().unwrap_or_default());
-    }
-    paragraphs.extend(extract_chapter_paragraphs(&chapter.original_content));
-    paragraphs
+    chapter_translation_texts(
+        chapter.title.as_deref().unwrap_or_default(),
+        chapter.subtitle.as_deref().unwrap_or_default(),
+        has_subtitle,
+        extract_chapter_paragraphs(&chapter.original_content),
+    )
 }
 
 fn validate_indexed_paragraphs(

@@ -112,6 +112,24 @@ pub fn chapter_content_hash(
     hex::encode(hasher.finalize())
 }
 
+/// The whole-chapter translation input: title, the subtitle when `has_subtitle`, then the
+/// body. Every flow that translates a whole chapter must send the same shape, because
+/// `has_subtitle` is part of the translation cache fingerprint.
+pub fn chapter_translation_texts(
+    title: &str,
+    subtitle: &str,
+    has_subtitle: bool,
+    body: Vec<String>,
+) -> Vec<String> {
+    let mut texts = Vec::with_capacity(body.len() + 2);
+    texts.push(title.to_string());
+    if has_subtitle {
+        texts.push(subtitle.to_string());
+    }
+    texts.extend(body);
+    texts
+}
+
 pub fn extract_chapter_paragraphs(html: &str) -> Vec<String> {
     let document = Html::parse_fragment(html);
     let p_selector = Selector::parse("p").expect("static paragraph selector");
@@ -568,6 +586,21 @@ async fn delete_completion_marker(
 mod tests {
     use super::*;
     use sqlx::{sqlite::SqlitePoolOptions, Pool, Sqlite};
+
+    #[test]
+    fn chapter_translation_texts_adds_a_subtitle_entry_only_when_requested() {
+        // has_subtitle is part of the cache fingerprint, so every flow must build
+        // the same entries for the same chapter.
+        let body = vec!["本文1".to_string(), "本文2".to_string()];
+        assert_eq!(
+            chapter_translation_texts("題", "副題", true, body.clone()),
+            vec!["題", "副題", "本文1", "本文2"]
+        );
+        assert_eq!(
+            chapter_translation_texts("題", "", false, body),
+            vec!["題", "本文1", "本文2"]
+        );
+    }
 
     #[test]
     fn chapter_content_hash_is_stable_lowercase_hex() {
