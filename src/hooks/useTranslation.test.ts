@@ -5,6 +5,7 @@ import { useTranslation } from './useTranslation';
 import { useSeriesStore } from '../stores/seriesStore';
 import { useTranslationStore } from '../stores/translationStore';
 import { useUpdateStore } from '../stores/updateStore';
+import { useUIStore } from '../stores/uiStore';
 import type { TranslationProgress } from '../types';
 import {
   applyTranslationChunkToReviewContent,
@@ -160,6 +161,250 @@ describe('useTranslation interactive flow', () => {
     expect(batchProgressWhenInteractive).toBeNull();
     expect(useSeriesStore.getState().batchProgress).toBeNull();
     expect(useTranslationStore.getState().isTranslating).toBe(true);
+  });
+});
+
+describe('next chapter prefetch', () => {
+  const chapterUrl = 'https://ncode.syosetu.com/n1234/2/';
+  const nextUrl = 'https://ncode.syosetu.com/n1234/3/';
+  const defaultInvoke = invokeMock.getMockImplementation();
+  const defaultListen = listenMock.getMockImplementation();
+  type Listener = (event: { payload: unknown }) => void | Promise<void>;
+  let listeners: Map<string, Listener>;
+  let autoDictionaryEnabled: boolean;
+  let prefetchResult: () => Promise<boolean>;
+
+  const prefetchCalls = () =>
+    invokeMock.mock.calls.filter(([command]) => command === 'prefetch_chapter_translation');
+
+  const startChapter = async (chapterNextUrl: string | null) => {
+    const invokeImplementation = async (command: string) => {
+      if (command === 'parse_chapter') {
+        return {
+          site: 'syosetu',
+          novel_id: 'n1234',
+          chapter_number: 2,
+          content_hash: 'content-hash-2',
+          title: '第2話',
+          subtitle: '',
+          paragraphs: ['本文'],
+          prev_url: null,
+          next_url: chapterNextUrl,
+          novel_title: '작품',
+        };
+      }
+      if (command === 'get_chapter_list') return { chapters: [] };
+      if (command === 'get_completed_chapters') return [];
+      if (command === 'get_settings') {
+        return [{
+          key: 'auto_proper_noun_dictionary_enabled',
+          value: autoDictionaryEnabled ? 'true' : 'false',
+        }];
+      }
+      if (command === 'get_novel_character_dictionary') return [];
+      if (command === 'extract_character_dictionary_candidates') {
+        return [{ source_text: '太郎', reading: 'たろう', target_name: '타로' }];
+      }
+      if (command === 'prefetch_chapter_translation') return prefetchResult();
+      return null;
+    };
+    invokeMock.mockImplementation(invokeImplementation as typeof defaultInvoke & object);
+    const listenImplementation = async (event: string, handler: Listener) => {
+      listeners.set(event, handler);
+      return vi.fn();
+    };
+    listenMock.mockImplementation(listenImplementation as unknown as typeof defaultListen & object);
+
+    await act(async () => {
+      root.render(createElement(TranslationHarness));
+    });
+    await act(async () => {
+      await parseAndTranslate?.(chapterUrl);
+    });
+  };
+
+  const emit = async (event: string, payload: unknown) => {
+    await act(async () => {
+      await listeners.get(event)?.({ payload });
+    });
+  };
+
+  const complete = (success: boolean) =>
+    emit('translation-complete', {
+      success,
+      total: 2,
+      failed_count: success ? 0 : 1,
+      input_tokens: 0,
+      output_tokens: 0,
+    });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    parseAndTranslate = null;
+    listeners = new Map();
+    autoDictionaryEnabled = false;
+    prefetchResult = async () => true;
+    useUpdateStore.setState({ status: 'idle' });
+    useTranslationStore.getState().setChapterContent(null);
+    useTranslationStore.setState({ isTranslating: false });
+    useUIStore.setState({ toast: null });
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    if (defaultInvoke) invokeMock.mockImplementation(defaultInvoke);
+    if (defaultListen) listenMock.mockImplementation(defaultListen);
+    vi.clearAllMocks();
+  });
+
+  it('asks the backend to prefetch the next chapter once the current one is fully translated', async () => {
+    await startChapter(nextUrl);
+    expect(prefetchCalls()).toHaveLength(0);
+
+    await complete(true);
+
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+  });
+
+  it('does not prefetch after a failed or stopped translation', async () => {
+    // The reader has to retry this chapter first; translating ahead would spend tokens early.
+    await startChapter(nextUrl);
+
+    await complete(false);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch from the last chapter', async () => {
+    await startChapter(null);
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch while an app update is being installed', async () => {
+    await startChapter(nextUrl);
+    useUpdateStore.setState({ status: 'installing' });
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('keeps a failed prefetch out of the error toast', async () => {
+    // The chapter on screen is fine; a background failure must not interrupt reading.
+    prefetchResult = async () => {
+      throw new Error('provider down');
+    };
+    await startChapter(nextUrl);
+
+    await complete(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(prefetchCalls()).toHaveLength(1);
+    expect(useUIStore.getState().toast?.type).not.toBe('error');
+  });
+
+  it('waits for a pending dictionary review, because saving it invalidates the translation', async () => {
+    autoDictionaryEnabled = true;
+    await startChapter(nextUrl);
+    await emit('translation-chunk', { paragraph_id: 'title', text: '제2화', is_complete: true });
+
+    await complete(true);
+
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).not.toBeNull();
+    expect(prefetchCalls()).toHaveLength(0);
+
+    await act(async () => {
+      useTranslationStore.getState().setPendingCharacterDictionaryReview(null);
+    });
+
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+  });
+
+  it('drops the deferred prefetch when the reader left the chapter during the review', async () => {
+    autoDictionaryEnabled = true;
+    await startChapter(nextUrl);
+    await emit('translation-chunk', { paragraph_id: 'title', text: '제2화', is_complete: true });
+    await complete(true);
+
+    // Opening another chapter replaces the content and clears the pending review.
+    await act(async () => {
+      useTranslationStore.getState().setChapterContent(null);
+    });
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('drops the deferred prefetch when the same chapter is loaded again during the review', async () => {
+    // The new load starts its own translation, which schedules its own prefetch when it
+    // completes. The old one would fire early, and then the chapter would prefetch twice.
+    autoDictionaryEnabled = true;
+    await startChapter(nextUrl);
+    await emit('translation-chunk', { paragraph_id: 'title', text: '제2화', is_complete: true });
+    await complete(true);
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).not.toBeNull();
+
+    await act(async () => {
+      useTranslationStore.getState().setChapterContent({
+        site: 'syosetu',
+        novel_id: 'n1234',
+        chapter_number: 2,
+        content_hash: 'content-hash-2',
+        title: '第2話',
+        subtitle: '',
+        paragraphs: [],
+        prev_url: null,
+        next_url: nextUrl,
+        source_url: chapterUrl,
+      });
+    });
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch when the reader left the chapter before its translation finished', async () => {
+    // The next chapter of a chapter nobody is reading would be translated for nothing.
+    await startChapter(nextUrl);
+    await act(async () => {
+      useTranslationStore.getState().setChapterContent(null);
+    });
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('waits for a review that an earlier chapter left pending', async () => {
+    // Candidate extraction for the previous chapter can finish after this one opened.
+    await startChapter(nextUrl);
+    await act(async () => {
+      useTranslationStore.getState().setPendingCharacterDictionaryReview({
+        site: 'syosetu',
+        novel_id: 'n1234',
+        chapter_number: 1,
+        entries: [{ source_text: '太郎', reading: 'たろう', target_name: '타로' }],
+      });
+    });
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+
+    await act(async () => {
+      useTranslationStore.getState().setPendingCharacterDictionaryReview(null);
+    });
+
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
   });
 });
 

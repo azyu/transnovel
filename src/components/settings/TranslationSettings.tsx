@@ -12,6 +12,7 @@ export const TranslationSettings: React.FC = () => {
   const [translationNote, setTranslationNote] = useState('');
   const [substitutions, setSubstitutions] = useState('');
   const [autoProperNounDictionaryEnabled, setAutoProperNounDictionaryEnabled] = useState(true);
+  const [prefetchNextChapterEnabled, setPrefetchNextChapterEnabled] = useState(false);
   const systemPromptId = useId();
   const translationNoteId = useId();
   const substitutionsId = useId();
@@ -39,6 +40,9 @@ export const TranslationSettings: React.FC = () => {
             ? autoProperNounDictionarySetting.value !== 'false'
             : true,
         );
+        setPrefetchNextChapterEnabled(
+          settings.find(s => s.key === 'prefetch_next_chapter_enabled')?.value === 'true',
+        );
 
         setIsLoaded(true);
       } catch (error) {
@@ -63,6 +67,10 @@ export const TranslationSettings: React.FC = () => {
             key: 'auto_proper_noun_dictionary_enabled',
             value: autoProperNounDictionaryEnabled ? 'true' : 'false',
           }),
+          invoke('set_setting', {
+            key: 'prefetch_next_chapter_enabled',
+            value: prefetchNextChapterEnabled ? 'true' : 'false',
+          }),
         ]);
       } catch (error) {
         console.error('Failed to save settings:', error);
@@ -74,7 +82,7 @@ export const TranslationSettings: React.FC = () => {
       pendingSaveRef.current = null;
     }, 500);
     return () => clearTimeout(t);
-  }, [systemPrompt, translationNote, substitutions, autoProperNounDictionaryEnabled, isLoaded]);
+  }, [systemPrompt, translationNote, substitutions, autoProperNounDictionaryEnabled, prefetchNextChapterEnabled, isLoaded]);
   useEffect(() => {
     return () => { pendingSaveRef.current?.(); };
   }, []);
@@ -138,6 +146,19 @@ export const TranslationSettings: React.FC = () => {
             />
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
               {translationMessages.autoProperNounToggleDescription}
+            </p>
+          </div>
+        </div>
+
+        <div className={`border-t pt-4 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
+          <div className="space-y-2">
+            <Toggle
+              label={translationMessages.prefetchNextChapterToggleLabel}
+              checked={prefetchNextChapterEnabled}
+              onChange={setPrefetchNextChapterEnabled}
+            />
+            <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+              {translationMessages.prefetchNextChapterToggleDescription}
             </p>
           </div>
         </div>

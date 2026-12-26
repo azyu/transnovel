@@ -89,6 +89,9 @@ export const settingsMessages = {
     autoProperNounToggleLabel: '고유명사 자동 추출 및 후보 저장 제안',
     autoProperNounToggleDescription:
       '켜면 각 화 번역 완료 후 루비가 명시된 신규 고유명사 후보만 자동 추출해 검토 모달을 표시합니다. 끄면 수동으로만 사전을 관리합니다.',
+    prefetchNextChapterToggleLabel: '다음 화 미리 번역',
+    prefetchNextChapterToggleDescription:
+      '켜면 한 화의 번역이 끝난 뒤 읽는 동안 다음 화 하나를 백그라운드에서 번역해 둡니다. 다음 화로 넘어가면 바로 표시됩니다. 읽지 않더라도 다음 화 한 편의 API 비용이 발생합니다.',
     translationNoteLabel: '번역 노트',
     translationNotePlaceholder: `프롬프트에서 {{note}}에 삽입할 내용. 추가 지시 및 용어집을 작성
 예시:

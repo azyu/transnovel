@@ -38,6 +38,21 @@ export const markViewedChapter = async (
   });
 };
 
+/**
+ * Asks the backend to translate the next chapter in the background.
+ * Resolves to false when there is no next chapter or the prefetch setting is off.
+ */
+export const requestChapterPrefetch = async (
+  invokeFn: typeof invoke,
+  nextUrl: string | null | undefined,
+): Promise<boolean> => {
+  if (!nextUrl) {
+    return false;
+  }
+
+  return invokeFn<boolean>('prefetch_chapter_translation', { url: nextUrl });
+};
+
 const formatTokenCount = (count: number): string => {
   if (count >= 1000) {
     return `${(count / 1000).toFixed(1)}k`;
@@ -290,6 +305,40 @@ export const useTranslation = () => {
     showToast(`새 고유명사 후보 ${entries.length}개를 확인해주세요.`);
   }, [getCharacterDictionary, setPendingCharacterDictionaryReview, showToast]);
 
+  const refreshCompletedChapters = useCallback(async (site: string, novelId: string) => {
+    const completedChapters = await invoke<number[]>('get_completed_chapters', { site, novelId });
+    const currentChapterList = useSeriesStore.getState().chapterList;
+    if (currentChapterList.length > 0) {
+      setChapterList(currentChapterList.map((ch: Chapter) => ({
+        ...ch,
+        status: completedChapters.includes(ch.number) ? 'completed' as const : ch.status,
+      })));
+    }
+  }, [setChapterList]);
+
+  // Runs in the background and never raises an error toast: the chapter on screen is
+  // already complete, and the next one is translated normally if the prefetch fails.
+  const prefetchNextChapter = useCallback((site: string, novelId: string, nextUrl: string | null) => {
+    if (isUpdateInstallationActive(useUpdateStore.getState().status)) {
+      return;
+    }
+
+    void requestChapterPrefetch(invoke, nextUrl)
+      .then(async (prefetched) => {
+        if (!prefetched) {
+          return;
+        }
+        addDebugLog('info', `Next chapter prefetched: ${nextUrl}`);
+        const current = useTranslationStore.getState().chapter;
+        if (current?.site === site && current.novelId === novelId) {
+          await refreshCompletedChapters(site, novelId);
+        }
+      })
+      .catch((err) => {
+        addDebugLog('warn', `Next chapter prefetch failed: ${err}`);
+      });
+  }, [addDebugLog, refreshCompletedChapters]);
+
   const parseChapter = useCallback(async (url: string) => {
     setLoading(true);
     setError(null);
@@ -491,19 +540,9 @@ export const useTranslation = () => {
         }
         
         if (content.chapter_number > 0 && success) {
+          const completedChapter = useTranslationStore.getState().chapter;
           try {
-            const completedChapters = await invoke<number[]>('get_completed_chapters', {
-              site: content.site,
-              novelId: content.novel_id,
-            });
-            const currentChapterList = useSeriesStore.getState().chapterList;
-            if (currentChapterList.length > 0) {
-              const updatedChapters = currentChapterList.map((ch: Chapter) => ({
-                ...ch,
-                status: completedChapters.includes(ch.number) ? 'completed' as const : ch.status,
-              }));
-              setChapterList(updatedChapters);
-            }
+            await refreshCompletedChapters(content.site, content.novel_id);
           } catch (err) {
             addDebugLog('error', `Failed to refresh completed chapters: ${err}`);
           }
@@ -512,6 +551,30 @@ export const useTranslation = () => {
             await maybePrepareCharacterDictionaryReview(reviewContent);
           } catch (err) {
             addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
+          }
+
+          if (content.next_url && completedChapter?.sourceUrl === url) {
+            // Saving reviewed dictionary entries changes the translation context, which
+            // would throw away a prefetch started now, so wait until no review is open.
+            // Then prefetch only if this load of the chapter is still on screen. Loading
+            // any chapter, this one included, replaces the chapter object.
+            const prefetchWhenReviewIsClosed = (state: ReturnType<typeof useTranslationStore.getState>) => {
+              if (state.chapter !== completedChapter) {
+                return true;
+              }
+              if (state.pendingCharacterDictionaryReview !== null) {
+                return false;
+              }
+              prefetchNextChapter(content.site, content.novel_id, content.next_url);
+              return true;
+            };
+            if (!prefetchWhenReviewIsClosed(useTranslationStore.getState())) {
+              const unsubscribeReview = useTranslationStore.subscribe((state) => {
+                if (prefetchWhenReviewIsClosed(state)) {
+                  unsubscribeReview();
+                }
+              });
+            }
           }
         } else if (!success && content.chapter_number > 0) {
           addDebugLog('warn', `Chapter ${content.chapter_number} NOT marked as completed due to ${failed_count} failed translations`);
@@ -582,7 +645,7 @@ export const useTranslation = () => {
       setLoading(false);
       setIsTranslating(false);
     }
-  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, translationStatusMessages]);
+  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, prefetchNextChapter, translationStatusMessages]);
 
   const translateText = useCallback(async (site: string, novelId: string, text: string, note?: string) => {
     if (isUpdateInstallationActive(useUpdateStore.getState().status)) {
