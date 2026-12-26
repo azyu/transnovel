@@ -177,7 +177,7 @@ fn cached_translation_chunks(
         .collect()
 }
 
-fn build_translation_writes(
+pub(crate) fn build_translation_writes(
     paragraphs: &[String],
     results: &[String],
     has_subtitle: bool,
@@ -1214,6 +1214,12 @@ impl TranslatorService {
             translated: vec![],
             model_used: "gemini-2.0-flash".to_string(),
         })
+    }
+
+    /// False when `text` is blank after the substitution rules, so no translation of it
+    /// is ever requested.
+    pub(crate) fn has_translatable_text(&self, text: &str) -> bool {
+        !self.substitution.apply(text).trim().is_empty()
     }
 
     pub fn model_name(&self) -> &str {

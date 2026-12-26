@@ -2,8 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tauri::AppHandle;
 
-use crate::commands::series::reset_translation_control_flags;
+use crate::commands::series::{reset_translation_control_flags, should_stop_translation};
 use crate::models::translation::TranslationResult;
+use crate::services::background_translation::{
+    claim_chapter, is_prefetch_enabled, translate_chapter_in_background,
+};
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
 };
@@ -124,6 +127,7 @@ pub async fn translate_paragraphs_streaming(
 ) -> Result<TranslateParagraphsResult, String> {
     reset_translation_control_flags();
     let has_subtitle = request.has_subtitle.unwrap_or(true);
+    let mut chapter_claim = None;
     let canonical_result_length = if let Some(chapter_number) = request.chapter_number {
         let expected_content_hash = request
             .content_hash
@@ -141,6 +145,16 @@ pub async fn translate_paragraphs_streaming(
         } else if request.paragraphs != canonical {
             return Err("번역 원문이 저장된 챕터 원문과 일치하지 않습니다.".to_string());
         }
+        // A prefetch may be translating this chapter right now. Its result lands in
+        // the cache, so wait for it instead of paying for the same paragraphs twice.
+        // After a Stop the translator returns at once anyway.
+        chapter_claim = claim_chapter(
+            &request.site,
+            &request.novel_id,
+            chapter_number,
+            should_stop_translation,
+        )
+        .await;
         Some(canonical.len())
     } else {
         if request.content_hash.is_some() || request.original_indices.is_some() {
@@ -169,7 +183,19 @@ pub async fn translate_paragraphs_streaming(
             &app,
         )
         .await?;
+    drop(chapter_claim);
     Ok(TranslateParagraphsResult { translated })
+}
+
+/// Translates the chapter at `url` in the background so that opening it later is served
+/// from the cache. Returns `false` without doing anything when the prefetch toggle is off.
+#[tauri::command]
+pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
+    if !is_prefetch_enabled().await? {
+        return Ok(false);
+    }
+    translate_chapter_in_background(&url).await?;
+    Ok(true)
 }
 
 #[cfg(test)]

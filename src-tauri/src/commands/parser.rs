@@ -28,11 +28,11 @@ pub struct ParseChapterResult {
     pub novel_title: Option<String>,
 }
 
-struct PersistedParsedChapter {
-    parsed: ParsedUrl,
-    content: ChapterContent,
-    chapter_number: u32,
-    content_hash: String,
+pub(crate) struct PersistedParsedChapter {
+    pub(crate) parsed: ParsedUrl,
+    pub(crate) content: ChapterContent,
+    pub(crate) chapter_number: u32,
+    pub(crate) content_hash: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -80,7 +80,9 @@ pub async fn get_series_info(url: String) -> Result<SeriesInfo, String> {
     Ok(series_info)
 }
 
-async fn fetch_and_persist_chapter(url: &str) -> Result<PersistedParsedChapter, String> {
+pub(crate) async fn fetch_and_persist_chapter(
+    url: &str,
+) -> Result<PersistedParsedChapter, String> {
     let parsed = ParsedUrl::from_url(url).ok_or("지원하지 않는 URL 형식입니다.")?;
     let parser = get_parser_for_url(url).ok_or("지원하지 않는 사이트입니다.")?;
     let (actual_url, chapter_number) = if has_explicit_chapter_url(&parsed, url) {
