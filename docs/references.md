@@ -160,6 +160,7 @@ src-tauri/src/
 │   ├── chapter_persistence.rs # Transactional chapter/translation upserts and reads
 │   ├── gemini.rs       # GeminiClient: Google Generative AI API (REST + SSE streaming)
 │   ├── openai_compatible.rs   # OpenAICompatibleClient: OpenAI-compatible API (REST + SSE streaming)
+│   ├── background_translation.rs # Event-free whole-chapter translation (next-chapter prefetch), per-chapter claims
 │   ├── cache.rs        # SHA256 cache: get_cached_translations, cache_translations (batched tx)
 │   ├── paragraph.rs    # Semantic ID encoding (title/subtitle/p-N), HTML response parsing
 │   ├── substitution.rs # Regex-based pre/post text substitution
@@ -195,7 +196,8 @@ src-tauri/src/
 
 ### 4.2 Registered Tauri Commands
 ```
-commands::translation::  translate_chapter, translate_text, translate_paragraphs, translate_paragraphs_streaming
+commands::translation::  translate_chapter, translate_text, translate_paragraphs, translate_paragraphs_streaming,
+                         prefetch_chapter_translation
 commands::character_dictionary:: get_novel_character_dictionary, save_novel_character_dictionary, extract_character_dictionary_candidates
 commands::parser::       parse_url, parse_chapter, get_chapter_content, get_chapter_list, get_series_info
 commands::chapter_persistence:: get_persisted_chapter
@@ -310,7 +312,16 @@ pattern/replacement     # One rule per line
 - **Terminal outcome:** `batch-translation-complete` reports success, failure count, and stopped state instead of treating every exit as successful
 - **Limitation:** Kakuyomu batch is rejected because episode IDs do not provide a reliable sequential URL mapping
 
-### 4.10 Export
+### 4.10 Next-Chapter Prefetch
+- **Setting:** `prefetch_next_chapter_enabled` (off by default, because it spends provider usage without a user action)
+- **Trigger:** after an interactive chapter translation completes successfully, the frontend invokes `prefetch_chapter_translation` with the chapter's `next_url`. While a proper noun review is pending, the trigger waits until the review is closed, because saving the dictionary changes the translation context. The trigger is dropped when the reader has left the chapter.
+- **Work:** `background_translation::translate_chapter_in_background` fetches and persists the chapter, sends the translator the same input as the interactive flow (`title`, optional `subtitle`, body), and persists the result. It emits no frontend events and uses the non-streaming provider call.
+- **Reuse:** the interactive flow later reads every paragraph from the translation cache. The cache key includes `has_subtitle`, so the background input shape must stay identical to the interactive request. A changed model, prompt, note, or dictionary changes the key, so a chapter prefetched before such a change is translated again when it is opened.
+- **One translation per chapter:** the interactive command and the background work hold a per-chapter claim. A second request for the same chapter waits for the first. When Stop is pressed during an interactive wait, the wait ends and the background holder is asked to give up; it ends its provider request on that signal. Batch translation does not take the claim.
+- **Limits:** the chapter fetch is limited to 60 seconds and the provider call to 10 minutes; the source client and most provider clients set no timeout of their own.
+- **Failure:** a failed prefetch is written to the debug log only. The next chapter is then translated normally when it is opened.
+
+### 4.11 Export
 | Format | Implementation | Output |
 |--------|---------------|--------|
 | TxtSingle | `export_txt_single()` | Single `.txt` file with all chapters |
@@ -356,6 +367,7 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 | `substitutions` | string | `""` | Pre/post processing rules |
 | `auto_proper_noun_dictionary_enabled` | `"true"/"false"` | `"true"` | 각 화 번역 후 루비가 명시된 신규 고유명사 후보 자동 추출 및 검토 모달 표시 |
 | `use_streaming` | `"true"/"false"` | `"true"` | Enable SSE streaming |
+| `prefetch_next_chapter_enabled` | `"true"/"false"` | `"false"` | Translate the next chapter in the background after a chapter completes |
 | `model` | string | `gemini-2.0-flash` | Legacy default model |
 | `temperature` | string | `1.0` | Legacy default temperature |
 | `top_p` | string | `0.95` | Legacy default top_p |
@@ -418,6 +430,7 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 - Chapter completion tracking
 - View settings (font size, weight, spacing)
 - Failed paragraph retry mechanism
+- Next-chapter prefetch (optional)
 - iOS project initialized
 
 ### Not Implemented

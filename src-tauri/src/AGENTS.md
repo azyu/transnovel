@@ -24,6 +24,7 @@ src/
 - `openai_oauth.rs` owns OAuth token acquisition, refresh, and storage for `openai-oauth`.
 - `cache.rs`, `paragraph.rs`, and `substitution.rs` own shared translation support logic.
 - `api_logger.rs` owns writes and queries for `api_logs`.
+- `background_translation.rs` owns whole-chapter translation that emits no frontend events (next-chapter prefetch), its time limits, and the per-chapter claim that keeps one translation of a chapter running at a time.
 
 ### Provider routing
 
@@ -58,6 +59,12 @@ pub enum ApiClient {
 - Load migrations through `include_str!()` in `db/mod.rs`.
 - Guard additive SQLite schema changes with an idempotency check such as `pragma_table_info(...)`.
 - Keep the current manual migration pattern instead of introducing a second migration system.
+
+## Background Translation State
+
+`background_translation::IN_FLIGHT` (`OnceLock<Mutex<HashMap>>`) is global mutable state beyond the DB pool and the pause and stop flags. It holds the per-chapter claims. It is a static because the interactive command and the background work have no common owner to hold it, and both must see the same set.
+
+Do not add another static for this area without the same kind of justification.
 
 ## Parser Rules
 
