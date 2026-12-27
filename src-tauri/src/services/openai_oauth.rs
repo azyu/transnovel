@@ -7,16 +7,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::commands::settings::{load_settings, upsert_setting, Setting};
+use crate::commands::settings::{load_settings, upsert_setting, Setting, API_LOG_FENCE_KEY};
 use crate::db::get_pool;
 use crate::services::credential_store::{
     delete_chunked, read_chunked, write_chunked, CredentialStore, CredentialStoreError,
     KeyringStore,
 };
 use crate::services::gemini::redact_key;
+use crate::services::settings_view;
 use sqlx::{Pool, Sqlite, SqliteConnection};
 use std::fmt;
 use std::future::Future;
+use std::sync::OnceLock;
+use tokio::sync::watch;
 
 const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OPENAI_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
@@ -123,11 +126,21 @@ pub async fn start_oauth_flow() -> Result<OAuthTokens, String> {
 }
 
 async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Result<String, String> {
-    let (mut stream, _) = listener
-        .accept()
-        .await
-        .map_err(|e| format!("연결 수신 실패: {}", e))?;
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("연결 수신 실패: {}", e))?;
+        if let Some(code) = read_callback(stream, expected_state).await? {
+            return Ok(code);
+        }
+    }
+}
 
+async fn read_callback(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+) -> Result<Option<String>, String> {
     let mut buf = vec![0u8; 4096];
     let n = stream
         .read(&mut buf)
@@ -149,7 +162,15 @@ async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Resu
         })
         .collect();
 
-    // Check for error
+    // A cancelled browser tab can still redirect to the port used by the next sign-in.
+    // Neither its authorization code nor its error belongs to the new login.
+    if params.get("state").copied() != Some(expected_state) {
+        let error_html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h2>인증 실패</h2><p>state 불일치</p></body></html>";
+        let _ = stream.write_all(error_html.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return Ok(None);
+    }
+
     if let Some(error) = params.get("error") {
         let desc = params.get("error_description").unwrap_or(&"");
         let error_html = format!(
@@ -166,23 +187,12 @@ async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Resu
         .ok_or("콜백에서 인증 코드를 찾을 수 없습니다.")?
         .to_string();
 
-    let received_state = params
-        .get("state")
-        .ok_or("콜백에서 state 파라미터를 찾을 수 없습니다.")?;
-
-    if *received_state != expected_state {
-        let error_html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h2>인증 실패</h2><p>state 불일치</p></body></html>";
-        let _ = stream.write_all(error_html.as_bytes()).await;
-        let _ = stream.shutdown().await;
-        return Err("OAuth state 불일치. CSRF 공격 가능성이 있습니다.".to_string());
-    }
-
     // Send success response
     let success_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><style>body{font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#0f172a;color:#e2e8f0}div{text-align:center}h2{color:#34d399;margin-bottom:8px}</style></head><body><div><h2>인증 완료!</h2><p>이 창을 닫아도 됩니다.</p></div></body></html>";
     let _ = stream.write_all(success_html.as_bytes()).await;
     let _ = stream.shutdown().await;
 
-    Ok(code)
+    Ok(Some(code))
 }
 
 async fn exchange_code_for_tokens(
@@ -542,6 +552,181 @@ const SIGNED_OUT_DURING_REFRESH: &str =
 const INVALID_PROVIDER: &str = "로그인할 프로바이더를 찾을 수 없습니다.";
 const LOGIN_SUPERSEDED: &str =
     "로그인이 취소되었거나 더 최근 로그인으로 대체되었습니다. 다시 로그인해주세요.";
+
+/// The webview owns the sender. Removing it also cancels the login when the webview closes.
+#[derive(Default)]
+pub struct PendingLogin {
+    cancel: OnceLock<watch::Sender<()>>,
+}
+
+impl tauri::Resource for PendingLogin {}
+
+impl PendingLogin {
+    /// Subscribe before releasing the resource table lock. Only the receiver goes into the
+    /// future so dropping the webview cannot leave the callback listener waiting.
+    pub fn begin(
+        &self,
+        login: impl Future<Output = Result<OAuthTokens, String>>,
+    ) -> Result<impl Future<Output = Result<OAuthTokens, String>>, String> {
+        let (cancel, mut cancelled) = watch::channel(());
+        self.cancel
+            .set(cancel)
+            .map_err(|_| LOGIN_SUPERSEDED.to_string())?;
+        Ok(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err(LOGIN_SUPERSEDED.to_string()),
+                result = login => result,
+            }
+        })
+    }
+
+    pub async fn cancel(&self) {
+        if let Some(cancel) = self.cancel.get() {
+            cancel.send_replace(());
+            // A subsequent login can bind the same port as soon as cancellation returns.
+            cancel.closed().await;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewOAuthProvider {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+}
+
+/// A new provider has no settings row or login ticket. The originating webview owns the
+/// credentials until it consumes this resource, either to save the matching provider or cancel.
+pub struct OAuthDraft {
+    provider_id: String,
+    tokens: OAuthTokens,
+    expires_at: u64,
+    reset_fence: Option<String>,
+}
+
+impl tauri::Resource for OAuthDraft {}
+
+impl OAuthDraft {
+    pub async fn start(
+        pool: &Pool<Sqlite>,
+        provider_id: String,
+        login: impl Future<Output = Result<OAuthTokens, String>>,
+    ) -> Result<Self, String> {
+        // Only fresh UUIDs can name new accounts. A store chunk has a colon-delimited suffix.
+        if uuid::Uuid::try_parse(&provider_id).is_err() {
+            return Err(INVALID_PROVIDER.to_string());
+        }
+        // Reset All replaces this row in its deletion transaction. Snapshot it before opening
+        // the browser so a login that spans the reset cannot recreate a provider afterwards.
+        let reset_fence = {
+            let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+            select_setting(&mut conn, API_LOG_FENCE_KEY).await?
+        };
+        let tokens = login.await?;
+        Ok(Self {
+            provider_id,
+            expires_at: now_epoch_secs() + tokens.expires_in,
+            tokens,
+            reset_fence,
+        })
+    }
+
+    pub fn email(&self) -> Option<String> {
+        self.tokens.email.clone()
+    }
+
+    pub async fn save(
+        &self,
+        store: &dyn CredentialStore,
+        pool: &Pool<Sqlite>,
+        provider: &NewOAuthProvider,
+    ) -> Result<(), OAuthError> {
+        if provider.id != self.provider_id {
+            return Err(OAuthError::Auth(INVALID_PROVIDER.to_string()));
+        }
+        // A crash between the keychain write and COMMIT must leave Reset All an account to
+        // clean up. The marker also blocks token reads and identifies this save attempt.
+        let marker = settings_key_deleting(&self.provider_id);
+        let owner = uuid::Uuid::new_v4().to_string();
+        let mut tx = begin_write(pool).await?;
+        self.check_available(store, &mut tx, None).await?;
+        upsert_setting(&mut *tx, &marker, &owner).await?;
+        commit(tx).await?;
+
+        // A competing sign-in or reset may have won between transactions. Only a save that
+        // still owns an empty account may write credentials or compensate for a failed write.
+        let mut tx = begin_write(pool).await?;
+        let providers = self.check_available(store, &mut tx, Some(&owner)).await?;
+        let result = self.save_reserved(store, tx, provider, providers).await;
+        if result.is_err() {
+            let mut cleanup = begin_write(pool).await?;
+            if select_setting(&mut cleanup, &marker).await?.as_deref() == Some(owner.as_str()) {
+                delete_chunked(store, &credential_account(&self.provider_id))?;
+                delete_settings(&mut cleanup, &[marker]).await?;
+            }
+            commit(cleanup).await?;
+        }
+        result
+    }
+
+    async fn check_available(
+        &self,
+        store: &dyn CredentialStore,
+        conn: &mut SqliteConnection,
+        owner: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, OAuthError> {
+        let id = self.provider_id.as_str();
+        let marker = settings_key_deleting(id);
+        if select_setting(conn, API_LOG_FENCE_KEY).await? != self.reset_fence
+            || select_setting(conn, &marker).await?.as_deref() != owner
+        {
+            return Err(OAuthError::Auth(LOGIN_SUPERSEDED.to_string()));
+        }
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_providers'")
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+        let providers = settings_view::stored_providers(current.as_deref())?;
+        if providers.iter().any(|p| p["id"] == id)
+            || oauth_setting_keys(conn).await?.iter().any(|key| {
+                *key != marker && provider_id_from_settings_key(key).as_deref() == Some(id)
+            })
+            || store.get(&credential_account(id))?.is_some()
+        {
+            return Err(OAuthError::Auth(INVALID_PROVIDER.to_string()));
+        }
+        Ok(providers)
+    }
+
+    async fn save_reserved(
+        &self,
+        store: &dyn CredentialStore,
+        mut tx: sqlx::Transaction<'static, Sqlite>,
+        provider: &NewOAuthProvider,
+        mut providers: Vec<serde_json::Value>,
+    ) -> Result<(), OAuthError> {
+        let id = self.provider_id.as_str();
+        providers.push(serde_json::json!({
+            "id": id,
+            "type": OAUTH_PROVIDER_TYPE,
+            "name": provider.name,
+            "baseUrl": provider.base_url,
+            "apiKey": "",
+        }));
+        let json = serde_json::to_string(&providers).map_err(|e| e.to_string())?;
+        upsert_setting(&mut *tx, "llm_providers", &json).await?;
+        record_token_metadata(&mut tx, id, self.expires_at, self.tokens.email.as_deref()).await?;
+
+        delete_settings(&mut tx, &[settings_key_deleting(id)]).await?;
+        write_credentials(store, id, &StoredCredentials::from(&self.tokens))?;
+        commit(tx).await?;
+        Ok(())
+    }
+}
 
 /// Records a new sign-in attempt and returns its ticket. A newer attempt, sign-out or reset
 /// replaces or deletes the ticket, and [`complete_login`] then discards the late result.
@@ -975,7 +1160,21 @@ async fn record_tokens(
     provider_id: &str,
     tokens: &OAuthTokens,
 ) -> Result<(), String> {
-    let expires_at = now_epoch_secs() + tokens.expires_in;
+    record_token_metadata(
+        conn,
+        provider_id,
+        now_epoch_secs() + tokens.expires_in,
+        tokens.email.as_deref(),
+    )
+    .await
+}
+
+async fn record_token_metadata(
+    conn: &mut SqliteConnection,
+    provider_id: &str,
+    expires_at: u64,
+    email: Option<&str>,
+) -> Result<(), String> {
     upsert_setting(
         &mut *conn,
         &settings_key_expires(provider_id),
@@ -983,7 +1182,7 @@ async fn record_tokens(
     )
     .await?;
     // Store email if present (from initial auth, not refresh)
-    if let Some(email) = &tokens.email {
+    if let Some(email) = email {
         upsert_setting(&mut *conn, &settings_key_email(provider_id), email).await?;
     }
     Ok(())
@@ -1093,6 +1292,66 @@ fn provider_api_key(providers_json: &str, provider_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_pending_login_or_dropping_the_webview_releases_the_callback_port() {
+        for close_webview in [false, true] {
+            let mut resources = tauri::ResourceTable::default();
+            let id = resources.add(PendingLogin::default());
+            let (ready, waiting) = tokio::sync::oneshot::channel();
+            let login = resources
+                .get::<PendingLogin>(id)
+                .unwrap()
+                .begin(async move {
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                    ready.send(listener.local_addr().unwrap()).unwrap();
+                    wait_for_callback(&listener, "test-state").await?;
+                    panic!("no browser callback expected");
+                })
+                .unwrap();
+            let task = tokio::spawn(login);
+            let address = waiting.await.unwrap();
+            assert!(TcpListener::bind(address).await.is_err());
+            let timeout = std::time::Duration::from_secs(2);
+            if close_webview {
+                drop(resources);
+            } else {
+                let pending = resources.take::<PendingLogin>(id).unwrap();
+                tokio::time::timeout(timeout, pending.cancel())
+                    .await
+                    .unwrap();
+                let _reopened = TcpListener::bind(address)
+                    .await
+                    .expect("port released on cancel");
+            }
+            let result = tokio::time::timeout(timeout, task).await.unwrap().unwrap();
+            assert_eq!(result.unwrap_err(), LOGIN_SUPERSEDED);
+            let _reopened = TcpListener::bind(address)
+                .await
+                .expect("port released on close");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_browser_callbacks_do_not_complete_or_abort_the_next_login() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { wait_for_callback(&listener, "new").await });
+        for (query, status) in [
+            ("state=old&code=stale", "400"),
+            ("state=old&error=access_denied", "400"),
+            ("code=missing-state", "400"),
+            ("state=new&code=fresh", "200"),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let request = format!("GET /auth/callback?{query} HTTP/1.1\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+        }
+        assert_eq!(task.await.unwrap().unwrap(), "fresh");
+    }
 
     #[test]
     fn test_generate_pkce() {

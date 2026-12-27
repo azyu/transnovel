@@ -2,7 +2,9 @@ import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LLMSettings } from '../LLMSettings';
 import { ProviderModal } from './ProviderModal';
+import type { ProviderConfig, ProviderType } from './types';
 import { messages } from '../../../i18n';
 import { useUIStore } from '../../../stores/uiStore';
 import { resumeAfterResetAll, suspendForResetAll } from '../../../utils/resetAllGate';
@@ -12,8 +14,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 vi.mock('../../common/Modal', () => ({
-  Modal: ({ title, children, footer }: { title?: ReactNode; children: ReactNode; footer?: ReactNode }) => (
-    <div>
+  Modal: ({ isOpen, title, children, footer }: { isOpen: boolean; title?: ReactNode; children: ReactNode; footer?: ReactNode }) => (
+    <div role="dialog" hidden={!isOpen}>
       <div>{title}</div>
       <div>{children}</div>
       <div>{footer}</div>
@@ -42,7 +44,9 @@ describe('ProviderModal', () => {
     });
     container.remove();
     (messages as { settings: unknown }).settings = originalSettingsMessages;
-    vi.clearAllMocks();
+    invokeMock.mockReset();
+    vi.useRealTimers();
+    resumeAfterResetAll();
   });
 
   it('shows an oauth configuration error when status lookup fails', async () => {
@@ -305,8 +309,8 @@ describe('ProviderModal', () => {
   it('shows a new provider sign-in failure and allows a retry before saving', async () => {
     let attempts = 0;
     invokeMock.mockImplementation(async (command: string) => {
-      if (command === 'get_settings') return [];
-      if (command === 'start_openai_oauth') {
+      if (command === 'prepare_openai_oauth_login') return attempts + 1;
+      if (command === 'start_openai_oauth_draft') {
         if (++attempts === 1) throw new Error('Credential store locked');
         return { authenticated: true, email: 'retry@example.com' };
       }
@@ -335,7 +339,7 @@ describe('ProviderModal', () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'check_openai_oauth_status') return { authenticated: false, email: null };
-      if (command === 'get_settings') return [];
+      if (command === 'prepare_openai_oauth_login') return 24;
       if (command === 'start_openai_oauth') throw new Error('토큰 교환 실패 fake-endpoint-echo-154');
       return undefined;
     });
@@ -364,7 +368,7 @@ describe('ProviderModal', () => {
       await Promise.resolve();
     });
 
-    expect(invokeMock).toHaveBeenCalledWith('start_openai_oauth', { providerId: 'provider-oauth' });
+    expect(invokeMock).toHaveBeenCalledWith('start_openai_oauth', { providerId: 'provider-oauth', draftId: 24 });
     expect(JSON.stringify(consoleError.mock.calls.map((call) => call.map(String)))).not.toContain('fake-endpoint-echo-154');
     consoleError.mockRestore();
   });
@@ -402,86 +406,299 @@ describe('ProviderModal', () => {
 
     expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('set_setting');
     expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('start_openai_oauth');
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('prepare_openai_oauth_login');
     expect(container.textContent).toContain(messages.settings.advanced.resetAllRunning);
   });
 
-  it('shows a localized error when the provider cannot be saved for the sign-in', async () => {
-    invokeMock.mockImplementation(async (command: string) => {
-      if (command === 'check_openai_oauth_status') return { authenticated: false, email: null };
-      if (command === 'get_settings') return [];
-      if (command === 'set_setting') throw new Error('저장된 프로바이더 설정을 읽을 수 없어 fake-raw-157');
-      return undefined;
-    });
-    await act(async () => {
-      root.render(
-        <ProviderModal
-          isOpen
-          onClose={() => {}}
-          onSave={() => {}}
-          editingProvider={{ id: 'provider-oauth', type: 'openai-oauth', name: 'ChatGPT', apiKey: '', baseUrl: '' }}
-        />,
+  describe('provider drafts', () => {
+    const dialog = () => container.querySelector<HTMLElement>('[role="dialog"]:not([hidden])')!;
+    const button = (label: string, scope: ParentNode = dialog()) =>
+      Array.from(scope.querySelectorAll('button')).find((element) => element.textContent === label)!;
+    const selectType = async (type: ProviderType) => {
+      const select = dialog().querySelector('select')!;
+      await act(async () => {
+        select.value = type;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+    const keyInput = () => dialog().querySelector<HTMLInputElement>('input[type="password"]')!;
+    const typeInto = async (input: HTMLInputElement, value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+
+    it('saves only the new key and discovers models by the new provider id', async () => {
+      vi.useFakeTimers();
+      invokeMock.mockResolvedValue([]);
+      await act(async () => root.render(<LLMSettings />));
+      const add = (title: string) => {
+        const heading = Array.from(container.querySelectorAll('h3')).find((item) => item.textContent === title)!;
+        return button('+ 추가', heading.parentElement!);
+      };
+      await act(async () => add('AI 서비스 제공자').click());
+      await typeInto(keyInput(), 'fake-gemini-160');
+      expect(button('저장')).toBeEnabled();
+      await selectType('openrouter');
+      expect(keyInput()).toHaveValue('');
+      expect(button('저장')).toBeDisabled();
+      await typeInto(keyInput(), 'fake-openrouter-160');
+      await act(async () => button('저장').click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+
+      const save = invokeMock.mock.calls.find(([command, args]) =>
+        command === 'set_setting' && (args as { key: string }).key === 'llm_providers',
       );
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    const loginButton = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('로그인'),
-    ) as HTMLButtonElement | undefined;
-    await act(async () => {
-      loginButton?.click();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      const providers = JSON.parse((save![1] as { value: string }).value) as ProviderConfig[];
+      expect(providers).toEqual([expect.objectContaining({ type: 'openrouter', apiKey: 'fake-openrouter-160' })]);
+      await act(async () => add('모델').click());
+      expect(invokeMock.mock.calls.filter(([command]) => command.startsWith('fetch_'))).toEqual([
+        ['fetch_openrouter_models', { providerId: providers[0].id }],
+      ]);
+      expect(JSON.stringify(invokeMock.mock.calls)).not.toContain('fake-gemini-160');
     });
 
-    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('start_openai_oauth');
-    expect(container.textContent).toContain(messages.settings.llm.providers.saveFailed);
-    expect(container.textContent).not.toContain('fake-raw-157');
-  });
+    const startSignIn = async () => {
+      const onSave = vi.fn<(provider: ProviderConfig) => void>();
+      const onClose = vi.fn();
+      const render = async (isOpen: boolean) => {
+        await act(async () => root.render(<ProviderModal isOpen={isOpen} onClose={onClose} onSave={onSave} />));
+      };
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const pending = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+      invokeMock.mockImplementation(async (command) => {
+        if (command === 'prepare_openai_oauth_login') return 17;
+        if (command === 'start_openai_oauth_draft') {
+          await pending;
+          return { authenticated: true, email: 'draft@example.com' };
+        }
+        if (command === 'finish_openai_oauth_draft') return null;
+        throw new Error(`Unexpected command ${command}`);
+      });
+      await render(true);
+      await selectType('openai-oauth');
+      await act(async () => button('ChatGPT로 로그인').click());
+      expect(invokeMock).toHaveBeenCalledWith('start_openai_oauth_draft', {
+        providerId: expect.any(String), draftId: 17,
+      });
+      const { providerId } = invokeMock.mock.calls[1][1] as { providerId: string };
+      return {
+        render, onSave, onClose, providerId,
+        finish: () => act(async () => resolve()),
+        fail: () => act(async () => reject(new Error('late sign-in failure'))),
+      };
+    };
 
-  it('does not start the sign-in when a reset begins while the provider is being saved', async () => {
-    let finishProviderSave!: () => void;
-    invokeMock.mockImplementation(async (command: string) => {
-      if (command === 'check_openai_oauth_status') return { authenticated: false, email: null };
-      if (command === 'get_settings') return [];
-      if (command === 'set_setting') {
-        await new Promise<void>((resolve) => {
-          finishProviderSave = resolve;
-        });
+    it('saves only the matching signed-in draft, without sending or receiving a token', async () => {
+      const login = await startSignIn();
+      await login.finish();
+      expect(dialog().textContent).toContain('draft@example.com');
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      await typeInto(dialog().querySelector('input')!, 'My account');
+      await act(async () => button('저장').click());
+      const provider = { id: login.providerId, name: 'My account', baseUrl: 'https://chatgpt.com' };
+      expect(invokeMock).toHaveBeenCalledWith('finish_openai_oauth_draft', { draftId: 17, provider }, undefined);
+      expect(login.onSave).toHaveBeenCalledWith({ ...provider, type: 'openai-oauth', apiKey: '' });
+      expect(login.onClose).toHaveBeenCalledOnce();
+      await login.render(false);
+      expect(invokeMock).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(['type change', 'reopen'])('discards a late sign-in after %s', async (transition) => {
+      const login = await startSignIn();
+      if (transition === 'reopen') {
+        await login.render(false);
+        await login.render(true);
+      } else {
+        await selectType('openrouter');
       }
-      return undefined;
+      await selectType('openai-oauth');
+      expect(invokeMock).toHaveBeenCalledWith('finish_openai_oauth_draft', { draftId: 17, provider: null });
+      await login.finish();
+      expect(dialog().textContent).not.toContain('draft@example.com');
+      expect(button('저장')).toBeDisabled();
+      expect(button('ChatGPT로 로그인')).toBeEnabled();
+      await selectType('openrouter');
+      expect(keyInput()).toHaveValue('');
+      await typeInto(keyInput(), 'fake-openrouter-160');
+      await act(async () => button('저장').click());
+      expect(login.onSave).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'openrouter', apiKey: 'fake-openrouter-160', id: expect.not.stringMatching(login.providerId),
+      }));
+      expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
+        'prepare_openai_oauth_login', 'start_openai_oauth_draft', 'finish_openai_oauth_draft',
+      ]);
     });
-    await act(async () => {
-      root.render(
-        <ProviderModal
-          isOpen
-          onClose={() => {}}
-          onSave={() => {}}
-          editingProvider={{ id: 'provider-oauth', type: 'openai-oauth', name: 'ChatGPT', apiKey: '', baseUrl: '' }}
-        />,
-      );
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    const loginButton = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('로그인'),
-    ) as HTMLButtonElement | undefined;
-    await act(async () => {
-      loginButton?.click();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(invokeMock.mock.calls.map(([command]) => command)).toContain('set_setting');
 
-    const suspended = suspendForResetAll();
-    await act(async () => {
-      finishProviderSave();
-      await suspended;
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    it('waits for callback port release before restarting after cancel and reopen', async () => {
+      const login = await startSignIn();
+      let release!: () => void;
+      invokeMock.mockImplementationOnce(() => new Promise<void>((done) => { release = done; }));
+      await act(async () => button('취소').click());
+      await login.render(false);
+      expect(invokeMock).toHaveBeenCalledWith('finish_openai_oauth_draft', { draftId: 17, provider: null });
+      await login.render(true);
+      await selectType('openai-oauth');
+      let resolve!: () => void;
+      invokeMock.mockResolvedValueOnce(18).mockImplementationOnce(() => new Promise((done) => {
+        resolve = () => done({ authenticated: true, email: 'next@example.com' });
+      }));
+      const signIn = button('ChatGPT로 로그인');
+      await act(async () => signIn.click());
+      expect(invokeMock).toHaveBeenCalledTimes(3);
+      await act(async () => release());
+      expect(invokeMock).toHaveBeenCalledWith('start_openai_oauth_draft', {
+        draftId: 18, providerId: expect.not.stringMatching(login.providerId),
+      });
+      await login.fail();
+      expect(dialog().textContent).not.toContain('late sign-in failure');
+      expect(signIn).toBeDisabled();
+      await act(async () => resolve());
+      expect(dialog().textContent).toContain('next@example.com');
+      expect(button('저장')).toBeEnabled();
     });
-    resumeAfterResetAll();
 
-    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('start_openai_oauth');
-    expect(container.textContent).toContain(messages.settings.advanced.resetAllRunning);
+    it('releases a handle returned after closing without starting the browser login', async () => {
+      let ready!: () => void;
+      invokeMock.mockImplementationOnce(() => new Promise((done) => { ready = () => done(23); }))
+        .mockResolvedValue(null);
+      const render = async (isOpen: boolean) => {
+        await act(async () => root.render(<ProviderModal isOpen={isOpen} onClose={() => {}} onSave={() => {}} />));
+      };
+      await render(true);
+      await selectType('openai-oauth');
+      await act(async () => button('ChatGPT로 로그인').click());
+      await render(false);
+      await act(async () => ready());
+      expect(invokeMock.mock.calls).toEqual([
+        ['prepare_openai_oauth_login'],
+        ['finish_openai_oauth_draft', { draftId: 23, provider: null }],
+      ]);
+    });
+
+    it.each(['cancel', 'type change'])('discards a successful sign-in on %s', async (transition) => {
+      const login = await startSignIn();
+      await login.finish();
+      expect(button('저장')).toBeEnabled();
+      if (transition === 'cancel') {
+        await act(async () => button('취소').click());
+        expect(login.onClose).toHaveBeenCalledOnce();
+        await login.render(false);
+      } else {
+        await selectType('gemini');
+        await selectType('openai-oauth');
+        expect(button('저장')).toBeDisabled();
+      }
+      expect(invokeMock).toHaveBeenCalledWith('finish_openai_oauth_draft', { draftId: 17, provider: null });
+      expect(invokeMock).toHaveBeenCalledTimes(3);
+      expect(login.onSave).not.toHaveBeenCalled();
+    });
+
+    it('shows a localized error and requires another sign-in when a draft save fails', async () => {
+      const login = await startSignIn();
+      await login.finish();
+      invokeMock.mockRejectedValueOnce(new Error('fake-raw-157'));
+      await act(async () => button('저장').click());
+      expect(dialog().textContent).toContain(messages.settings.llm.providers.saveFailed);
+      expect(dialog().textContent).not.toContain('fake-raw-157');
+      expect(button('저장')).toBeDisabled();
+      expect(button('ChatGPT로 로그인')).toBeEnabled();
+      expect(login.onSave).not.toHaveBeenCalled();
+      expect(login.onClose).not.toHaveBeenCalled();
+      invokeMock.mockResolvedValueOnce(18).mockResolvedValueOnce({ authenticated: true, email: 'retry@example.com' });
+      await act(async () => button('ChatGPT로 로그인').click());
+      expect(invokeMock).toHaveBeenLastCalledWith('start_openai_oauth_draft', {
+        draftId: 18, providerId: expect.not.stringMatching(login.providerId),
+      });
+      await act(async () => button('저장').click());
+      expect(login.onSave).toHaveBeenCalledWith(expect.objectContaining({
+        id: expect.not.stringMatching(login.providerId), type: 'openai-oauth',
+      }));
+    });
+
+    it('cancels a pending reauthentication when another provider opens', async () => {
+      let finish!: () => void;
+      invokeMock.mockResolvedValueOnce({ authenticated: true, email: 'original@example.com' })
+        .mockResolvedValueOnce(30)
+        .mockImplementationOnce(() => new Promise((done) => {
+          finish = () => done({ authenticated: true, email: 'stale@example.com' });
+        }))
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ authenticated: true, email: 'second@example.com' });
+      const onSave = vi.fn();
+      const render = async (id: string) => {
+        const provider = { id, type: 'openai-oauth' as const, name: id, baseUrl: '' };
+        await act(async () => root.render(
+          <ProviderModal isOpen onClose={() => {}} onSave={onSave} editingProvider={provider} />,
+        ));
+      };
+      await render('original');
+      await act(async () => button('재인증').click());
+      await render('second');
+      expect(invokeMock).toHaveBeenCalledWith('finish_openai_oauth_draft', { draftId: 30, provider: null });
+      await act(async () => finish());
+      expect(dialog().textContent).toContain('second@example.com');
+      expect(dialog().textContent).not.toContain('stale@example.com');
+      await act(async () => button('저장').click());
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ id: 'second', name: 'second' }));
+    });
+
+    it('does not save an authenticated draft during Reset All', async () => {
+      const login = await startSignIn();
+      await login.finish();
+      await suspendForResetAll();
+      await act(async () => button('저장').click());
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      expect(dialog().textContent).toContain(messages.settings.advanced.resetAllRunning);
+      expect(login.onSave).not.toHaveBeenCalled();
+    });
+
+    it('locks the matching draft and makes Reset All wait while saving', async () => {
+      const login = await startSignIn();
+      await login.finish();
+      let finishSave!: () => void;
+      invokeMock.mockImplementationOnce(() => new Promise<void>((done) => { finishSave = done; }));
+      await act(async () => button('저장').click());
+      expect(dialog().querySelector('select')).toBeDisabled();
+      expect(button('취소')).toBeDisabled();
+      expect(button('재인증')).toBeDisabled();
+      let settled = false;
+      const suspended = suspendForResetAll().then(() => { settled = true; });
+      await act(async () => { await Promise.resolve(); });
+      expect(settled).toBe(false);
+      await act(async () => {
+        finishSave();
+        await suspended;
+      });
+      expect(login.onSave).toHaveBeenCalledWith(expect.objectContaining({ id: login.providerId }));
+      expect(login.onClose).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the provider and the edited name when an earlier status check arrives after reauthentication', async () => {
+      let finishStatus!: () => void;
+      invokeMock.mockImplementationOnce(() => new Promise((done) => {
+        finishStatus = () => done({ authenticated: false, email: null });
+      })).mockResolvedValueOnce(19).mockResolvedValueOnce({ authenticated: true, email: 'active@example.com' });
+      const onSave = vi.fn();
+      const provider = { id: 'existing', type: 'openai-oauth' as const, name: 'ChatGPT', baseUrl: '' };
+      await act(async () => root.render(
+        <ProviderModal isOpen onClose={() => {}} onSave={onSave} editingProvider={provider} />,
+      ));
+      expect(dialog().querySelector('select')).toBeDisabled();
+      await typeInto(dialog().querySelector('input')!, 'Renamed');
+      await act(async () => button('ChatGPT로 로그인').click());
+      await act(async () => finishStatus());
+      expect(invokeMock.mock.calls).toEqual([
+        ['check_openai_oauth_status', { providerId: 'existing' }],
+        ['prepare_openai_oauth_login'],
+        ['start_openai_oauth', { providerId: 'existing', draftId: 19 }],
+      ]);
+      expect(dialog().textContent).toContain('active@example.com');
+      await act(async () => button('저장').click());
+      expect(onSave).toHaveBeenCalledWith({ ...provider, name: 'Renamed', apiKey: '' });
+    });
   });
 
   describe('a provider whose key the backend holds', () => {

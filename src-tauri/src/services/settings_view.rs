@@ -201,7 +201,7 @@ pub(crate) fn merge_provider_api_keys(
 
 /// The stored provider list. A stored value that is not a JSON array is refused rather than
 /// treated as empty, so a write never replaces it (it can hold keys).
-fn stored_providers(current: Option<&str>) -> Result<Vec<Value>, String> {
+pub(crate) fn stored_providers(current: Option<&str>) -> Result<Vec<Value>, String> {
     match current {
         None => Ok(Vec::new()),
         Some(json) => serde_json::from_str(json).map_err(|_| UNREADABLE_PROVIDERS.to_string()),

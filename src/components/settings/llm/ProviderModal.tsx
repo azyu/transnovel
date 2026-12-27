@@ -7,7 +7,27 @@ import { useUIStore } from '../../../stores/uiStore';
 import type { ProviderConfig, ProviderType } from './types';
 import { PROVIDER_PRESETS, sameKeyDestination } from './types';
 import { useSettingsMessages } from '../useSettingsMessages';
-import { getResetRevision, isResetAllRunning, resetSensitiveInvoke } from '../../../utils/resetAllGate';
+import { isResetAllRunning, resetSensitiveInvoke } from '../../../utils/resetAllGate';
+
+interface ProviderDraft {
+  id: string;
+  oauthDraftId?: number;
+}
+
+interface OAuthStatus {
+  authenticated: boolean;
+  email: string | null;
+}
+
+// A remounted modal uses the same callback port. Wait for any earlier listener to close.
+let loginRelease = Promise.resolve();
+const discardLogin = (draft: ProviderDraft | null) => {
+  if (draft?.oauthDraftId === undefined) return;
+  const draftId = draft.oauthDraftId;
+  delete draft.oauthDraftId;
+  const release = invoke<void>('finish_openai_oauth_draft', { draftId, provider: null }).catch(() => {});
+  loginRelease = Promise.all([loginRelease, release]).then(() => {});
+};
 
 interface ProviderModalProps {
   isOpen: boolean;
@@ -25,7 +45,6 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   disabled = false,
 }) => {
   const isDark = useUIStore((state) => state.theme) === 'dark';
-  const isLocked = disabled;
   const settingsMessages = useSettingsMessages();
   const llmMessages = settingsMessages.llm;
   const providerModalMessages = llmMessages.providerModal;
@@ -39,7 +58,8 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   const [oauthDone, setOauthDone] = useState(false);
   const [oauthEmail, setOauthEmail] = useState<string | null>(null);
   const [oauthStatusError, setOauthStatusError] = useState<string | null>(null);
-  const providerIdRef = useRef<string>(crypto.randomUUID());
+  const draftRef = useRef<ProviderDraft | null>(null);
+  const isLocked = disabled || saving;
   const providerTypeId = useId();
   const providerNameId = useId();
   const providerApiKeyId = useId();
@@ -73,170 +93,151 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   }, [editingProvider]);
 
   useEffect(() => {
-    let cancelled = false;
-    if (!isOpen) {
-      // A typed key does not outlive the open modal.
-      queueMicrotask(() => {
-        if (!cancelled) setApiKey('');
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
-
+    const draft = isOpen ? { id: editingProviderId ?? crypto.randomUUID() } : null;
+    draftRef.current = draft;
     queueMicrotask(() => {
-      if (cancelled) return;
+      if (draftRef.current !== draft) return;
+      setSaving(false);
+      setApiKey('');
+      setOauthLoading(false);
+      setOauthDone(false);
+      setOauthEmail(null);
+      setOauthStatusError(null);
+      if (!draft) return;
       const editingProvider = editingProviderRef.current;
-
-      if (editingProvider) {
-        providerIdRef.current = editingProvider.id;
-        setProviderType(editingProvider.type);
-        setName(editingProvider.name);
-        setBaseUrl(editingProvider.baseUrl ?? '');
-        setApiKey('');
-        setOauthDone(false);
-        if (editingProvider.type === 'openai-oauth') {
-          invoke<{ authenticated: boolean; email: string | null }>('check_openai_oauth_status', { providerId: editingProvider.id })
-            .then((r) => {
-              if (cancelled) return;
-              setOauthDone(r.authenticated);
-              setOauthEmail(r.email ?? null);
-              setOauthStatusError(null);
-            })
-            .catch((error) => {
-              if (cancelled) return;
-              setOauthEmail(null);
-              setOauthStatusError(error instanceof Error ? error.message : String(error));
-            });
-        } else {
-          setOauthEmail(null);
-          setOauthStatusError(null);
-        }
-      } else {
-        providerIdRef.current = crypto.randomUUID();
-        setProviderType('gemini');
-        setName('');
-        setBaseUrl(PROVIDER_PRESETS.gemini.defaultBaseUrl);
-        setApiKey('');
-        setOauthDone(false);
-        setOauthEmail(null);
-        setOauthStatusError(null);
+      setProviderType(editingProvider?.type ?? 'gemini');
+      setName(editingProvider?.name ?? '');
+      setBaseUrl(editingProvider ? (editingProvider.baseUrl ?? '') : PROVIDER_PRESETS.gemini.defaultBaseUrl);
+      if (editingProvider?.type === 'openai-oauth') {
+        invoke<OAuthStatus>('check_openai_oauth_status', { providerId: draft.id })
+          .then((r) => {
+            if (draftRef.current !== draft) return;
+            setOauthDone(r.authenticated);
+            setOauthEmail(r.email ?? null);
+          })
+          .catch((error) => {
+            if (draftRef.current !== draft) return;
+            setOauthStatusError(error instanceof Error ? error.message : String(error));
+          });
       }
     });
 
     return () => {
-      cancelled = true;
+      discardLogin(draftRef.current);
+      draftRef.current = null;
     };
   }, [editingProviderId, isOpen]);
 
-  useEffect(() => {
-    if (isEditing) return;
-    let cancelled = false;
-
-    queueMicrotask(() => {
-      if (cancelled) return;
-      const newPreset = PROVIDER_PRESETS[providerType];
-      setBaseUrl(newPreset.defaultBaseUrl);
-      setName(llmMessages.providerTypes[providerType].label);
-      setOauthDone(false);
-      setOauthEmail(null);
-      setOauthStatusError(null);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [providerType, isEditing, llmMessages.providerTypes]);
+  const handleTypeChange = (type: ProviderType) => {
+    if (isEditing || isLocked || type === providerType) return;
+    discardLogin(draftRef.current);
+    draftRef.current = { id: crypto.randomUUID() };
+    setProviderType(type);
+    setBaseUrl(PROVIDER_PRESETS[type].defaultBaseUrl);
+    setName(llmMessages.providerTypes[type].label);
+    setApiKey('');
+    setOauthLoading(false);
+    setOauthDone(false);
+    setOauthEmail(null);
+    setOauthStatusError(null);
+  };
 
   const handleSave = async () => {
-    if (isLocked) return;
+    const draft = draftRef.current;
+    if (isLocked || oauthLoading || !draft) return;
     setSaving(true);
     try {
       // Only a key typed now goes out. LLMSettings keeps a pending key and the configured status.
       const keyFields: Pick<ProviderConfig, 'apiKey'> = isOAuth ? { apiKey: '' } : apiKey ? { apiKey } : {};
       const provider: ProviderConfig = {
-        id: providerIdRef.current,
+        id: draft.id,
         type: providerType,
         name: name || providerTypeMessages.label,
         ...(usesStoredAddress ? {} : { baseUrl }),
         ...keyFields,
       };
+      if (isOAuth && !isEditing) {
+        const draftId = draft.oauthDraftId;
+        if (draftId === undefined) return;
+        if (isResetAllRunning()) {
+          setOauthStatusError(settingsMessages.advanced.resetAllRunning);
+          return;
+        }
+        delete draft.oauthDraftId;
+        try {
+          await resetSensitiveInvoke('finish_openai_oauth_draft', {
+            draftId,
+            provider: { id: draft.id, name: provider.name, baseUrl },
+          });
+        } catch {
+          if (draftRef.current !== draft) return;
+          // A failed keychain cleanup reserves the old account until Reset All can delete it.
+          draft.id = crypto.randomUUID();
+          setOauthDone(false);
+          setOauthEmail(null);
+          setOauthStatusError(llmMessages.providers.saveFailed);
+          return;
+        }
+        if (draftRef.current !== draft) return;
+      }
       onSave(provider);
       onClose();
     } finally {
-      setSaving(false);
+      if (draftRef.current === draft) setSaving(false);
     }
-  };
-
-  const upsertProviderInSettings = async (provider: ProviderConfig): Promise<void> => {
-    const settings = await invoke<{ key: string; value: string }[]>('get_settings');
-    const providersJson = settings.find((s) => s.key === 'llm_providers')?.value ?? '[]';
-    const providers = JSON.parse(providersJson) as ProviderConfig[];
-    const index = providers.findIndex((p) => p.id === provider.id);
-
-    if (index >= 0) {
-      providers[index] = provider;
-    } else {
-      providers.push(provider);
-    }
-
-    await resetSensitiveInvoke('set_setting', {
-      resetRevision: getResetRevision(settings),
-      key: 'llm_providers',
-      value: JSON.stringify(providers),
-    });
   };
 
   const handleOAuthLogin = async () => {
-    // A sign-in started during Reset All would store credentials the reset is deleting.
+    const current = draftRef.current;
+    if (!current || isLocked || oauthLoading || !isOAuth) return;
     if (isResetAllRunning()) {
       setOauthStatusError(settingsMessages.advanced.resetAllRunning);
       return;
     }
+    // Reauthentication also supersedes a status check for the same provider id.
+    discardLogin(current);
+    const draft: ProviderDraft = { id: current.id };
+    draftRef.current = draft;
     setOauthLoading(true);
+    setOauthStatusError(null);
     try {
-      const providerId = providerIdRef.current;
-      const provider: ProviderConfig = {
-        id: providerId,
-        type: 'openai-oauth',
-        name: name || llmMessages.providerTypes['openai-oauth'].label,
-        baseUrl: baseUrl || preset.defaultBaseUrl,
-        apiKey: '',
-      };
-
-      try {
-        await upsertProviderInSettings(provider);
-      } catch {
-        // The stored providers stay unchanged; the backend error is not shown.
-        setOauthStatusError(
-          isResetAllRunning() ? settingsMessages.advanced.resetAllRunning : llmMessages.providers.saveFailed,
-        );
-        return;
+      if (!isEditing) {
+        setOauthDone(false);
+        setOauthEmail(null);
       }
-      // A reset can start while the provider is being saved; it then deletes the provider.
+      await loginRelease;
+      if (draftRef.current !== draft) return;
       if (isResetAllRunning()) {
         setOauthStatusError(settingsMessages.advanced.resetAllRunning);
         return;
       }
-
-      const oauthResult = await invoke<{ authenticated: boolean; email: string | null }>('start_openai_oauth', {
-        providerId,
-      });
-
-      if (!oauthResult.authenticated) {
-        setOauthDone(false);
-        setOauthEmail(null);
-        setOauthStatusError(null);
+      const draftId = await invoke<number>('prepare_openai_oauth_login');
+      draft.oauthDraftId = draftId;
+      if (draftRef.current !== draft || isResetAllRunning()) {
+        discardLogin(draft);
+        if (draftRef.current === draft) setOauthStatusError(settingsMessages.advanced.resetAllRunning);
         return;
       }
-
-      setOauthDone(true);
-      setOauthEmail(oauthResult.email ?? null);
-      setOauthStatusError(null);
+      const args = { providerId: draft.id, draftId };
+      const oauthResult = isEditing
+        ? await invoke<OAuthStatus>('start_openai_oauth', args)
+        : await invoke<OAuthStatus>('start_openai_oauth_draft', args);
+      if (draftRef.current !== draft) return;
+      if (isEditing) delete draft.oauthDraftId;
+      if (isResetAllRunning()) {
+        discardLogin(draft);
+        setOauthStatusError(settingsMessages.advanced.resetAllRunning);
+        return;
+      }
+      if (!oauthResult.authenticated) discardLogin(draft);
+      setOauthDone(oauthResult.authenticated);
+      setOauthEmail(oauthResult.authenticated ? oauthResult.email : null);
     } catch (error) {
+      if (draftRef.current !== draft) return;
+      discardLogin(draft);
       setOauthStatusError(error instanceof Error ? error.message : String(error));
     } finally {
-      setOauthLoading(false);
+      if (draftRef.current === draft) setOauthLoading(false);
     }
   };
 
@@ -257,14 +258,14 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   return (
     <Modal
       isOpen={isOpen}
-      onClose={onClose}
+      onClose={() => { if (!saving) onClose(); }}
       title={isEditing ? providerModalMessages.editTitle : providerModalMessages.addTitle}
       footer={
         <>
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="secondary" onClick={onClose} disabled={saving}>
             {providerModalMessages.cancel}
           </Button>
-          <Button onClick={handleSave} isLoading={saving} disabled={isLocked || !canSave()}>
+          <Button onClick={handleSave} isLoading={saving} disabled={isLocked || oauthLoading || !canSave()}>
             {providerModalMessages.save}
           </Button>
         </>
@@ -278,7 +279,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
           <select
             id={providerTypeId}
             value={providerType}
-            onChange={(e) => setProviderType(e.target.value as ProviderType)}
+            onChange={(e) => handleTypeChange(e.target.value as ProviderType)}
             disabled={isEditing || isLocked}
             className={`w-full rounded-lg px-3 py-2 text-sm border focus:outline-none focus:border-blue-500 ${
               isDark

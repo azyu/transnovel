@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Row, Sqlite};
+use tauri::Manager;
 
 use crate::db::get_pool;
 use crate::services::codex::{CodexClient, CODEX_MODELS_CLIENT_VERSION};
@@ -204,10 +205,87 @@ pub struct OpenAIOAuthStatus {
     pub email: Option<String>,
 }
 
+const INVALID_LOGIN: &str = "로그인 정보를 다시 확인해 주세요.";
+
 #[tauri::command]
-pub async fn start_openai_oauth(provider_id: String) -> Result<OpenAIOAuthStatus, String> {
+pub fn prepare_openai_oauth_login(webview: tauri::Webview) -> Result<tauri::ResourceId, String> {
+    Ok(webview
+        .resources_table()
+        .add(openai_oauth::PendingLogin::default()))
+}
+
+fn login_flow(
+    webview: &tauri::Webview,
+    draft_id: tauri::ResourceId,
+) -> Result<impl std::future::Future<Output = Result<openai_oauth::OAuthTokens, String>>, String> {
+    webview
+        .resources_table()
+        .get::<openai_oauth::PendingLogin>(draft_id)
+        .map_err(|_| INVALID_LOGIN.to_string())?
+        .begin(openai_oauth::start_oauth_flow())
+}
+
+#[tauri::command]
+pub async fn start_openai_oauth_draft(
+    webview: tauri::Webview,
+    draft_id: tauri::ResourceId,
+    provider_id: String,
+) -> Result<OpenAIOAuthStatus, String> {
+    let login = login_flow(&webview, draft_id)?;
+    let draft = openai_oauth::OAuthDraft::start(get_pool()?, provider_id, login).await?;
+    let email = draft.email();
+    let mut resources = webview.resources_table();
+    resources
+        .get::<openai_oauth::PendingLogin>(draft_id)
+        .map_err(|_| INVALID_LOGIN.to_string())?;
+    resources.replace(draft_id, draft);
+    Ok(OpenAIOAuthStatus {
+        authenticated: true,
+        email,
+    })
+}
+
+#[tauri::command]
+pub async fn finish_openai_oauth_draft(
+    webview: tauri::Webview,
+    draft_id: tauri::ResourceId,
+    provider: Option<openai_oauth::NewOAuthProvider>,
+) -> Result<(), String> {
+    if provider.is_none() {
+        let pending = webview
+            .resources_table()
+            .take::<openai_oauth::PendingLogin>(draft_id);
+        if let Ok(pending) = pending {
+            pending.cancel().await;
+            return Ok(());
+        }
+    }
+    let draft = webview
+        .resources_table()
+        .take::<openai_oauth::OAuthDraft>(draft_id)
+        .map_err(|_| INVALID_LOGIN.to_string())?;
+    if let Some(provider) = provider {
+        draft
+            .save(&KeyringStore, get_pool()?, &provider)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_openai_oauth(
+    webview: tauri::Webview,
+    draft_id: tauri::ResourceId,
+    provider_id: String,
+) -> Result<OpenAIOAuthStatus, String> {
+    let login = login_flow(&webview, draft_id)?;
     let ticket = openai_oauth::begin_login(&provider_id).await?;
-    let tokens = openai_oauth::start_oauth_flow().await?;
+    let tokens = login.await?;
+    webview
+        .resources_table()
+        .take::<openai_oauth::PendingLogin>(draft_id)
+        .map_err(|_| INVALID_LOGIN.to_string())?;
     let email = tokens.email.clone();
     openai_oauth::complete_login(&provider_id, &ticket, &tokens).await?;
 
@@ -1520,7 +1598,289 @@ mod tests {
         }
     }
 
-    /// Adds the new OAuth provider to `llm_providers`, as ProviderModal does before a sign-in.
+    fn draft_provider() -> openai_oauth::NewOAuthProvider {
+        openai_oauth::NewOAuthProvider {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "New account".into(),
+            base_url: "https://chatgpt.com".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_draft_saves_only_the_matching_provider_and_keeps_tokens_in_the_store() {
+        let pool = seeded_secret_pool().await;
+        let store = FakeStore::default();
+        let before = settings_rows(&pool).await;
+        let provider = draft_provider();
+        let start = || {
+            openai_oauth::OAuthDraft::start(&pool, provider.id.clone(), async {
+                Ok(openai_oauth::OAuthTokens {
+                    email: Some("draft@example.com".into()),
+                    ..fake_tokens("draft")
+                })
+            })
+        };
+        let mut resources = tauri::ResourceTable::default();
+        let cancelled = resources.add(start().await.unwrap());
+        resources
+            .take::<openai_oauth::OAuthDraft>(cancelled)
+            .unwrap();
+        assert!(!resources.has(cancelled));
+        let draft = start().await.unwrap();
+        let email = draft.email();
+        let draft_id = resources.add(draft);
+        assert_eq!(
+            serde_json::to_value(OpenAIOAuthStatus {
+                authenticated: true,
+                email
+            })
+            .unwrap(),
+            serde_json::json!({ "authenticated": true, "email": "draft@example.com" })
+        );
+        let draft = resources
+            .take::<openai_oauth::OAuthDraft>(draft_id)
+            .unwrap();
+        assert!(resources
+            .take::<openai_oauth::OAuthDraft>(draft_id)
+            .is_err());
+        draft
+            .save(&store, &pool, &draft_provider())
+            .await
+            .unwrap_err();
+        assert_eq!(settings_rows(&pool).await, before);
+        assert!(store.is_empty());
+
+        draft.save(&store, &pool, &provider).await.unwrap();
+        draft.save(&store, &pool, &provider).await.unwrap_err();
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], DB_GEMINI_KEY);
+        assert_eq!(by_id(&stored, "p-oauth")["apiKey"], DB_OAUTH_ACCESS);
+        assert_eq!(by_id(&stored, &provider.id)["type"], "openai-oauth");
+        assert_eq!(by_id(&stored, &provider.id)["apiKey"], "");
+        let view = frontend_settings_with_pool(&pool, None).await.unwrap();
+        assert!(by_id(&view_providers(&view), &provider.id)
+            .get("apiKey")
+            .is_none());
+        save_view_providers(&pool, &view_providers(&view)).await;
+
+        let expiry = format!("openai_oauth_{}_expires_at", provider.id);
+        put_setting(&pool, &expiry, "1").await;
+        let token =
+            openai_oauth::ensure_valid_token_with(&store, &pool, &provider.id, |used| async move {
+                assert_eq!(used, fake_tokens("draft").refresh_token);
+                Ok(fake_tokens("rotated"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(token, fake_tokens("rotated").access_token);
+        for text in [
+            format!("{:?}", settings_rows(&pool).await),
+            serde_json::to_string(&view).unwrap(),
+        ] {
+            for tokens in [fake_tokens("draft"), fake_tokens("rotated")] {
+                assert_hidden(&text, &[&tokens.access_token, &tokens.refresh_token]);
+            }
+        }
+        reset_all_with_pool(&store, &pool).await.unwrap();
+        assert!(store.is_empty());
+        assert_reset_state(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn oauth_draft_cannot_restore_a_provider_after_reset_during_login() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        let provider = draft_provider();
+        let draft = openai_oauth::OAuthDraft::start(&pool, provider.id.clone(), async {
+            reset_all_with_pool(&store, &pool).await?;
+            Ok(fake_tokens("late"))
+        })
+        .await
+        .unwrap();
+        draft.save(&store, &pool, &provider).await.unwrap_err();
+        assert_reset_state(&pool).await;
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oauth_draft_preserves_existing_and_unreadable_provider_settings() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        let provider = draft_provider();
+        let draft = openai_oauth::OAuthDraft::start(&pool, provider.id.clone(), async {
+            Ok(fake_tokens("draft"))
+        })
+        .await
+        .unwrap();
+        let existing = serde_json::json!([{
+            "id": provider.id, "type": "gemini", "apiKey": DB_GEMINI_KEY
+        }])
+        .to_string();
+        for value in [existing.as_str(), "not-json", ""] {
+            put_setting(&pool, "llm_providers", value).await;
+            let before = settings_rows(&pool).await;
+            draft.save(&store, &pool, &provider).await.unwrap_err();
+            assert_eq!(settings_rows(&pool).await, before);
+            assert!(store.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_draft_recovers_failed_chunk_writes_and_commits_after_reopening() {
+        for fail_commit in [false, true] {
+            for fail_delete in [false, true] {
+                let dir =
+                    std::env::temp_dir().join(format!("transnovel-160-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&dir).unwrap();
+                let url = format!("sqlite:{}", dir.join("novels.db").display());
+                let pool = crate::db::open_test_database(&url).await;
+                let store = FakeStore::default();
+                let provider = draft_provider();
+                put_setting(&pool, "llm_providers", &db_providers_json()).await;
+                let before = settings_rows(&pool).await;
+                let draft = openai_oauth::OAuthDraft::start(&pool, provider.id.clone(), async {
+                    Ok(openai_oauth::OAuthTokens {
+                        access_token: "a".repeat(3000),
+                        ..fake_tokens("draft")
+                    })
+                })
+                .await
+                .unwrap();
+                if fail_commit {
+                    // The deferred constraint rejects COMMIT after the store accepted the pair.
+                    sqlx::raw_sql(
+                        "CREATE TABLE draft_check (id INTEGER REFERENCES novels(id) DEFERRABLE INITIALLY DEFERRED);
+                         CREATE TRIGGER fail_draft_commit AFTER INSERT ON settings
+                         WHEN NEW.key LIKE 'openai_oauth_%_expires_at'
+                         BEGIN INSERT INTO draft_check VALUES (999); END;",
+                    )
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                } else {
+                    FakeStore::matching(&store.fail_set_matching, Some(":a:1"));
+                }
+                FakeStore::switch(&store.fail_delete, fail_delete);
+                let error = draft.save(&store, &pool, &provider).await.unwrap_err();
+                if fail_commit && !fail_delete {
+                    assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+                }
+                pool.close().await;
+
+                let pool = crate::db::open_test_database(&url).await;
+                let store = store.reopen();
+                if !fail_delete {
+                    assert_eq!(settings_rows(&pool).await, before);
+                    assert!(store.is_empty());
+                } else {
+                    let account = format!("openai-oauth:{}", provider.id);
+                    assert!(store.entry(&format!("{account}:a:0")).is_some());
+                    assert_eq!(store.entry(&account).is_some(), fail_commit);
+                    let marker = format!("openai_oauth_{}_deleting", provider.id);
+                    let mut rows = settings_rows(&pool).await;
+                    let owner = rows.iter().find(|(key, _)| key == &marker).unwrap();
+                    assert!(uuid::Uuid::try_parse(&owner.1).is_ok());
+                    rows.retain(|(key, _)| key != &marker);
+                    assert_eq!(rows, before);
+                    let view = frontend_settings_with_pool(&pool, None).await.unwrap();
+                    assert!(!serde_json::to_string(&view).unwrap().contains(&provider.id));
+                    assert!(matches!(
+                        openai_oauth::ensure_valid_token_with(
+                            &store,
+                            &pool,
+                            &provider.id,
+                            |_| async { panic!("an interrupted save must not refresh") }
+                        )
+                        .await,
+                        Err(openai_oauth::OAuthError::Auth(_))
+                    ));
+                    let entries = store.values();
+                    let retry =
+                        openai_oauth::OAuthDraft::start(&pool, provider.id.clone(), async {
+                            Ok(fake_tokens("other"))
+                        })
+                        .await
+                        .unwrap();
+                    retry.save(&store, &pool, &provider).await.unwrap_err();
+                    assert_eq!(store.values(), entries);
+                    reset_all_with_pool(&store, &pool).await.unwrap();
+                    assert_reset_state(&pool).await;
+                    assert!(store.is_empty());
+                }
+                pool.close().await;
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_draft_cannot_finish_or_clean_up_another_owners_reservation() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        let provider = draft_provider();
+        let marker = format!("openai_oauth_{}_deleting", provider.id);
+        let draft = openai_oauth::OAuthDraft::start(&pool, provider.id.clone(), async {
+            Ok(fake_tokens("draft"))
+        })
+        .await
+        .unwrap();
+        // Another operation takes ownership before the second write transaction.
+        sqlx::query(
+            "CREATE TRIGGER replace_draft_owner AFTER INSERT ON settings
+             WHEN NEW.key LIKE 'openai_oauth_%_deleting'
+             BEGIN UPDATE settings SET value = 'another-owner' WHERE key = NEW.key; END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        draft.save(&store, &pool, &provider).await.unwrap_err();
+        assert_eq!(
+            settings_rows(&pool).await,
+            [(marker, "another-owner".to_string())]
+        );
+        assert!(store.is_empty());
+
+        let gemini = serde_json::json!([{
+            "id": provider.id, "type": "gemini", "apiKey": DB_GEMINI_KEY
+        }]);
+        put_setting(&pool, "llm_providers", &gemini.to_string()).await;
+        openai_oauth::delete_all_credentials_with(&store, &pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            by_id(&stored_providers(&pool).await, &provider.id)["apiKey"],
+            DB_GEMINI_KEY
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_draft_interrupted_after_a_chunk_write_is_still_discoverable() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        let provider = draft_provider();
+        let marker = format!("openai_oauth_{}_deleting", provider.id);
+        let chunk = format!("openai-oauth:{}:a:0", provider.id);
+        let draft = openai_oauth::OAuthDraft::start(&pool, provider.id.clone(), async {
+            Ok(fake_tokens("interrupted"))
+        })
+        .await
+        .unwrap();
+        let writer = store.reopen();
+        // Unwind at read-back, before the save can commit or run its compensation.
+        writer.after_get(&chunk, || {
+            panic!("simulated interruption after store write")
+        });
+        let db = pool.clone();
+        let task = tokio::spawn(async move { draft.save(&writer, &db, &provider).await });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(store.entry(&chunk).is_some());
+        assert_eq!(setting_keys(&pool).await, [marker]);
+        reset_all_with_pool(&store.reopen(), &pool).await.unwrap();
+        assert_reset_state(&pool).await;
+        assert!(store.is_empty());
+    }
+
+    /// Seeds a saved OAuth provider for the existing-provider sign-in path.
     async fn persist_new_provider(pool: &Pool<Sqlite>) {
         let current: Option<String> =
             sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_providers'")
@@ -1930,7 +2290,7 @@ mod tests {
         let pool = full_test_pool().await;
         let store = FakeStore::default();
         seed_every_table(&pool, &store).await;
-        // ProviderModal saved the provider before the reset; its sign-in registers afterwards.
+        // A sign-in for a previously saved provider registers after the reset.
         persist_new_provider(&pool).await;
 
         reset_all_with_pool(&store, &pool).await.expect("reset");
@@ -2703,7 +3063,7 @@ mod tests {
             );
         }
 
-        // ProviderModal's OAuth upsert reads the view and writes the whole list back.
+        // A provider list autosave includes the new OAuth provider without a token.
         let mut providers =
             view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap());
         providers.push(serde_json::json!({

@@ -209,7 +209,8 @@ commands::settings::     get_settings, set_setting, get_api_keys, add_api_key, r
                          open_url,
                          fetch_gemini_models, fetch_openrouter_models,
                          get_cache_stats, get_cache_stats_detailed, clear_cache, clear_cache_by_novel, reset_all
-                         start_openai_oauth, check_openai_oauth_status, sign_out_openai_oauth,
+                         prepare_openai_oauth_login, start_openai_oauth, check_openai_oauth_status, sign_out_openai_oauth,
+                         start_openai_oauth_draft, finish_openai_oauth_draft,
                          refresh_openai_token, fetch_openai_oauth_models
 commands::api_logs::     get_api_logs, get_api_log_detail, get_api_logs_count, clear_api_logs
 commands::watchlist::    add_watchlist_item, remove_watchlist_item, move_watchlist_item,
@@ -405,8 +406,19 @@ is refused, and a `llm_models` save keeps the stored legacy entries it sends bac
 
 The LLM settings screen runs its autosaves one at a time, and a save requested meanwhile replaces the waiting
 one. The screen holds a typed key only until a save stores it (`llm/pendingKeys.ts`); the provider list and
-queued saves carry a revision number instead of the key. A failed provider save, or provider upsert before an
-OAuth sign-in, shows a localized message instead of the backend error.
+queued saves carry a revision number instead of the key. A failed provider save shows a localized message.
+
+Changing the type of a new provider clears the key and starts a new draft with a fresh ID.
+`prepare_openai_oauth_login` returns a webview resource ID before the browser opens. The screen passes it
+to `start_openai_oauth_draft` for a new provider or `start_openai_oauth` for reauthentication. Both return
+only the sign-in status and email. Cancelling through `finish_openai_oauth_draft` releases the callback
+listener before the next sign-in or discards a completed draft. Closing the webview also cancels the login.
+
+The draft holds tokens in Rust until `finish_openai_oauth_draft` saves the matching provider. Before writing
+to the OS credential store, the backend records a nonsecret deletion marker so Reset All can find any
+credentials left by an interrupted save. A successful save publishes the provider and its metadata and
+clears the marker in one transaction. A failed save keeps the marker until credential deletion succeeds.
+The next sign-in for that unsaved provider uses a fresh ID so it cannot pick up those credentials.
 
 ### Migration Strategy
 - **No sqlx::migrate!** — Uses `include_str!()` + manual `sqlx::query().execute()` per migration
