@@ -250,12 +250,19 @@ translate_paragraphs_streaming()
   5. For uncached: chunk by 50KB threshold
      a. client.translate_streaming() → SSE stream
      b. paragraph.rs parses <p id="..."> tags from stream
-     c. emit("translation-chunk") per completed paragraph
-     d. substitution.apply_to_paragraphs(output)          # Post-process
+     c. per completed paragraph: post-process, cache, then emit("translation-chunk")
+        with the cached text (skipped when the text is empty or the cache write fails)
+     d. substitution.apply_to_paragraphs(output)          # Post-process the final parse
      e. cache_translations(novel_id, pairs)                # Save to cache
+     f. emit("translation-chunk") per final paragraph not already streamed with the same
+        text (covers a last paragraph cut by a clean end of stream), once the cache holds
+        that exact text for the paragraph's source (paragraphs sharing a source collapse to
+        one cache row); otherwise after persistence in step 6 succeeds. Whitespace-only
+        text counts as a failed paragraph and is never emitted.
   6. persist_translations() validates the parsed chapter source revision and canonical
      paragraph identity, then transactionally writes successful body paragraphs and
-     updates the completion marker in SQLite
+     updates the completion marker in SQLite. A stop or stream error preserves delivered
+     rows for the next retry. Titles and subtitles require a successful cache write.
   7. emit("translation-complete") or emit("translation-failed-paragraphs")
 ```
 

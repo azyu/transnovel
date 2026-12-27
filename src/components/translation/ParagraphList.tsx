@@ -59,7 +59,7 @@ const ParagraphRow = memo<ParagraphRowProps>(({ paragraphId, config, styles, isS
             </div>
           )}
           <div className="relative min-h-[1.5em]">
-            {paragraph.translated ? (
+            {paragraph.translated?.trim() ? (
               <div 
                 className="leading-relaxed break-words whitespace-pre-wrap font-kr animate-fade-in"
                 style={{
@@ -108,7 +108,7 @@ const ParagraphRow = memo<ParagraphRowProps>(({ paragraphId, config, styles, isS
           )}
 
           <div className={`relative min-h-[1.5em] ${!config.showOriginal ? 'md:col-span-2' : ''}`}>
-            {paragraph.translated ? (
+            {paragraph.translated?.trim() ? (
               <div 
                 className="leading-relaxed break-words whitespace-pre-wrap font-kr animate-fade-in"
                 style={{

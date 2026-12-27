@@ -134,7 +134,7 @@ impl CodexClient {
     }
 
     #[cfg(test)]
-    fn with_base_url(access_token: String, base_url: &str) -> Self {
+    pub(crate) fn with_base_url(access_token: String, base_url: &str) -> Self {
         Self {
             client: Client::builder().no_proxy().build().expect("test client"),
             api_url: format!("{base_url}/responses"),
@@ -653,8 +653,9 @@ impl CodexClient {
             if let Some(chunk) =
                 accept_streamed_chunk(chunk, original_indices, has_subtitle, &mut emitted_indices)
             {
-                cache_writer.cache_completed_chunk(&chunk).await;
-                let _ = app_handle.emit("translation-chunk", chunk);
+                if let Some(chunk) = cache_writer.cache_completed_chunk(&chunk).await {
+                    let _ = app_handle.emit("translation-chunk", chunk);
+                }
             }
         }
 
@@ -797,8 +798,9 @@ async fn apply_codex_event<R: tauri::Runtime>(
                 if let Some(chunk) =
                     accept_streamed_chunk(chunk, original_indices, has_subtitle, emitted_indices)
                 {
-                    cache_writer.cache_completed_chunk(&chunk).await;
-                    let _ = app_handle.emit("translation-chunk", chunk);
+                    if let Some(chunk) = cache_writer.cache_completed_chunk(&chunk).await {
+                        let _ = app_handle.emit("translation-chunk", chunk);
+                    }
                 }
             }
             Ok(())

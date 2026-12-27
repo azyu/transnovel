@@ -61,6 +61,18 @@ describe('ParagraphList', () => {
     expect(container.textContent).toContain('Paragraph pending sentinel');
   });
 
+  it('renders whitespace-only translations as pending', async () => {
+    useTranslationStore.setState({
+      paragraphById: { 'p-1': { id: 'p-1', original: '원문', translated: ' \n ' } },
+    });
+
+    await act(async () => {
+      root.render(<ParagraphList />);
+    });
+
+    expect(container.textContent).toContain(messages.translation.paragraphList.pending);
+  });
+
   it('renders spacer paragraphs without pending text', async () => {
     (messages.translation as { paragraphList?: unknown }).paragraphList = {
       pending: 'Paragraph pending sentinel',

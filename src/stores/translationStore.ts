@@ -5,7 +5,7 @@ import type {
 } from '../types';
 
 const isParagraphComplete = (paragraph?: Paragraph): boolean =>
-  Boolean(paragraph?.isSpacer || paragraph?.translated);
+  Boolean(paragraph?.isSpacer || paragraph?.translated?.trim());
 
 interface ChapterMeta {
   site: string;
@@ -104,11 +104,13 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
     if (!content) {
       set({
         chapter: null,
+        isTranslating: false,
         translatedTitle: undefined,
         translatedSubtitle: undefined,
         paragraphIds: [],
         paragraphById: {},
         translatedCount: 0,
+        failedParagraphIndices: [],
         pendingCharacterDictionaryReview: null,
       });
       return;
@@ -137,11 +139,13 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         nextUrl: content.next_url,
         sourceUrl: content.source_url,
       },
+      isTranslating: false,
       translatedTitle: content.translatedTitle,
       translatedSubtitle: content.translatedSubtitle,
       paragraphIds: ids,
       paragraphById: byId,
       translatedCount: count,
+      failedParagraphIndices: [],
       pendingCharacterDictionaryReview: null,
     });
   },

@@ -5,6 +5,7 @@ import { useTranslation } from './useTranslation';
 import { useDebugStore } from '../stores/debugStore';
 import { useSeriesStore } from '../stores/seriesStore';
 import { useTranslationStore } from '../stores/translationStore';
+import { useUIStore } from '../stores/uiStore';
 import { useUpdateStore } from '../stores/updateStore';
 import type { TranslationProgress } from '../types';
 import { resumeAfterResetAll, suspendForResetAll } from '../utils/resetAllGate';
@@ -60,7 +61,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 let container: HTMLDivElement;
 let root: Root;
 type ParseAndTranslate = (url: string) => Promise<void>;
-type RetryFailedParagraphs = () => Promise<void>;
+type RetryFailedParagraphs = (signal?: AbortSignal) => Promise<void>;
 
 let parseAndTranslate: ParseAndTranslate | null = null;
 let dictionary: Pick<ReturnType<typeof useTranslation>, 'getCharacterDictionary' | 'saveCharacterDictionary'> | null = null;
@@ -325,6 +326,382 @@ describe('useTranslation interactive flow', () => {
     expect(batchProgressWhenInteractive).toBeNull();
     expect(useSeriesStore.getState().batchProgress).toBeNull();
     expect(useTranslationStore.getState().isTranslating).toBe(true);
+  });
+});
+
+describe('retryFailedParagraphs unfinished paragraphs', () => {
+  type Handler = (event: { payload: unknown }) => void;
+  let handlers: Map<string, Handler>;
+  let retryCalls: { paragraphs: string[]; originalIndices: number[] }[];
+  let settleRetry: { resolve: () => void; reject: (error: unknown) => void } | null;
+
+  // Original index 0 is the title; chapters without a subtitle map p-N to index N.
+  const setChapter = (novelId: string, prefix: string) => {
+    useTranslationStore.getState().setChapterContent({
+      site: 'syosetu',
+      novel_id: novelId,
+      novel_title: '작품',
+      chapter_number: 2,
+      content_hash: `hash-${novelId}`,
+      title: `${prefix}제목`,
+      subtitle: '',
+      paragraphs: [1, 2, 3, 4].map((n) => ({ id: `p-${n}`, original: `${prefix}원문${n}`, isSpacer: false })),
+      prev_url: null,
+      next_url: null,
+      source_url: `https://example.com/${novelId}`,
+    });
+  };
+
+  const emit = (event: string, payload: unknown) => {
+    act(() => {
+      handlers.get(event)?.({ payload });
+    });
+  };
+
+  // Returns the pending retry inside an object: an async function returning the
+  // promise itself would wait for it, and it settles only when the test settles it.
+  const startRetry = async () => {
+    let finished!: Promise<void>;
+    await act(async () => {
+      finished = retryFailedParagraphs!();
+      await vi.waitFor(() => expect(settleRetry).not.toBeNull());
+    });
+    return { finished };
+  };
+
+  const settle = async ({ finished }: { finished: Promise<void> }, outcome: 'resolve' | 'reject') => {
+    await act(async () => {
+      const current = settleRetry!;
+      settleRetry = null;
+      if (outcome === 'resolve') current.resolve();
+      else current.reject('provider rejected');
+      await finished;
+    });
+  };
+
+  const failedState = () => {
+    const { failedParagraphIndices, isTranslating } = useTranslationStore.getState();
+    return { failedParagraphIndices, isTranslating };
+  };
+
+  beforeEach(async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    handlers = new Map();
+    retryCalls = [];
+    settleRetry = null;
+    vi.clearAllMocks();
+    useUpdateStore.setState({ status: 'idle' });
+    useTranslationStore.setState({ isTranslating: false, translatedTitle: undefined, translatedSubtitle: undefined });
+    listenMock.mockImplementation(async (event, handler) => {
+      handlers.set(event, handler);
+      return () => {
+        if (handlers.get(event) === handler) handlers.delete(event);
+      };
+    });
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command !== 'translate_paragraphs_streaming') return null;
+      const { request } = args as { request: { paragraphs: string[]; originalIndices: number[] } };
+      retryCalls.push({ paragraphs: request.paragraphs, originalIndices: request.originalIndices });
+      return new Promise<null>((resolve, reject) => {
+        settleRetry = { resolve: () => resolve(null), reject };
+      });
+    });
+    setChapter('n-a', 'A');
+    useTranslationStore.getState().setFailedParagraphIndices([0, 2, 4]);
+    await act(async () => {
+      root.render(createElement(TranslationHarness));
+    });
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    listenMock.mockImplementation(async () => vi.fn<() => void>());
+    vi.clearAllMocks();
+  });
+
+  it('keeps the failed paragraphs listed while the retry runs and hides the retry action', async () => {
+    const finished = await startRetry();
+
+    expect(retryCalls).toEqual([
+      { paragraphs: ['A제목', 'A원문2', 'A원문4'], originalIndices: [0, 2, 4] },
+    ]);
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 2, 4], isTranslating: true });
+
+    await settle(finished, 'reject');
+  });
+
+  it('does not submit a retry cancelled during listener registration', async () => {
+    const controller = new AbortController();
+    const unsubscribe = vi.fn<() => void>();
+    listenMock.mockImplementationOnce(async () => {
+      controller.abort();
+      return unsubscribe;
+    });
+    invokeMock.mockImplementation(async () => null);
+
+    await act(async () => {
+      await retryFailedParagraphs!(controller.signal);
+    });
+
+    expect(invokeMock).not.toHaveBeenCalledWith('translate_paragraphs_streaming', expect.anything());
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(handlers.size).toBe(0);
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 2, 4], isTranslating: false });
+  });
+
+  it('releases partial listeners and the retry lock if registration fails', async () => {
+    const unsubscribe = vi.fn<() => void>();
+    listenMock.mockResolvedValueOnce(unsubscribe).mockRejectedValueOnce(new Error('listen rejected'));
+
+    await act(async () => {
+      await retryFailedParagraphs!();
+    });
+
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(retryCalls).toEqual([]);
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 2, 4], isTranslating: false });
+  });
+
+  it('does not count a preview as delivered or overwrite an unrelated paragraph', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'preview', is_complete: false });
+    emit('translation-chunk', { paragraph_id: 'p-3', text: 'unrelated', is_complete: true });
+    await settle(finished, 'reject');
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 2, 4], isTranslating: false });
+    const { paragraphById } = useTranslationStore.getState();
+    expect(paragraphById['p-2']?.translated).toBeUndefined();
+    expect(paragraphById['p-3']?.translated).toBeUndefined();
+  });
+
+  it('does not stop a new chapter when an earlier retry is rejected', async () => {
+    const finished = await startRetry();
+    setChapter('n-b', 'B');
+    useTranslationStore.getState().setIsTranslating(true);
+    await settle(finished, 'reject');
+    expect(failedState()).toEqual({ failedParagraphIndices: [], isTranslating: true });
+  });
+
+  it('restores every submitted paragraph when the command is rejected', async () => {
+    const finished = await startRetry();
+    await settle(finished, 'reject');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 2, 4], isTranslating: false });
+
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A제목', 'A원문2', 'A원문4'], originalIndices: [0, 2, 4] });
+    await settle(next, 'reject');
+  });
+
+  it('keeps only paragraphs without a translation when the command is rejected after partial success', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'title', text: 'A번역제목', is_complete: true });
+    await settle(finished, 'reject');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [2, 4], isTranslating: false });
+    expect(useTranslationStore.getState().translatedTitle).toBe('A번역제목');
+  });
+
+  it('restores every submitted paragraph when the retry is stopped before progress', async () => {
+    const finished = await startRetry();
+    emit('translation-complete', { success: false, total: 3, failed_count: 0, stopped: true });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 2, 4], isTranslating: false });
+
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A제목', 'A원문2', 'A원문4'], originalIndices: [0, 2, 4] });
+    await settle(next, 'reject');
+  });
+
+  it('retries only unfinished paragraphs after a stop that follows partial success', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-4', text: '', is_complete: true });
+    emit('translation-complete', { success: false, total: 3, failed_count: 0, stopped: true });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 4], isTranslating: false });
+    expect(useTranslationStore.getState().paragraphById['p-2']?.translated).toBe('A번역2');
+
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A제목', 'A원문4'], originalIndices: [0, 4] });
+    await settle(next, 'reject');
+  });
+
+  it('keeps paragraphs without a translation when the retry completes with failures', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'title', text: 'A번역제목', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    emit('translation-failed-paragraphs', { failed_indices: [4], total: 3 });
+    emit('translation-complete', { success: false, total: 3, failed_count: 1 });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [4], isTranslating: false });
+
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A원문4'], originalIndices: [4] });
+    await settle(next, 'reject');
+  });
+
+  it('does not retry delivered paragraphs again after a terminal chunk failure', async () => {
+    // The backend reports a whole failed provider chunk, including paragraphs it already streamed and cached.
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'title', text: 'A번역제목', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    emit('translation-failed-paragraphs', { failed_indices: [0, 2, 4], total: 3 });
+    emit('translation-complete', { success: false, total: 3, failed_count: 3 });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [4], isTranslating: false });
+
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A원문4'], originalIndices: [4] });
+    await settle(next, 'reject');
+  });
+
+  it('resubmits exactly the undelivered paragraphs when final persistence rejects the command', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'title', text: 'A번역제목', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-4', text: 'A번역4', is_complete: true });
+    emit('translation-failed-paragraphs', { failed_indices: [2], total: 3 });
+    await settle(finished, 'reject');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [2], isTranslating: false });
+
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A원문2'], originalIndices: [2] });
+    await settle(next, 'reject');
+  });
+
+  it('maps subtitle chapters when a stop follows usable progress', async () => {
+    // With a subtitle, index 1 is the subtitle and p-N maps to index N + 1.
+    useTranslationStore.getState().setChapterContent({
+      site: 'syosetu',
+      novel_id: 'n-s',
+      novel_title: '작품',
+      chapter_number: 2,
+      content_hash: 'hash-n-s',
+      title: 'S제목',
+      subtitle: 'S부제',
+      paragraphs: [1, 2, 3, 4].map((n) => ({ id: `p-${n}`, original: `S원문${n}`, isSpacer: false })),
+      prev_url: null,
+      next_url: null,
+      source_url: 'https://example.com/n-s',
+    });
+    useTranslationStore.getState().setFailedParagraphIndices([1, 3, 5]);
+
+    const finished = await startRetry();
+    expect(retryCalls[0]).toEqual({ paragraphs: ['S부제', 'S원문2', 'S원문4'], originalIndices: [1, 3, 5] });
+    emit('translation-chunk', { paragraph_id: 'subtitle', text: 'S번역부제', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-4', text: 'S번역4', is_complete: true });
+    emit('translation-complete', { success: false, total: 3, failed_count: 0, stopped: true });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [3], isTranslating: false });
+    expect(useTranslationStore.getState().translatedSubtitle).toBe('S번역부제');
+    expect(useTranslationStore.getState().paragraphById['p-4']?.translated).toBe('S번역4');
+
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['S원문2'], originalIndices: [3] });
+    await settle(next, 'reject');
+  });
+
+  it('reports the remaining count, not the whole failed provider chunk, after partial success', async () => {
+    useUIStore.setState({ toast: null });
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'title', text: 'A번역제목', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    emit('translation-failed-paragraphs', { failed_indices: [0, 2, 4], total: 3 });
+    emit('translation-complete', { success: false, total: 3, failed_count: 3, input_tokens: 0, output_tokens: 0 });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [4], isTranslating: false });
+    expect(useUIStore.getState().toast).toEqual({
+      type: 'error',
+      message: '일부 번역 실패',
+      detail: '1개 항목이 여전히 실패했습니다.',
+    });
+  });
+
+  it('keeps an undelivered final paragraph for the next retry when the command rejects', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'title', text: 'A번역제목', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    await settle(finished, 'reject');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [4], isTranslating: false });
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A원문4'], originalIndices: [4] });
+    await settle(next, 'reject');
+  });
+
+  it('retries exactly the held paragraph when only its same-source sibling was delivered', async () => {
+    useTranslationStore.getState().setFailedParagraphIndices([2, 4]);
+    const finished = await startRetry();
+    expect(retryCalls[0]).toEqual({ paragraphs: ['A원문2', 'A원문4'], originalIndices: [2, 4] });
+    emit('translation-chunk', { paragraph_id: 'p-4', text: 'B', is_complete: true });
+    await settle(finished, 'reject');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [2], isTranslating: false });
+    const next = await startRetry();
+    expect(retryCalls[1]).toEqual({ paragraphs: ['A원문2'], originalIndices: [2] });
+    await settle(next, 'reject');
+  });
+
+  it('does not count whitespace-only text as a delivered translation', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'p-2', text: ' \n ', is_complete: true });
+    emit('translation-complete', { success: false, total: 3, failed_count: 0, stopped: true });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [0, 2, 4], isTranslating: false });
+  });
+
+  it('clears the list when every submitted paragraph succeeds', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'title', text: 'A번역제목', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-4', text: 'A번역4', is_complete: true });
+    emit('translation-complete', { success: true, total: 3, failed_count: 0 });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [], isTranslating: false });
+  });
+
+  it('submits only indices that map to chapter text, so the command receives aligned lists', async () => {
+    useTranslationStore.getState().setFailedParagraphIndices([2, 9]);
+
+    const finished = await startRetry();
+    expect(retryCalls).toEqual([{ paragraphs: ['A원문2'], originalIndices: [2] }]);
+    await settle(finished, 'reject');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [2], isTranslating: false });
+  });
+
+  it('does not carry failures of a stopped retry into a chapter opened before its late events', async () => {
+    const finished = await startRetry();
+    setChapter('n-b', 'B');
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    emit('translation-failed-paragraphs', { failed_indices: [4], total: 3 });
+    emit('translation-complete', { success: false, total: 3, failed_count: 1 });
+    await settle(finished, 'resolve');
+
+    expect(useTranslationStore.getState().chapter?.novelId).toBe('n-b');
+    expect(failedState()).toEqual({ failedParagraphIndices: [], isTranslating: false });
+    expect(useTranslationStore.getState().paragraphById['p-2']?.translated).toBeUndefined();
+  });
+
+  it('does not restore failures of a rejected retry into a chapter opened before the rejection', async () => {
+    const finished = await startRetry();
+    setChapter('n-b', 'B');
+    await settle(finished, 'reject');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [], isTranslating: false });
   });
 });
 

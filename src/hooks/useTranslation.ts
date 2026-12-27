@@ -701,7 +701,7 @@ await invoke('start_batch_translation', {
       }
   }, [showError]);
 
-  const retryFailedParagraphs = useCallback(async () => {
+  const retryFailedParagraphs = useCallback(async (signal?: AbortSignal) => {
     if (isUpdateInstallationActive(useUpdateStore.getState().status)) {
       showError(
         translationStatusMessages.updateInstallingTitle,
@@ -709,14 +709,16 @@ await invoke('start_batch_translation', {
       );
       return;
     }
+    const retryChapter = useTranslationStore.getState().chapter;
     const chapterContent = useTranslationStore.getState().getChapterContent();
     const failedOriginalIndices = useTranslationStore.getState().failedParagraphIndices;
     
-    if (!chapterContent || failedOriginalIndices.length === 0) return;
+    if (!chapterContent || !failedOriginalIndices.length || useTranslationStore.getState().isTranslating) return;
 
     const hasSubtitle = Boolean(chapterContent.subtitle);
     
     const retryTexts: string[] = [];
+    const retryIndices: number[] = [];
     
     failedOriginalIndices.forEach((origIdx) => {
       if (origIdx === 0) {
@@ -726,74 +728,96 @@ await invoke('start_batch_translation', {
       } else {
         const paragraphIdx = hasSubtitle ? origIdx - 2 : origIdx - 1;
         const paragraph = chapterContent.paragraphs[paragraphIdx];
-        if (paragraph?.original) {
-          retryTexts.push(paragraph.original);
-        }
+        if (!paragraph?.original) return;
+        retryTexts.push(paragraph.original);
       }
+      retryIndices.push(origIdx);
     });
 
     if (retryTexts.length === 0) return;
 
+    // setChapterContent replaces the chapter object, so identity marks the chapter this retry belongs to.
+    const isRetryChapter = () => useTranslationStore.getState().chapter === retryChapter;
+    // The backend emits a chunk only for processed text it cached or returned as a final result, so a chunk confirms success.
+    const translatedIndices = new Set<number>();
+    let failureReported = false;
+    let finished = false;
+    const unlisteners: (() => void)[] = [];
+    // The failed list stays untouched until the run ends; isTranslating hides the retry action meanwhile.
+    const finishRetry = (remaining: number[]) => {
+      if (finished) return;
+      finished = true;
+      unlisteners.forEach((unlisten) => unlisten());
+      if (isRetryChapter()) {
+        setFailedParagraphIndices(remaining);
+        setIsTranslating(false);
+      }
+    };
+    const untranslatedIndices = () => retryIndices.filter((index) => !translatedIndices.has(index));
+
     setBatchProgress(null);
     setIsTranslating(true);
-    clearFailedParagraphIndices();
-
-    const unlistenChunk = await listen<TranslationChunk>('translation-chunk', (event) => {
-      const paragraphId = event.payload.paragraph_id;
-      
-      let originalIdx: number;
-      if (paragraphId === 'title') {
-        originalIdx = 0;
-      } else if (paragraphId === 'subtitle') {
-        originalIdx = 1;
-      } else if (paragraphId.startsWith('p-')) {
-        const pNum = parseInt(paragraphId.slice(2), 10);
-        originalIdx = hasSubtitle ? pNum + 1 : pNum;
-      } else {
-        return;
-      }
-      
-      if (originalIdx === 0) {
-        updateTitleTranslation(event.payload.text, undefined);
-      } else if (originalIdx === 1 && hasSubtitle) {
-        updateTitleTranslation(undefined, event.payload.text);
-      } else {
-        const paragraphIdx = hasSubtitle ? originalIdx - 2 : originalIdx - 1;
-        updateParagraphTranslation(`p-${paragraphIdx + 1}`, event.payload.text);
-      }
-    });
-
-    const unlistenFailed = await listen<{ failed_indices: number[]; total: number }>('translation-failed-paragraphs', (event) => {
-      setFailedParagraphIndices(event.payload.failed_indices);
-      if (event.payload.failed_indices.length > 0) {
-        showError(
-          '일부 번역 실패',
-          `${event.payload.failed_indices.length}개 항목이 여전히 실패했습니다.`
-        );
-      }
-    });
-
-    const unlistenError = await listen<{ error_type: string; title: string; message: string; request_preview?: string; response_preview?: string }>('translation-error', (event) => {
-      const { title, message, request_preview, response_preview } = event.payload;
-      addDebugLog('error', `${title}: ${message}`);
-      if (request_preview) {
-        addDebugLog('error', `[Request] ${request_preview}`);
-      }
-      if (response_preview) {
-        addDebugLog('error', `[Response] ${response_preview}`);
-      }
-      showError(title, message);
-    });
-
-    const unlistenComplete = await listen<{ success: boolean; total: number; failed_count: number }>('translation-complete', async () => {
-      unlistenChunk();
-      unlistenFailed();
-      unlistenError();
-      unlistenComplete();
-      setIsTranslating(false);
-    });
 
     try {
+      unlisteners.push(await listen<TranslationChunk>('translation-chunk', (event) => {
+        if (!isRetryChapter() || !event.payload.is_complete || !event.payload.text.trim()) return;
+        const paragraphId = event.payload.paragraph_id;
+
+        let originalIdx: number;
+        if (paragraphId === 'title') {
+          originalIdx = 0;
+        } else if (hasSubtitle && paragraphId === 'subtitle') {
+          originalIdx = 1;
+        } else if (/^p-[1-9]\d*$/.test(paragraphId)) {
+          const pNum = Number(paragraphId.slice(2));
+          originalIdx = hasSubtitle ? pNum + 1 : pNum;
+        } else {
+          return;
+        }
+        if (!retryIndices.includes(originalIdx)) return;
+        translatedIndices.add(originalIdx);
+
+        if (originalIdx === 0) {
+          updateTitleTranslation(event.payload.text, undefined);
+        } else if (originalIdx === 1 && hasSubtitle) {
+          updateTitleTranslation(undefined, event.payload.text);
+        } else {
+          const paragraphIdx = hasSubtitle ? originalIdx - 2 : originalIdx - 1;
+          updateParagraphTranslation(`p-${paragraphIdx + 1}`, event.payload.text);
+        }
+      }));
+
+      unlisteners.push(await listen<{ failed_indices: number[]; total: number }>('translation-failed-paragraphs', (event) => {
+        if (!isRetryChapter()) return;
+        failureReported = event.payload.failed_indices.length > 0;
+      }));
+
+      unlisteners.push(await listen<{ error_type: string; title: string; message: string; request_preview?: string; response_preview?: string }>('translation-error', (event) => {
+        if (!isRetryChapter()) return;
+        const { title, message, request_preview, response_preview } = event.payload;
+        addDebugLog('error', `${title}: ${message}`);
+        if (request_preview) {
+          addDebugLog('error', `[Request] ${request_preview}`);
+        }
+        if (response_preview) {
+          addDebugLog('error', `[Response] ${response_preview}`);
+        }
+        showError(title, message);
+      }));
+
+      // A stopped run reports no failure list. Keep only indices without a confirmed delivery.
+      unlisteners.push(await listen('translation-complete', () => {
+        const remaining = untranslatedIndices();
+        finishRetry(remaining);
+        if (failureReported && remaining.length > 0 && isRetryChapter()) {
+          showError('일부 번역 실패', `${remaining.length}개 항목이 여전히 실패했습니다.`);
+        }
+      }));
+
+      if (signal?.aborted || !isRetryChapter()) {
+        finishRetry(untranslatedIndices());
+        return;
+      }
       await invoke('translate_paragraphs_streaming', {
         request: {
           site: chapterContent.site,
@@ -802,18 +826,14 @@ await invoke('start_batch_translation', {
           contentHash: chapterContent.content_hash,
           paragraphs: retryTexts,
           hasSubtitle,
-          originalIndices: failedOriginalIndices,
+          originalIndices: retryIndices,
         },
       });
     } catch (err) {
-      unlistenChunk();
-      unlistenFailed();
-      unlistenError();
-      unlistenComplete();
-      setIsTranslating(false);
-      showError('재시도 실패', String(err));
+      finishRetry(untranslatedIndices());
+      if (isRetryChapter()) showError('재시도 실패', String(err));
     }
-  }, [setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, translationStatusMessages]);
+  }, [setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, setFailedParagraphIndices, addDebugLog, translationStatusMessages]);
 
   const exportNovel = useCallback(async (request: ExportRequest) => {
       try {

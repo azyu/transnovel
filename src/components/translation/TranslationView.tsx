@@ -53,6 +53,7 @@ export const TranslationView: React.FC = () => {
   const [dictionarySaving, setDictionarySaving] = useState(false);
   const [addingWatchlist, setAddingWatchlist] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const retryController = useRef<AbortController | null>(null);
   const [isStopping, setIsStopping] = useState(false);
   const isDark = theme === 'dark';
   const localeMessages = getMessages(language);
@@ -137,6 +138,7 @@ export const TranslationView: React.FC = () => {
   }, [checkApiConfig]);
 
   const handleStop = async () => {
+    retryController.current?.abort();
     setIsStopping(true);
     try {
       await invoke('stop_translation');
@@ -439,9 +441,15 @@ export const TranslationView: React.FC = () => {
                   className="shrink-0 whitespace-nowrap"
                   variant="secondary"
                   onClick={async () => {
+                    const controller = new AbortController();
+                    retryController.current = controller;
                     setRetrying(true);
-                    await retryFailedParagraphs();
-                    setRetrying(false);
+                    try {
+                      await retryFailedParagraphs(controller.signal);
+                    } finally {
+                      retryController.current = null;
+                      setRetrying(false);
+                    }
                   }}
                   disabled={retrying}
                 >

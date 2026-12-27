@@ -129,6 +129,17 @@ describe('useTranslationStore', () => {
       expect(useTranslationStore.getState().translatedCount).toBe(0);
     });
 
+    it('should not count whitespace-only text as translated but keep valid text unchanged', () => {
+      const { updateParagraphTranslation } = useTranslationStore.getState();
+
+      updateParagraphTranslation('p-1', ' \n ');
+      expect(useTranslationStore.getState().translatedCount).toBe(0);
+
+      updateParagraphTranslation('p-1', '  번역1 ');
+      expect(useTranslationStore.getState().translatedCount).toBe(1);
+      expect(useTranslationStore.getState().paragraphById['p-1'].translated).toBe('  번역1 ');
+    });
+
     it('should not change count when updating already translated paragraph', () => {
       const { updateParagraphTranslation } = useTranslationStore.getState();
       
@@ -200,6 +211,30 @@ describe('useTranslationStore', () => {
       expect(useTranslationStore.getState().failedParagraphIndices).toEqual([1, 3, 5]);
       
       clearFailedParagraphIndices();
+      expect(useTranslationStore.getState().failedParagraphIndices).toEqual([]);
+    });
+
+    it('should drop failed indices when another chapter is loaded or the chapter is cleared', () => {
+      const { setChapterContent, setFailedParagraphIndices } = useTranslationStore.getState();
+      const chapter = (novelId: string) => ({
+        site: 'syosetu',
+        novel_id: novelId,
+        content_hash: `hash-${novelId}`,
+        title: 'タイトル',
+        subtitle: '',
+        paragraphs: [{ id: 'p-1', original: '本文' }],
+        prev_url: null,
+        next_url: null,
+        source_url: `https://example.com/${novelId}`,
+      });
+
+      setChapterContent(chapter('n-a'));
+      setFailedParagraphIndices([1]);
+      setChapterContent(chapter('n-b'));
+      expect(useTranslationStore.getState().failedParagraphIndices).toEqual([]);
+
+      setFailedParagraphIndices([1]);
+      setChapterContent(null);
       expect(useTranslationStore.getState().failedParagraphIndices).toEqual([]);
     });
   });

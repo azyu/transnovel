@@ -767,8 +767,9 @@ async fn apply_gemini_delta<R: tauri::Runtime>(
             if let Some(chunk) =
                 accept_streamed_chunk(chunk, original_indices, has_subtitle, emitted_indices)
             {
-                cache_writer.cache_completed_chunk(&chunk).await;
-                let _ = app_handle.emit("translation-chunk", chunk);
+                if let Some(chunk) = cache_writer.cache_completed_chunk(&chunk).await {
+                    let _ = app_handle.emit("translation-chunk", chunk);
+                }
             }
         }
     }

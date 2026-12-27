@@ -79,6 +79,7 @@ vi.mock('../common/DebugPanel', () => ({
 }));
 
 const addWatchlistItem = vi.fn(async () => {});
+const retryFailedParagraphs = vi.fn<(signal?: AbortSignal) => Promise<void>>(async () => {});
 
 vi.mock('../../hooks/useWatchlist', () => ({
   useWatchlist: () => ({
@@ -89,7 +90,7 @@ vi.mock('../../hooks/useWatchlist', () => ({
 vi.mock('../../hooks/useTranslation', () => ({
   useTranslation: () => ({
     parseAndTranslate: vi.fn(async () => {}),
-    retryFailedParagraphs: vi.fn(async () => {}),
+    retryFailedParagraphs,
     getCharacterDictionary: vi.fn(async () => []),
     saveCharacterDictionary: vi.fn(async () => {}),
   }),
@@ -191,6 +192,51 @@ describe('TranslationView', () => {
     (messages.translation as { navigation?: unknown }).navigation = originalNavigationMessages;
     (messages.translation as { dictionary?: unknown }).dictionary = originalDictionaryMessages;
     vi.clearAllMocks();
+  });
+
+  it('cancels a pending retry when stop is clicked before the command starts', async () => {
+    let signal: AbortSignal | undefined;
+    let release!: () => void;
+    retryFailedParagraphs.mockImplementationOnce(async (pending) => {
+      signal = pending;
+      useTranslationStore.setState({ isTranslating: true });
+      await new Promise<void>((resolve) => { release = resolve; });
+      useTranslationStore.setState({ isTranslating: false });
+    });
+    useTranslationStore.setState({ failedParagraphIndices: [1], isTranslating: false });
+    const click = (label: string) => act(async () => {
+      Array.from(container.querySelectorAll('button')).find((button) => button.textContent === label)!.click();
+    });
+    await act(async () => { root.render(<TranslationView />); });
+    await click(messages.translation.translation.retry);
+    await click(messages.translation.translation.stop);
+    await act(async () => { release(); });
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it('offers the retry action with the failed count only while no translation runs', async () => {
+    const retryButton = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent === messages.translation.translation.retry,
+      );
+    useTranslationStore.setState({ failedParagraphIndices: [0, 4], isTranslating: false });
+
+    await act(async () => {
+      root.render(<TranslationView />);
+    });
+
+    expect(retryButton()).toBeDefined();
+    expect(container.textContent).toContain(messages.translation.translation.failedItems(2));
+
+    await act(async () => {
+      useTranslationStore.setState({ isTranslating: true });
+    });
+    expect(retryButton()).toBeUndefined();
+
+    await act(async () => {
+      useTranslationStore.setState({ isTranslating: false, failedParagraphIndices: [] });
+    });
+    expect(retryButton()).toBeUndefined();
   });
 
   it('disables add-to-watchlist button when the current work is already registered', async () => {

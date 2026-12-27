@@ -82,6 +82,7 @@ pub enum ApiClient {
 
 - Reuse existing event names and payload shapes unless the task explicitly changes the frontend contract.
 - Emit `translation-chunk` only for completed paragraphs.
+- A `translation-chunk` carries post-substitution text that the cache already holds or that persistence has written. The frontend retry treats an emitted chunk as a finished paragraph and drops it from the retry list, so do not emit raw provider text, whitespace-only text, or a final paragraph before its cache write or persistence succeeds.
 - Keep `translation-complete`, `translation-error`, `translation-failed-paragraphs`, `translation-progress`, `batch-translation-complete`, and `chapter-completed` aligned with the current frontend listeners.
 
 ## Safety Boundaries
