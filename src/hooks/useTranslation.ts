@@ -230,6 +230,7 @@ export const useTranslation = () => {
   const setFailedParagraphIndices = useTranslationStore((s) => s.setFailedParagraphIndices);
   const clearFailedParagraphIndices = useTranslationStore((s) => s.clearFailedParagraphIndices);
   const setPendingCharacterDictionaryReview = useTranslationStore((s) => s.setPendingCharacterDictionaryReview);
+  const beginChapterLoad = useTranslationStore((s) => s.beginChapterLoad);
   
   const setChapterList = useSeriesStore((s) => s.setChapterList);
   const setBatchProgress = useSeriesStore((s) => s.setBatchProgress);
@@ -319,7 +320,10 @@ export const useTranslation = () => {
   // Runs in the background and never raises an error toast: the chapter on screen is
   // already complete, and the next one is translated normally if the prefetch fails.
   const prefetchNextChapter = useCallback((site: string, novelId: string, nextUrl: string | null) => {
-    if (isUpdateInstallationActive(useUpdateStore.getState().status)) {
+    if (
+      isUpdateInstallationActive(useUpdateStore.getState().status)
+      || useTranslationStore.getState().prefetchSwitchedOff
+    ) {
       return;
     }
 
@@ -339,7 +343,65 @@ export const useTranslation = () => {
       });
   }, [addDebugLog, refreshCompletedChapters]);
 
+  // Runs after a chapter became fully translated, by its first run or by a retry.
+  const finishCompletedChapter = useCallback(async ({
+    site,
+    novelId,
+    nextUrl,
+    loadId,
+    completedChapter,
+    beforePrefetch,
+  }: {
+    site: string;
+    novelId: string;
+    nextUrl: string | null;
+    loadId: number;
+    completedChapter: ReturnType<typeof useTranslationStore.getState>['chapter'];
+    beforePrefetch?: () => Promise<void>;
+  }) => {
+    try {
+      await refreshCompletedChapters(site, novelId);
+    } catch (err) {
+      addDebugLog('error', `Failed to refresh completed chapters: ${err}`);
+    }
+
+    await beforePrefetch?.();
+
+    if (!nextUrl || !completedChapter) {
+      return;
+    }
+
+    // Saving reviewed dictionary entries changes the translation context, which
+    // would throw away a prefetch started now, so wait until no review is open.
+    // Then prefetch only if this load is still the active one and its chapter is
+    // still on screen. Loading any chapter, this one included, replaces the object.
+    const prefetchWhenReviewIsClosed = (state: ReturnType<typeof useTranslationStore.getState>) => {
+      if (
+        state.chapterLoadId !== loadId
+        || state.chapter !== completedChapter
+        || state.prefetchRequestedLoadId === loadId
+      ) {
+        return true;
+      }
+      if (state.pendingCharacterDictionaryReview !== null) {
+        return false;
+      }
+      // Claim first: the store update runs the subscribers again.
+      useTranslationStore.setState({ prefetchRequestedLoadId: loadId });
+      prefetchNextChapter(site, novelId, nextUrl);
+      return true;
+    };
+    if (!prefetchWhenReviewIsClosed(useTranslationStore.getState())) {
+      const unsubscribeReview = useTranslationStore.subscribe((state) => {
+        if (prefetchWhenReviewIsClosed(state)) {
+          unsubscribeReview();
+        }
+      });
+    }
+  }, [addDebugLog, prefetchNextChapter, refreshCompletedChapters]);
+
   const parseChapter = useCallback(async (url: string) => {
+    const loadId = beginChapterLoad();
     setLoading(true);
     setError(null);
     try {
@@ -360,6 +422,7 @@ export const useTranslation = () => {
         prev_url: content.prev_url,
         next_url: content.next_url,
         source_url: url,
+        load_id: loadId,
       });
 
       const viewedUpdate = await markViewedChapter(
@@ -397,7 +460,7 @@ export const useTranslation = () => {
     } finally {
       setLoading(false);
     }
-  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, showError]);
+  }, [beginChapterLoad, markWatchlistEpisodeViewed, setChapterContent, setChapterList, showError]);
 
   const parseAndTranslate = useCallback(async (url: string) => {
     if (useTranslationStore.getState().isTranslating) {
@@ -412,6 +475,7 @@ export const useTranslation = () => {
       return;
     }
     
+    const loadId = beginChapterLoad();
     setLoading(true);
     setError(null);
     
@@ -435,6 +499,7 @@ export const useTranslation = () => {
         prev_url: content.prev_url,
         next_url: content.next_url,
         source_url: url,
+        load_id: loadId,
       });
 
       const viewedUpdate = await markViewedChapter(
@@ -517,8 +582,8 @@ export const useTranslation = () => {
         showError(title, message);
       });
 
-      const unlistenComplete = await listen<{ success: boolean; total: number; failed_count: number; input_tokens: number; output_tokens: number }>('translation-complete', async (event) => {
-        const { success, total, failed_count, input_tokens, output_tokens } = event.payload;
+      const unlistenComplete = await listen<{ success: boolean; stopped?: boolean; total: number; failed_count: number; input_tokens: number; output_tokens: number }>('translation-complete', async (event) => {
+        const { success, stopped, total, failed_count, input_tokens, output_tokens } = event.payload;
         addDebugLog('complete', `Translation complete: ${success ? 'SUCCESS' : 'PARTIAL FAILURE'} (${total - failed_count}/${total})`);
         unlistenChunk();
         unlistenFailed();
@@ -541,40 +606,27 @@ export const useTranslation = () => {
         
         if (content.chapter_number > 0 && success) {
           const completedChapter = useTranslationStore.getState().chapter;
+          await finishCompletedChapter({
+            site: content.site,
+            novelId: content.novel_id,
+            nextUrl: stopped ? null : content.next_url,
+            loadId,
+            completedChapter: completedChapter?.sourceUrl === url ? completedChapter : null,
+            beforePrefetch: async () => {
+              try {
+                await maybePrepareCharacterDictionaryReview(reviewContent);
+              } catch (err) {
+                addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
+              }
+            },
+          });
+        } else if (stopped && content.chapter_number > 0) {
+          addDebugLog('warn', `Chapter ${content.chapter_number} translation was stopped`);
+          // A Stop can arrive after the complete result was saved.
           try {
             await refreshCompletedChapters(content.site, content.novel_id);
           } catch (err) {
             addDebugLog('error', `Failed to refresh completed chapters: ${err}`);
-          }
-
-          try {
-            await maybePrepareCharacterDictionaryReview(reviewContent);
-          } catch (err) {
-            addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
-          }
-
-          if (content.next_url && completedChapter?.sourceUrl === url) {
-            // Saving reviewed dictionary entries changes the translation context, which
-            // would throw away a prefetch started now, so wait until no review is open.
-            // Then prefetch only if this load of the chapter is still on screen. Loading
-            // any chapter, this one included, replaces the chapter object.
-            const prefetchWhenReviewIsClosed = (state: ReturnType<typeof useTranslationStore.getState>) => {
-              if (state.chapter !== completedChapter) {
-                return true;
-              }
-              if (state.pendingCharacterDictionaryReview !== null) {
-                return false;
-              }
-              prefetchNextChapter(content.site, content.novel_id, content.next_url);
-              return true;
-            };
-            if (!prefetchWhenReviewIsClosed(useTranslationStore.getState())) {
-              const unsubscribeReview = useTranslationStore.subscribe((state) => {
-                if (prefetchWhenReviewIsClosed(state)) {
-                  unsubscribeReview();
-                }
-              });
-            }
           }
         } else if (!success && content.chapter_number > 0) {
           addDebugLog('warn', `Chapter ${content.chapter_number} NOT marked as completed due to ${failed_count} failed translations`);
@@ -645,7 +697,7 @@ export const useTranslation = () => {
       setLoading(false);
       setIsTranslating(false);
     }
-  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, prefetchNextChapter, translationStatusMessages]);
+  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, beginChapterLoad, finishCompletedChapter, translationStatusMessages]);
 
   const translateText = useCallback(async (site: string, novelId: string, text: string, note?: string) => {
     if (isUpdateInstallationActive(useUpdateStore.getState().status)) {
@@ -805,6 +857,10 @@ await invoke('start_batch_translation', {
 
     if (retryTexts.length === 0) return;
 
+    // The load of the chapter that is retried, not the active load: a navigation that
+    // started before this retry must keep the retry from scheduling a prefetch.
+    const retriedChapter = useTranslationStore.getState().chapter;
+
     setBatchProgress(null);
     setIsTranslating(true);
     clearFailedParagraphIndices();
@@ -856,12 +912,47 @@ await invoke('start_batch_translation', {
       showError(title, message);
     });
 
-    const unlistenComplete = await listen<{ success: boolean; total: number; failed_count: number }>('translation-complete', async () => {
+    const unlistenComplete = await listen<{ success: boolean; stopped?: boolean; total: number; failed_count: number }>('translation-complete', async (event) => {
       unlistenChunk();
       unlistenFailed();
       unlistenError();
       unlistenComplete();
       setIsTranslating(false);
+
+      const { success, stopped } = event.payload;
+      if (
+        success
+        && !stopped
+        && useTranslationStore.getState().failedParagraphIndices.length === 0
+        && chapterContent.chapter_number > 0
+      ) {
+        await finishCompletedChapter({
+          site: chapterContent.site,
+          novelId: chapterContent.novel_id,
+          nextUrl: chapterContent.next_url,
+          loadId: retriedChapter?.loadId ?? 0,
+          completedChapter: retriedChapter,
+          beforePrefetch: async () => {
+            const state = useTranslationStore.getState();
+            const completedContent = state.chapter === retriedChapter ? state.getChapterContent() : null;
+            if (!completedContent) {
+              return;
+            }
+            try {
+              await maybePrepareCharacterDictionaryReview(completedContent);
+            } catch (err) {
+              addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
+            }
+          },
+        });
+      } else if (stopped && chapterContent.chapter_number > 0) {
+        // A Stop can arrive after the complete result was saved.
+        try {
+          await refreshCompletedChapters(chapterContent.site, chapterContent.novel_id);
+        } catch (err) {
+          addDebugLog('error', `Failed to refresh completed chapters: ${err}`);
+        }
+      }
     });
 
     try {
@@ -884,7 +975,7 @@ await invoke('start_batch_translation', {
       setIsTranslating(false);
       showError('재시도 실패', String(err));
     }
-  }, [setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, translationStatusMessages]);
+  }, [setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, finishCompletedChapter, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, translationStatusMessages]);
 
   const exportNovel = useCallback(async (request: ExportRequest) => {
       try {

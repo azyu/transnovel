@@ -61,6 +61,7 @@ type RetryFailedParagraphs = () => Promise<void>;
 
 let parseAndTranslate: ParseAndTranslate | null = null;
 let retryFailedParagraphs: RetryFailedParagraphs | null = null;
+let parseChapter: ParseAndTranslate | null = null;
 let batchProgressWhenInteractive: TranslationProgress | null | 'not-observed';
 let unsubscribeTranslationState: (() => void) | null = null;
 
@@ -68,12 +69,14 @@ function TranslationHarness() {
   const {
     parseAndTranslate: runParseAndTranslate,
     retryFailedParagraphs: runRetryFailedParagraphs,
+    parseChapter: runParseChapter,
   } = useTranslation();
 
   useEffect(() => {
     parseAndTranslate = runParseAndTranslate;
     retryFailedParagraphs = runRetryFailedParagraphs;
-  }, [runParseAndTranslate, runRetryFailedParagraphs]);
+    parseChapter = runParseChapter;
+  }, [runParseAndTranslate, runRetryFailedParagraphs, runParseChapter]);
 
   return null;
 }
@@ -173,6 +176,9 @@ describe('next chapter prefetch', () => {
   let listeners: Map<string, Listener>;
   let autoDictionaryEnabled: boolean;
   let prefetchResult: () => Promise<boolean>;
+  let completeListeners: Listener[];
+  let parseGate: Promise<void> | null;
+  let extractionGate: Promise<unknown[]> | null;
 
   const prefetchCalls = () =>
     invokeMock.mock.calls.filter(([command]) => command === 'prefetch_chapter_translation');
@@ -180,6 +186,7 @@ describe('next chapter prefetch', () => {
   const startChapter = async (chapterNextUrl: string | null) => {
     const invokeImplementation = async (command: string) => {
       if (command === 'parse_chapter') {
+        if (parseGate) await parseGate;
         return {
           site: 'syosetu',
           novel_id: 'n1234',
@@ -203,6 +210,7 @@ describe('next chapter prefetch', () => {
       }
       if (command === 'get_novel_character_dictionary') return [];
       if (command === 'extract_character_dictionary_candidates') {
+        if (extractionGate) return extractionGate;
         return [{ source_text: '太郎', reading: 'たろう', target_name: '타로' }];
       }
       if (command === 'prefetch_chapter_translation') return prefetchResult();
@@ -211,6 +219,7 @@ describe('next chapter prefetch', () => {
     invokeMock.mockImplementation(invokeImplementation as typeof defaultInvoke & object);
     const listenImplementation = async (event: string, handler: Listener) => {
       listeners.set(event, handler);
+      if (event === 'translation-complete') completeListeners.push(handler);
       return vi.fn();
     };
     listenMock.mockImplementation(listenImplementation as unknown as typeof defaultListen & object);
@@ -238,12 +247,39 @@ describe('next chapter prefetch', () => {
       output_tokens: 0,
     });
 
+  const completionPayload = (success: boolean, stopped?: boolean) => ({
+    success,
+    stopped,
+    total: 2,
+    failed_count: success ? 0 : 1,
+    input_tokens: 0,
+    output_tokens: 0,
+  });
+
+  // Ends the first translation with one failed paragraph, then starts its retry.
+  const startRetry = async () => {
+    await startChapter(nextUrl);
+    await emit('translation-failed-paragraphs', { failed_indices: [1], total: 2 });
+    await complete(false);
+    await act(async () => {
+      await retryFailedParagraphs?.();
+    });
+    invokeMock.mockClear();
+  };
+
+  const completedListCalls = () =>
+    invokeMock.mock.calls.filter(([command]) => command === 'get_completed_chapters');
+
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     parseAndTranslate = null;
     listeners = new Map();
+    completeListeners = [];
+    parseGate = null;
+    extractionGate = null;
+    useTranslationStore.setState({ prefetchSwitchedOff: false, failedParagraphIndices: [] });
     autoDictionaryEnabled = false;
     prefetchResult = async () => true;
     useUpdateStore.setState({ status: 'idle' });
@@ -405,6 +441,217 @@ describe('next chapter prefetch', () => {
     });
 
     expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+  });
+
+  it('does not prefetch when another navigation started during candidate extraction', async () => {
+    autoDictionaryEnabled = true;
+    let finishExtraction: (entries: unknown[]) => void = () => {};
+    extractionGate = new Promise((resolve) => {
+      finishExtraction = resolve;
+    });
+    await startChapter(nextUrl);
+    await emit('translation-chunk', { paragraph_id: 'title', text: '제2화', is_complete: true });
+    let completion: void | Promise<void>;
+    await act(async () => {
+      completion = listeners.get('translation-complete')?.({ payload: completionPayload(true) });
+    });
+
+    let finishParse: () => void = () => {};
+    parseGate = new Promise((resolve) => {
+      finishParse = resolve;
+    });
+    let navigation: Promise<void> | undefined;
+    await act(async () => {
+      navigation = parseAndTranslate?.('https://ncode.syosetu.com/n9999/1/');
+    });
+    await act(async () => {
+      finishExtraction([]);
+      await completion;
+    });
+
+    expect(prefetchCalls()).toHaveLength(0);
+
+    await act(async () => {
+      finishParse();
+      await navigation;
+    });
+  });
+
+  it('prefetches once when two loads of the same URL receive the same success event', async () => {
+    await startChapter(nextUrl);
+    completeListeners = [];
+    await act(async () => {
+      useTranslationStore.setState({ isTranslating: false });
+      await Promise.all([parseAndTranslate?.(chapterUrl), parseAndTranslate?.(chapterUrl)]);
+    });
+    expect(completeListeners).toHaveLength(2);
+
+    await act(async () => {
+      await Promise.all(completeListeners.map((handler) => handler({ payload: completionPayload(true) })));
+    });
+
+    expect(prefetchCalls()).toHaveLength(1);
+  });
+
+  it.each([
+    ['translating', () => parseAndTranslate],
+    ['parse-only', () => parseChapter],
+  ])('drops the deferred prefetch when a %s navigation starts during the review', async (_, navigate) => {
+    autoDictionaryEnabled = true;
+    await startChapter(nextUrl);
+    await emit('translation-chunk', { paragraph_id: 'title', text: '제2화', is_complete: true });
+    await complete(true);
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).not.toBeNull();
+
+    let finishParse: () => void = () => {};
+    parseGate = new Promise((resolve) => {
+      finishParse = resolve;
+    });
+    let navigation: Promise<void> | undefined;
+    await act(async () => {
+      navigation = navigate()?.('https://ncode.syosetu.com/n9999/1/');
+    });
+    await act(async () => {
+      useTranslationStore.getState().setPendingCharacterDictionaryReview(null);
+    });
+
+    expect(prefetchCalls()).toHaveLength(0);
+
+    await act(async () => {
+      finishParse();
+      await navigation;
+    });
+  });
+
+  it('does not prefetch a chapter that completes after the setting was switched off', async () => {
+    // The stored value can still be "on" while the settings write is pending.
+    await startChapter(nextUrl);
+    useTranslationStore.getState().setPrefetchSwitchedOff(true);
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch when the completion event says the translation was stopped', async () => {
+    await startChapter(nextUrl);
+
+    await emit('translation-complete', completionPayload(true, true));
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('refreshes the completed list and prefetches once after a retry completes the chapter', async () => {
+    // A finished prefetch refreshes the list again, so report that nothing was prefetched.
+    prefetchResult = async () => false;
+    await startRetry();
+
+    await complete(true);
+
+    expect(completedListCalls()).toHaveLength(1);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+  });
+
+  it('prefetches once when two retries of one load receive the same success event', async () => {
+    await startRetry();
+    completeListeners = [];
+    await act(async () => {
+      useTranslationStore.getState().setFailedParagraphIndices([1]);
+      await retryFailedParagraphs?.();
+      useTranslationStore.getState().setFailedParagraphIndices([1]);
+      await retryFailedParagraphs?.();
+    });
+    expect(completeListeners).toHaveLength(2);
+
+    await act(async () => {
+      await Promise.all(completeListeners.map((handler) => handler({ payload: completionPayload(true) })));
+    });
+
+    expect(prefetchCalls()).toHaveLength(1);
+  });
+
+  it('does not prefetch after a retry that still has failed paragraphs', async () => {
+    await startRetry();
+
+    await emit('translation-failed-paragraphs', { failed_indices: [1], total: 2 });
+    await complete(false);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch after a stopped retry', async () => {
+    await startRetry();
+
+    await emit('translation-complete', completionPayload(true, true));
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch when the reader navigated away before the retry completed', async () => {
+    await startRetry();
+    await act(async () => {
+      await parseChapter?.('https://ncode.syosetu.com/n9999/1/');
+    });
+    invokeMock.mockClear();
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('runs the dictionary review before the prefetch after a retry completes the chapter', async () => {
+    autoDictionaryEnabled = true;
+    await startRetry();
+    await emit('translation-chunk', { paragraph_id: 'p-1', text: '본문', is_complete: true });
+
+    await complete(true);
+
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).not.toBeNull();
+    expect(prefetchCalls()).toHaveLength(0);
+
+    await act(async () => {
+      useTranslationStore.getState().setPendingCharacterDictionaryReview(null);
+    });
+
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+  });
+
+  it('refreshes the completed list after a stop that arrived while the result was saved', async () => {
+    // The backend saved the complete chapter, then reported the Stop.
+    await startChapter(nextUrl);
+    invokeMock.mockClear();
+
+    await emit('translation-complete', { ...completionPayload(true, true), success: false });
+
+    expect(completedListCalls()).toHaveLength(1);
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch after a retry that started while another chapter was loading', async () => {
+    // The old chapter is still on screen when the retry starts and when it completes.
+    await startChapter(nextUrl);
+    await emit('translation-failed-paragraphs', { failed_indices: [1], total: 2 });
+    await complete(false);
+    let finishParse: () => void = () => {};
+    parseGate = new Promise((resolve) => {
+      finishParse = resolve;
+    });
+    let navigation: Promise<void> | undefined;
+    await act(async () => {
+      navigation = parseChapter?.('https://ncode.syosetu.com/n9999/1/');
+    });
+    await act(async () => {
+      await retryFailedParagraphs?.();
+    });
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+
+    await act(async () => {
+      finishParse();
+      await navigation;
+    });
   });
 });
 

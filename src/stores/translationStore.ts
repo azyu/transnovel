@@ -18,6 +18,8 @@ interface ChapterMeta {
   prevUrl: string | null;
   nextUrl: string | null;
   sourceUrl: string;
+  // The load that put this chapter on screen. See `chapterLoadId`.
+  loadId?: number;
 }
 
 interface TranslationState {
@@ -39,6 +41,16 @@ interface TranslationState {
   setFailedParagraphIndices: (indices: number[]) => void;
   clearFailedParagraphIndices: () => void;
 
+  // Identity of the active chapter load. It changes as soon as a navigation starts.
+  chapterLoadId: number;
+  beginChapterLoad: () => number;
+  // The last load that asked for a next chapter prefetch.
+  prefetchRequestedLoadId: number;
+
+  // Blocks new prefetches while the opt-out is not yet stored.
+  prefetchSwitchedOff: boolean;
+  setPrefetchSwitchedOff: (v: boolean) => void;
+
   pendingCharacterDictionaryReview: CharacterDictionaryReview | null;
   setPendingCharacterDictionaryReview: (review: CharacterDictionaryReview | null) => void;
 
@@ -54,6 +66,7 @@ interface TranslationState {
     prev_url: string | null;
     next_url: string | null;
     source_url: string;
+    load_id?: number;
     translatedTitle?: string;
     translatedSubtitle?: string;
   } | null) => void;
@@ -97,6 +110,18 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
   failedParagraphIndices: [],
   setFailedParagraphIndices: (indices) => set({ failedParagraphIndices: indices }),
   clearFailedParagraphIndices: () => set({ failedParagraphIndices: [] }),
+
+  chapterLoadId: 0,
+  beginChapterLoad: () => {
+    const chapterLoadId = get().chapterLoadId + 1;
+    set({ chapterLoadId });
+    return chapterLoadId;
+  },
+  prefetchRequestedLoadId: 0,
+
+  prefetchSwitchedOff: false,
+  setPrefetchSwitchedOff: (v) => set({ prefetchSwitchedOff: v }),
+
   pendingCharacterDictionaryReview: null,
   setPendingCharacterDictionaryReview: (review) => set({ pendingCharacterDictionaryReview: review }),
 
@@ -136,6 +161,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         prevUrl: content.prev_url,
         nextUrl: content.next_url,
         sourceUrl: content.source_url,
+        loadId: content.load_id,
       },
       translatedTitle: content.translatedTitle,
       translatedSubtitle: content.translatedSubtitle,

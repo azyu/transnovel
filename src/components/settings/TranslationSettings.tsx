@@ -4,6 +4,7 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { Toggle } from '../common/Toggle';
 import { useUIStore } from '../../stores/uiStore';
+import { useTranslationStore } from '../../stores/translationStore';
 import { useSettingsMessages } from './useSettingsMessages';
 
 export const TranslationSettings: React.FC = () => {
@@ -67,10 +68,6 @@ export const TranslationSettings: React.FC = () => {
             key: 'auto_proper_noun_dictionary_enabled',
             value: autoProperNounDictionaryEnabled ? 'true' : 'false',
           }),
-          invoke('set_setting', {
-            key: 'prefetch_next_chapter_enabled',
-            value: prefetchNextChapterEnabled ? 'true' : 'false',
-          }),
         ]);
       } catch (error) {
         console.error('Failed to save settings:', error);
@@ -82,10 +79,27 @@ export const TranslationSettings: React.FC = () => {
       pendingSaveRef.current = null;
     }, 500);
     return () => clearTimeout(t);
-  }, [systemPrompt, translationNote, substitutions, autoProperNounDictionaryEnabled, prefetchNextChapterEnabled, isLoaded]);
+  }, [systemPrompt, translationNote, substitutions, autoProperNounDictionaryEnabled, isLoaded]);
   useEffect(() => {
     return () => { pendingSaveRef.current?.(); };
   }, []);
+
+  const prefetchSaveRef = useRef<Promise<void>>(Promise.resolve());
+
+  // Saved at once, not with the debounced fields: a prefetch costs money.
+  const handlePrefetchNextChapterChange = (enabled: boolean) => {
+    setPrefetchNextChapterEnabled(enabled);
+    useTranslationStore.getState().setPrefetchSwitchedOff(!enabled);
+    // One write after the other, so that the last click is the stored value.
+    prefetchSaveRef.current = prefetchSaveRef.current
+      .then(() => invoke<void>('set_setting', {
+        key: 'prefetch_next_chapter_enabled',
+        value: enabled ? 'true' : 'false',
+      }))
+      .catch((error) => {
+        console.error('Failed to save settings:', error);
+      });
+  };
 
   const handleResetPrompt = async () => {
     const confirmed = await ask(translationMessages.confirmResetPrompt, {
@@ -155,7 +169,8 @@ export const TranslationSettings: React.FC = () => {
             <Toggle
               label={translationMessages.prefetchNextChapterToggleLabel}
               checked={prefetchNextChapterEnabled}
-              onChange={setPrefetchNextChapterEnabled}
+              onChange={handlePrefetchNextChapterChange}
+              disabled={!isLoaded}
             />
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
               {translationMessages.prefetchNextChapterToggleDescription}
