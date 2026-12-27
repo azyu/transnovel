@@ -250,22 +250,22 @@ translate_paragraphs_streaming()
   3. emit("debug-cache") for each paragraph               # Debug events
   4. emit("translation-chunk") for cache hits              # Send cached results immediately
   5. For uncached: chunk by 50KB threshold
-     a. client.translate_streaming() → SSE stream
-     b. paragraph.rs parses <p id="..."> tags from stream
-     c. per completed paragraph: post-process, cache, then emit("translation-chunk")
-        with the cached text (skipped when the text is empty or the cache write fails)
-     d. substitution.apply_to_paragraphs(output)          # Post-process the final parse
+     a. Request an SSE stream or a non-streaming response from the provider.
+     b. paragraph.rs extracts complete <p id="..."> paragraphs from either response.
+     c. During streaming, post-process and cache each completed paragraph before
+        emitting "translation-chunk". Skip empty text and failed cache writes.
+     d. postprocess_translations()                         # Leave missing paragraphs empty
      e. cache_translations(novel_id, pairs)                # Save to cache
-     f. emit("translation-chunk") per final paragraph not already streamed with the same
-        text (covers a last paragraph cut by a clean end of stream), once the cache holds
-        that exact text for the paragraph's source (paragraphs sharing a source collapse to
-        one cache row); otherwise after persistence in step 6 succeeds. Whitespace-only
-        text counts as a failed paragraph and is never emitted.
+     f. Emit each completed paragraph once the cache holds its exact processed text.
+        Skip any paragraph already streamed with the same text. Paragraphs sharing a
+        source use one cache row. Hold the remaining chunks until step 6 succeeds.
+        Whitespace-only text counts as a failed paragraph and is never emitted.
+     g. Unless stopped, report missing indices with "translation-failed-paragraphs".
   6. persist_translations() validates the parsed chapter source revision and canonical
      paragraph identity, then transactionally writes successful body paragraphs and
      updates the completion marker in SQLite. A stop or stream error preserves delivered
      rows for the next retry. Titles and subtitles require a successful cache write.
-  7. emit("translation-complete") or emit("translation-failed-paragraphs")
+  7. Emit "translation-complete" with the outcome after persistence succeeds.
 ```
 
 ### 4.5 API Providers
@@ -292,10 +292,7 @@ Index 1+ (no sub) → "p-1", "p-2", ...
 LLM input format: `<p id="title">日本語タイトル</p>`
 LLM output format: `<p id="title">일본어 타이틀</p>`
 
-The parser (`paragraph.rs`) handles malformed HTML gracefully:
-- Missing `</p>` before next `<p` tag
-- A paragraph ends at the earliest `</p>` or `</main>`, else before the next `<p` tag (streaming extraction and final parsing share this rule)
-- Less-than symbols in content
+Streaming and final parsing accept a paragraph when they see `</p>`, `</main>` or the next paragraph tag. Single and double quotes delimit IDs. A paragraph without a recognized ID supplies no translation. Parsing ends at the first `</main>`. A literal less-than sign can appear in the body. If the response ends with an open paragraph, that paragraph stays eligible for retry. Only complete paragraphs enter the cache and saved translations.
 
 ### 4.7 Caching
 - **Hash:** `SHA256` over length-prefixed `site`, `novel_id`, `context_fingerprint`, and `normalized_source` (CRLF/CR → LF, trimmed) — scoped per site, novel, and translation context
