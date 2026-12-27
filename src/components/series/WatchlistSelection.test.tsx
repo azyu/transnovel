@@ -34,6 +34,13 @@ describe('watchlist selection across tabs', () => {
   const first = work('11');
   const added = work('22');
   const other = work('33');
+  const syosetu = {
+    ...other, site: 'syosetu', novelId: 'n1234ab', workUrl: 'https://ncode.syosetu.com/n1234ab/',
+  };
+  const chapters = (item: WatchlistItem): WatchlistEpisode[] => [1, 2].map((chapterNumber) => ({
+    chapterNumber, chapterUrl: item.workUrl + chapterNumber + '/', title: 'Chapter ' + chapterNumber,
+    isNew: chapterNumber === 2, isViewed: chapterNumber === 1, publishedAt: null, revisedAt: null,
+  }));
   const episode = (item: WatchlistItem): WatchlistEpisode => ({
     chapterNumber: 1, episodeId: '99999999999999999999',
     chapterUrl: item.workUrl + '/episodes/99999999999999999999',
@@ -46,10 +53,10 @@ describe('watchlist selection across tabs', () => {
       root.render(tab === 'series' ? <SeriesManager /> : <TranslationView />);
     });
   };
+  const buttonWithText = (text: string) =>
+    Array.from(container.querySelectorAll('button')).find((element) => element.textContent?.includes(text));
   const click = async (text: string) => {
-    const button = Array.from(container.querySelectorAll('button')).find(
-      (element) => element.textContent?.includes(text),
-    );
+    const button = buttonWithText(text);
     expect(button).toBeDefined();
     await act(async () => { button?.click(); });
   };
@@ -75,7 +82,7 @@ describe('watchlist selection across tabs', () => {
     useUIStore.setState({ language: 'ko', currentTab: 'series', toast: null });
     useSeriesStore.setState({
       watchlistLoaded: true, watchlistItems: [first, other],
-      selectedWatchlistNovelId: null, watchlistEpisodes: [],
+      selectedWatchlistNovelId: null, watchlistEpisodes: [], watchlistBadgeCount: 0,
     });
     useTranslationStore.setState({
       chapter: {
@@ -195,10 +202,85 @@ describe('watchlist selection across tabs', () => {
     },
   );
 
+  it('refreshes all cards when leaving the tab cancels a pending Kakuyomu selection', async () => {
+    const refresh = pause();
+    const choice = pause();
+    const updated = { ...first, lastKnownChapter: 2, newEpisodeCount: 1 };
+    const currentChapters = chapters(syosetu);
+    useSeriesStore.setState({
+      watchlistItems: [syosetu, first],
+      selectedWatchlistNovelId: 'syosetu:n1234ab',
+      watchlistEpisodes: currentChapters.slice(0, 1),
+    });
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'refresh_watchlist') {
+        await refresh.pending;
+        return [{ ...syosetu, lastKnownChapter: 2, newEpisodeCount: 1 }, updated];
+      }
+      if (cmd === 'get_watchlist_episodes' && args?.novelId === first.novelId) {
+        await choice.pending;
+        return [episode(first)];
+      }
+      return currentChapters;
+    });
+
+    await render('series');
+    await click(messages.common.actions.refresh);
+    await click(first.title);
+    expect(episodeCalls()).toHaveLength(1);
+    await render('translation');
+    await act(async () => { refresh.resume(); });
+    await render('series');
+    await act(async () => { choice.resume(); });
+
+    const state = useSeriesStore.getState();
+    expect(state.selectedWatchlistNovelId).toBe('syosetu:n1234ab');
+    expect(state.watchlistItems).toContainEqual(updated);
+    expect(state.watchlistBadgeCount).toBe(2);
+    expect(Array.from(buttonWithText(first.title)!.querySelectorAll('span'), (span) => span.textContent))
+      .toContain('1');
+    expect(state.watchlistEpisodes).toEqual(currentChapters);
+    expect(container.textContent).toContain('Chapter 2');
+  });
+
+  it.each([
+    syosetu,
+    { ...syosetu, site: 'nocturne', workUrl: 'https://novel18.syosetu.com/n1234ab/' },
+  ])('keeps the $site episode list in sync with the badge after a manual refresh from Kakuyomu', async (item) => {
+    useSeriesStore.setState({ watchlistItems: [first, item] });
+    await render('series');
+    const choice = pause();
+    const currentChapters = chapters(item);
+    let refreshed = false;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'refresh_watchlist') {
+        refreshed = true;
+        return [first, { ...item, lastKnownChapter: 2, newEpisodeCount: 1 }];
+      }
+      if (cmd === 'get_watchlist_episodes' && args?.novelId === item.novelId) {
+        if (refreshed) return currentChapters;
+        await choice.pending;
+        return currentChapters.slice(0, 1);
+      }
+      return [episode(first)];
+    });
+
+    await click(item.title);
+    await click(messages.common.actions.refresh);
+    expect(useSeriesStore.getState().selectedWatchlistNovelId).toBe('kakuyomu:11');
+    expect(useSeriesStore.getState().watchlistBadgeCount).toBe(1);
+    await act(async () => { choice.resume(); });
+
+    const state = useSeriesStore.getState();
+    expect(state.selectedWatchlistNovelId).toBe(item.site + ':' + item.novelId);
+    expect(state.watchlistEpisodes).toEqual(currentChapters);
+    expect(buttonWithText('Chapter 2')?.textContent).toContain(messages.series.status.new);
+    await click('Chapter 2');
+    expect(parseAndTranslate).toHaveBeenCalledWith(currentChapters[1].chapterUrl);
+  });
+
   it('keeps a pending Kakuyomu selection when a later refresh reloads the previous site', async () => {
-    const previous = {
-      ...other, site: 'syosetu', novelId: 'n1234ab', workUrl: 'https://ncode.syosetu.com/n1234ab/',
-    };
+    const previous = syosetu;
     useSeriesStore.setState({
       watchlistItems: [previous, first],
       selectedWatchlistNovelId: 'syosetu:n1234ab',
@@ -234,9 +316,7 @@ describe('watchlist selection across tabs', () => {
     'keeps the new order when leaving during a manual refresh of the %s',
     async (stage) => {
       const switchSites = stage === 'catalog after switching sites';
-      const neighbor = switchSites
-        ? { ...other, site: 'syosetu', novelId: 'n1234ab', workUrl: 'https://ncode.syosetu.com/n1234ab/' }
-        : other;
+      const neighbor = switchSites ? syosetu : other;
       if (switchSites) {
         useSeriesStore.setState({
           watchlistItems: [first, neighbor],

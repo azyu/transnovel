@@ -312,14 +312,7 @@ export const SeriesManager: React.FC = () => {
     }
 
     await refreshWatchlist({
-      shouldApply: () => {
-        if (useTranslationStore.getState().isTranslating) return false;
-        if (isMountedRef.current) return true;
-        const state = useSeriesStore.getState();
-        return state.watchlistItems.some((item) =>
-          item.site === 'kakuyomu' && getWatchlistItemKey(item) === state.selectedWatchlistNovelId,
-        );
-      },
+      shouldApply: () => !useTranslationStore.getState().isTranslating,
     });
   };
 

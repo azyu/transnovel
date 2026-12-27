@@ -9,6 +9,7 @@ import { resetSensitiveInvoke, runResetSensitive } from '../utils/resetAllGate';
 
 let watchlistMutationQueue: Promise<void> = Promise.resolve();
 let catalogRefreshRevision = 0;
+let lastManualRefreshRevision = 0;
 let episodeSelectionRequestId = 0;
 
 const enqueueWatchlistMutation = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -101,7 +102,7 @@ export const loadWatchlistEpisodesFlow = async (
   const requestId = options?.implicit ? episodeSelectionRequestId : ++episodeSelectionRequestId;
   let episodes: WatchlistEpisode[];
   let refreshRevision: number;
-  // A Kakuyomu response can contain the old order if the catalog changed during the request.
+  // Manual refresh updates every site's list. Startup also reconciles Kakuyomu episode order.
   do {
     refreshRevision = catalogRefreshRevision;
     episodes = await invokeFn<WatchlistEpisode[]>('get_watchlist_episodes', { site, novelId });
@@ -109,7 +110,10 @@ export const loadWatchlistEpisodesFlow = async (
     if (requestId !== episodeSelectionRequestId || options?.shouldApply?.() === false) {
       return episodes;
     }
-  } while (site === 'kakuyomu' && refreshRevision !== catalogRefreshRevision);
+  } while (
+    refreshRevision < lastManualRefreshRevision ||
+    (site === 'kakuyomu' && refreshRevision !== catalogRefreshRevision)
+  );
 
   actions.setSelectedWatchlistNovelId(getWatchlistItemKey(site, novelId), episodes);
   return episodes;
@@ -131,6 +135,7 @@ export const refreshWatchlistFlow = async (
   try {
     const items = await runResetSensitive(() => invokeFn<WatchlistItem[]>('refresh_watchlist'));
     catalogRefreshRevision += 1;
+    lastManualRefreshRevision = catalogRefreshRevision;
 
     if (options?.shouldApply && !options.shouldApply()) {
       return items;

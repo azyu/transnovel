@@ -184,6 +184,27 @@ describe('loadWatchlistOnStartupFlow', () => {
 });
 
 describe('loadWatchlistEpisodesFlow', () => {
+  it('keeps a pending sequential-site read without an extra reload on startup', async () => {
+    const item = {
+      ...kakuyomuWork, site: 'syosetu', novelId: 'n1234ab', workUrl: 'https://ncode.syosetu.com/n1234ab/',
+    };
+    useSeriesStore.setState({
+      watchlistItems: [item],
+      selectedWatchlistNovelId: getWatchlistItemKey(item),
+      watchlistEpisodes: [],
+    });
+    const { promise, resolve } = createDeferred<WatchlistEpisode[]>();
+    const read = vi.fn().mockReturnValue(promise);
+    const selection = loadWatchlistEpisodesFlow(read, useSeriesStore.getState(), item.site, item.novelId);
+    const startup = vi.fn().mockResolvedValue([item]);
+    await loadWatchlistOnStartupFlow(startup, useSeriesStore.getState());
+    resolve([]);
+    await selection;
+
+    expect(startup.mock.calls.map(([command]) => command)).toEqual(['list_watchlist_items', 'refresh_watchlist']);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it('retries an older Kakuyomu response that arrives after startup refresh', async () => {
     useSeriesStore.setState({
       watchlistItems: [],
