@@ -8,7 +8,9 @@ import { useTranslationStore } from '../../stores/translationStore';
 import { useUIStore } from '../../stores/uiStore';
 
 const { invokeMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(async () => null),
+  invokeMock: vi.fn(async (command: string) =>
+    command === 'get_settings' ? [{ key: 'reset_revision', value: '123' }] : null,
+  ),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -112,6 +114,7 @@ describe('Header', () => {
     );
 
     expect(englishButton).toBeTruthy();
+    invokeMock.mockResolvedValueOnce([{ key: 'reset_revision', value: '456' }]);
 
     await act(async () => {
       englishButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -121,6 +124,7 @@ describe('Header', () => {
     expect(invokeMock).toHaveBeenCalledWith('set_setting', {
       key: 'ui_language',
       value: 'en',
+      resetRevision: '456',
     });
     expect(container.textContent).toContain('Translation');
   });
