@@ -396,6 +396,18 @@ async fn migrate_kakuyomu_episodes(pool: &Pool<Sqlite>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     }
+    let has_catalog_fingerprint: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('novels') WHERE name = 'catalog_fingerprint')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !has_catalog_fingerprint {
+        sqlx::raw_sql(include_str!("migrations/015_kakuyomu_catalog_sync.sql"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     tx.commit().await.map_err(|e| e.to_string())
 }
 

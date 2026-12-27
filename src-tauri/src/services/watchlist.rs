@@ -7,7 +7,7 @@ use crate::models::novel::{
     SeriesInfo, WatchlistEpisode, WatchlistItem, WatchlistMoveDirection, WatchlistViewedUpdate,
 };
 use crate::parsers::{get_parser_for_url, kakuyomu, ParsedUrl};
-use crate::services::chapter_persistence::{sync_kakuyomu_order, KakuyomuRequest};
+use crate::services::chapter_persistence::{CatalogRevision, KakuyomuRequest};
 use crate::services::work_lease::begin_work;
 
 #[allow(dead_code)]
@@ -225,13 +225,14 @@ async fn record_refresh_failure(
         "UPDATE watchlist_items
          SET last_checked_at = CURRENT_TIMESTAMP,
              last_check_status = 'error',
-             last_check_error = ?,
+             last_check_error = ?1,
+             last_check_revision = COALESCE(?5, 0),
              updated_at = CURRENT_TIMESTAMP
-         WHERE site = ? AND novel_id = ?
+         WHERE site = ?2 AND novel_id = ?3
            AND (site <> 'kakuyomu' OR EXISTS (
                SELECT 1 FROM novels n
-               WHERE n.id = ? AND n.site = watchlist_items.site
-                 AND n.novel_id = watchlist_items.novel_id AND n.catalog_request = ?
+               WHERE n.id = ?4 AND n.site = watchlist_items.site
+                 AND n.novel_id = watchlist_items.novel_id AND watchlist_items.last_check_revision < ?5
            ))",
     )
     .bind(error)
@@ -296,28 +297,25 @@ async fn apply_watchlist_add(
 ) -> Result<(), String> {
     let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
     let mut transaction = begin_watchlist_write_transaction(&mut connection).await?;
-    if let Some(request) = request {
-        if !request.claim(&mut transaction, &series.novel_id).await? {
-            return Err("Kakuyomu 목차가 갱신되었습니다. 다시 시도해 주세요.".into());
-        }
-    }
+    let catalog = match request {
+        Some(request) => Some(
+            request
+                .claim(&mut transaction, series)
+                .await?
+                .ok_or("Kakuyomu 목차가 갱신되었습니다. 다시 시도해 주세요.")?,
+        ),
+        None => None,
+    };
 
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO watchlist_items (
-            site, work_url, novel_id, title, author, last_known_chapter, last_checked_at, last_check_status, last_check_error, updated_at, sort_order
+            site, work_url, novel_id, title, author, last_known_chapter, last_checked_at,
+            last_check_status, last_check_revision, updated_at, sort_order
          ) VALUES (
-            ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 'ok', NULL, CURRENT_TIMESTAMP,
+            ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 'ok', ?, CURRENT_TIMESTAMP,
             (SELECT COALESCE(MIN(sort_order), 0) - 1 FROM watchlist_items)
          )
-         ON CONFLICT(site, novel_id) DO UPDATE SET
-            work_url = excluded.work_url,
-            title = excluded.title,
-            author = excluded.author,
-            last_known_chapter = excluded.last_known_chapter,
-            last_checked_at = CURRENT_TIMESTAMP,
-            last_check_status = 'ok',
-            last_check_error = NULL,
-            updated_at = CURRENT_TIMESTAMP",
+         ON CONFLICT(site, novel_id) DO NOTHING",
     )
     .bind(&series.site)
     .bind(work_url)
@@ -325,11 +323,16 @@ async fn apply_watchlist_add(
     .bind(&series.title)
     .bind(series.author.as_deref())
     .bind(i64::from(series.total_chapters))
+    .bind(catalog.as_ref().map_or(0, |c| c.revision))
     .execute(&mut *transaction)
     .await
     .map_err(|e| e.to_string())?;
 
-    sync_watchlist_catalog(&mut transaction, series, false).await?;
+    if inserted.rows_affected() == 1 {
+        sync_watchlist_catalog(&mut transaction, series, false).await?;
+    } else {
+        update_watched_catalog(&mut transaction, series, catalog, Some(work_url)).await?;
+    }
     transaction.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -356,37 +359,68 @@ async fn apply_watchlist_refresh(
     let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
     let mut transaction = begin_watchlist_write_transaction(&mut connection).await?;
 
-    if let Some(request) = request {
-        if !request.claim(&mut transaction, novel_id).await? {
-            return Ok(RefreshWatchlistSummary {
-                new_episode_count: 0,
-            });
-        }
-    }
-
-    let updated = sqlx::query(
-        "UPDATE watchlist_items
-         SET title = ?, author = ?, last_known_chapter = ?, last_checked_at = CURRENT_TIMESTAMP, last_check_status = 'ok', last_check_error = NULL, updated_at = CURRENT_TIMESTAMP
-         WHERE site = ? AND novel_id = ?",
-    )
-    .bind(&series.title)
-    .bind(series.author.as_deref())
-    .bind(i64::from(series.total_chapters))
-    .bind(&series.site)
-    .bind(novel_id)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    if updated.rows_affected() == 0 {
+    let catalog = match request {
+        Some(request) => match request.claim(&mut transaction, series).await? {
+            Some(catalog) if catalog.revision == request.revision => Some(catalog),
+            _ => {
+                return Ok(RefreshWatchlistSummary {
+                    new_episode_count: 0,
+                })
+            }
+        },
+        None => None,
+    };
+    let Some(new_episode_count) =
+        update_watched_catalog(&mut transaction, series, catalog, None).await?
+    else {
         transaction.rollback().await.map_err(|e| e.to_string())?;
         return Ok(RefreshWatchlistSummary {
             new_episode_count: 0,
         });
-    }
-    let new_episode_count = sync_watchlist_catalog(&mut transaction, series, true).await?;
+    };
     transaction.commit().await.map_err(|e| e.to_string())?;
     Ok(RefreshWatchlistSummary { new_episode_count })
+}
+
+pub(super) async fn update_watched_catalog(
+    connection: &mut SqliteConnection,
+    series: &SeriesInfo,
+    catalog: Option<CatalogRevision>,
+    registration_url: Option<&str>,
+) -> Result<Option<u32>, String> {
+    // An older success can supply the newest usable catalog after a failed check.
+    // In that case keep the error and timestamp of the later check.
+    let revision = catalog.as_ref().map_or(0, |c| c.revision);
+    let updated = sqlx::query(
+        "UPDATE watchlist_items
+         SET title = ?1, author = ?2, last_known_chapter = ?3,
+             work_url = COALESCE(?4, work_url), updated_at = CURRENT_TIMESTAMP,
+             last_checked_at = CASE WHEN ?5 >= last_check_revision THEN CURRENT_TIMESTAMP ELSE last_checked_at END,
+             last_check_status = CASE WHEN ?5 >= last_check_revision THEN 'ok' ELSE last_check_status END,
+             last_check_error = CASE WHEN ?5 >= last_check_revision THEN NULL ELSE last_check_error END,
+             last_check_revision = MAX(?5, last_check_revision)
+         WHERE site = ?6 AND novel_id = ?7",
+    )
+    .bind(&series.title)
+    .bind(series.author.as_deref())
+    .bind(i64::from(series.total_chapters))
+    .bind(registration_url)
+    .bind(revision)
+    .bind(&series.site)
+    .bind(&series.novel_id)
+    .execute(&mut *connection)
+    .await
+    .map_err(|e| e.to_string())?;
+    if updated.rows_affected() == 0 {
+        return Ok(None);
+    }
+    if catalog.as_ref().is_some_and(|c| !c.changed) {
+        return Ok(Some(0));
+    }
+    let mark_new = registration_url.is_none() || catalog.is_some();
+    sync_watchlist_catalog(connection, series, mark_new)
+        .await
+        .map(Some)
 }
 
 async fn sync_watchlist_catalog(
@@ -473,9 +507,6 @@ async fn sync_watchlist_catalog(
         .map_err(|e| e.to_string())?;
     }
 
-    if site == "kakuyomu" {
-        sync_kakuyomu_order(connection, series).await?;
-    }
     Ok(new_episode_count)
 }
 
@@ -743,6 +774,9 @@ mod tests {
     use sqlx::{sqlite::SqlitePoolOptions, Connection, Pool, Sqlite};
 
     use crate::models::novel::{ChapterInfo, SeriesInfo, WatchlistItem, WatchlistMoveDirection};
+    use crate::services::chapter_persistence::{
+        persist_kakuyomu_catalog, prepare_kakuyomu_chapter, KakuyomuRequest,
+    };
 
     async fn setup_test_pool() -> Pool<Sqlite> {
         crate::db::open_test_database("sqlite::memory:").await
@@ -827,6 +861,186 @@ mod tests {
         assert!(episodes[2].chapter_url.ends_with("/22"));
         assert!(!episodes[2].is_new);
         assert!(episodes[2].is_viewed);
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_parser_updates_a_watched_catalog_before_a_late_refresh() {
+        for load_body in [false, true] {
+            let pool = setup_test_pool().await;
+            let old = kakuyomu_series(&["11", "22"]);
+            add_watchlist_item_from_series(&pool, KAKUYOMU_WORK, &old)
+                .await
+                .unwrap();
+            mark_episode_viewed_with_pool(&pool, "kakuyomu", "123", 2, Some("22"))
+                .await
+                .unwrap();
+            let refresh = catalog_request(&pool).await;
+            let newer = catalog_request(&pool).await;
+            let mut current = kakuyomu_series(&["33", "22", "44"]);
+            current.title = "New title".into();
+            if load_body {
+                prepare_kakuyomu_chapter(&pool, &current, &current.chapters[1].url, newer)
+                    .await
+                    .unwrap();
+            } else {
+                persist_kakuyomu_catalog(&pool, &current, newer)
+                    .await
+                    .unwrap();
+            }
+            super::apply_watchlist_refresh(&pool, "123", &old, Some(refresh))
+                .await
+                .unwrap();
+
+            let items = list_watchlist_items_with_pool(&pool).await.unwrap();
+            assert_eq!(items[0].new_episode_count, 2);
+            assert_eq!(items[0].last_known_chapter, 3);
+            assert_eq!(items[0].title, "New title");
+            let episodes = list_watchlist_episode_rows(&pool, "kakuyomu", "123")
+                .await
+                .unwrap();
+            let ids: Vec<_> = episodes.iter().map(|e| e.episode_id.as_deref()).collect();
+            assert_eq!(ids, [Some("33"), Some("22"), Some("44")]);
+            assert!(episodes[0].is_new && episodes[2].is_new);
+            assert!(episodes[1].is_viewed && !episodes[1].is_new);
+        }
+    }
+
+    async fn catalog_request(pool: &Pool<Sqlite>) -> KakuyomuRequest {
+        KakuyomuRequest::for_url(pool, KAKUYOMU_WORK)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_matching_catalog_allows_late_registration_without_automatic_enrollment() {
+        let pool = setup_test_pool().await;
+        let series = kakuyomu_series(&["11", "22"]);
+        let add = catalog_request(&pool).await;
+        persist_kakuyomu_catalog(&pool, &series, catalog_request(&pool).await)
+            .await
+            .unwrap();
+        assert!(list_watchlist_items_with_pool(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+        super::apply_watchlist_add(&pool, KAKUYOMU_WORK, &series, Some(add))
+            .await
+            .unwrap();
+        let episodes = list_watchlist_episode_rows(&pool, "kakuyomu", "123")
+            .await
+            .unwrap();
+        assert_eq!(episodes.len(), 2);
+        assert!(episodes.iter().all(|episode| !episode.is_new));
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_matching_refresh_permits_late_reads_but_rejects_old_metadata() {
+        let pool = setup_test_pool().await;
+        let series = kakuyomu_series(&["11", "22"]);
+        add_watchlist_item_from_series(&pool, KAKUYOMU_WORK, &series)
+            .await
+            .unwrap();
+        let fetch = catalog_request(&pool).await;
+        let list = catalog_request(&pool).await;
+        let stale = catalog_request(&pool).await;
+        refresh_watchlist_item_from_series(&pool, "123", &series)
+            .await
+            .unwrap();
+        prepare_kakuyomu_chapter(&pool, &series, &series.chapters[1].url, fetch)
+            .await
+            .unwrap();
+        persist_kakuyomu_catalog(&pool, &series, list)
+            .await
+            .unwrap();
+        let mut renamed = series.clone();
+        renamed.chapters[1].title = Some("Old title".into());
+        assert!(persist_kakuyomu_catalog(&pool, &renamed, stale)
+            .await
+            .is_err());
+        let episodes = list_watchlist_episode_rows(&pool, "kakuyomu", "123")
+            .await
+            .unwrap();
+        assert!(episodes[1].title.is_none());
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_watchlist_status_tracks_finished_checks_in_request_order() {
+        let pool = setup_test_pool().await;
+        let series = kakuyomu_series(&["11"]);
+        add_watchlist_item_from_series(&pool, KAKUYOMU_WORK, &series)
+            .await
+            .unwrap();
+        let success = catalog_request(&pool).await;
+        let failure = catalog_request(&pool).await;
+        let pending = catalog_request(&pool).await;
+        super::record_refresh_failure(&pool, "kakuyomu", "123", Some(failure), "check failed")
+            .await
+            .unwrap();
+        let updated = kakuyomu_series(&["22", "11"]);
+        super::apply_watchlist_refresh(&pool, "123", &updated, Some(success))
+            .await
+            .unwrap();
+        let items = list_watchlist_items_with_pool(&pool).await.unwrap();
+        assert_eq!(items[0].last_check_error.as_deref(), Some("check failed"));
+        assert_eq!(items[0].new_episode_count, 1);
+        persist_kakuyomu_catalog(&pool, &updated, pending)
+            .await
+            .unwrap();
+        let items = list_watchlist_items_with_pool(&pool).await.unwrap();
+        assert_eq!(items[0].last_check_status, "ok");
+        assert_eq!(items[0].last_check_error, None);
+        assert_eq!(items[0].new_episode_count, 1);
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_failed_watchlist_write_rolls_back_the_parser_catalog() {
+        let pool = setup_test_pool().await;
+        let initial = kakuyomu_series(&["11"]);
+        add_watchlist_item_from_series(&pool, KAKUYOMU_WORK, &initial)
+            .await
+            .unwrap();
+        prepare_kakuyomu_chapter(
+            &pool,
+            &initial,
+            &initial.chapters[0].url,
+            catalog_request(&pool).await,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_episode BEFORE INSERT ON watchlist_episodes
+             WHEN NEW.episode_id = '33' BEGIN SELECT RAISE(ABORT, 'watchlist full'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pending = catalog_request(&pool).await;
+        let error = persist_kakuyomu_catalog(
+            &pool,
+            &kakuyomu_series(&["33", "11"]),
+            catalog_request(&pool).await,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("watchlist full"), "{error}");
+        let positions: (i64, i64, i64) = sqlx::query_as(
+            "SELECT c.display_number, w.display_number, n.total_chapters
+             FROM chapters c JOIN novels n ON n.id = c.novel_id
+             JOIN watchlist_episodes w ON w.novel_id = n.novel_id AND w.episode_id = c.episode_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(positions, (1, 1, 1));
+        persist_kakuyomu_catalog(&pool, &kakuyomu_series(&["22", "11"]), pending)
+            .await
+            .unwrap();
+        let episodes = list_watchlist_episode_rows(&pool, "kakuyomu", "123")
+            .await
+            .unwrap();
+        assert_eq!(episodes[0].episode_id.as_deref(), Some("22"));
+        assert!(episodes[0].is_new);
     }
 
     #[tokio::test]

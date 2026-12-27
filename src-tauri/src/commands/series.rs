@@ -645,7 +645,11 @@ mod tests {
         refresh_watchlist_item_from_series(&pool, "42", &current)
             .await
             .unwrap();
+        let deferred = KakuyomuRequest::for_url(&pool, url).await.unwrap().unwrap();
         let newer = prepare_body(&pool, &current, url).await;
+        assert!(prepare_kakuyomu_chapter(&pool, &current, url, deferred)
+            .await
+            .is_err());
         let (saved, number) = upsert_fetched_chapter(&pool, v2, Some(newer))
             .await
             .unwrap();
@@ -667,6 +671,9 @@ mod tests {
         .unwrap();
 
         assert!(upsert_fetched_chapter(&pool, v1, Some(older))
+            .await
+            .is_err());
+        assert!(prepare_kakuyomu_chapter(&pool, &current, url, deferred)
             .await
             .is_err());
         let before_removal = prepare_body(&pool, &current, url).await;

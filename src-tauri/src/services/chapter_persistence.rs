@@ -165,6 +165,11 @@ pub(crate) struct KakuyomuRequest {
     pub(super) revision: i64,
 }
 
+pub(super) struct CatalogRevision {
+    pub revision: i64,
+    pub changed: bool,
+}
+
 impl KakuyomuRequest {
     pub(crate) async fn for_url(pool: &Pool<Sqlite>, url: &str) -> Result<Option<Self>, String> {
         let Some(parsed) = KakuyomuParser::parse_url_static(url) else {
@@ -196,24 +201,70 @@ impl KakuyomuRequest {
         }))
     }
 
-    // Claim the revision inside the same transaction that applies the catalog. A failed
-    // request does not invalidate other responses that can still advance the catalog.
-    pub(crate) async fn claim(
+    // BEGIN IMMEDIATE serializes this comparison with the writes to both catalogs.
+    // A late response can complete an independent action only for the same snapshot.
+    pub(super) async fn claim(
         self,
         connection: &mut SqliteConnection,
-        work: &str,
-    ) -> Result<bool, String> {
-        let result = sqlx::query(
-            "UPDATE novels SET catalog_revision = ?1
-             WHERE id = ?2 AND site = 'kakuyomu' AND novel_id = ?3 AND catalog_revision < ?1",
+        series: &SeriesInfo,
+    ) -> Result<Option<CatalogRevision>, String> {
+        let bytes = serde_json::to_vec(series).map_err(|e| e.to_string())?;
+        let fingerprint = hex::encode(Sha256::digest(bytes));
+        let (revision, previous): (i64, Option<String>) = sqlx::query_as(
+            "SELECT catalog_revision, catalog_fingerprint FROM novels
+             WHERE id = ? AND site = 'kakuyomu' AND site = ? AND novel_id = ?",
+        )
+        .bind(self.novel_row)
+        .bind(&series.site)
+        .bind(&series.novel_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Kakuyomu 작품이 일치하지 않습니다.")?;
+        let changed = previous.as_ref() != Some(&fingerprint);
+        if self.revision <= revision {
+            return Ok((!changed).then_some(CatalogRevision { revision, changed }));
+        }
+
+        sqlx::query(
+            "UPDATE novels SET catalog_revision = ?, catalog_fingerprint = ?,
+                 title = COALESCE(NULLIF(?, ''), title),
+                 author = COALESCE(NULLIF(?, ''), author),
+                 total_chapters = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?",
         )
         .bind(self.revision)
+        .bind(fingerprint)
+        .bind(series.title.trim())
+        .bind(series.author.as_deref().map(str::trim))
+        .bind(i64::from(series.total_chapters))
         .bind(self.novel_row)
-        .bind(work)
-        .execute(connection)
+        .execute(&mut *connection)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(result.rows_affected() == 1)
+        if changed {
+            sync_kakuyomu_order(connection, series).await?;
+        }
+        Ok(Some(CatalogRevision {
+            revision: self.revision,
+            changed,
+        }))
+    }
+
+    async fn apply_parser_catalog(
+        self,
+        connection: &mut SqliteConnection,
+        series: &SeriesInfo,
+    ) -> Result<(), String> {
+        let catalog = self
+            .claim(connection, series)
+            .await?
+            .ok_or("Kakuyomu 목차가 갱신되었습니다. 다시 시도해 주세요.")?;
+        if catalog.revision == self.revision {
+            super::watchlist::update_watched_catalog(connection, series, Some(catalog), None)
+                .await?;
+        }
+        Ok(())
     }
 
     // A body can still belong to its episode after a newer catalog has renamed the work.
@@ -239,7 +290,7 @@ impl KakuyomuRequest {
     }
 }
 
-pub(crate) async fn sync_kakuyomu_order(
+async fn sync_kakuyomu_order(
     connection: &mut SqliteConnection,
     series: &SeriesInfo,
 ) -> Result<(), String> {
@@ -285,25 +336,7 @@ pub(crate) async fn persist_kakuyomu_catalog(
 ) -> Result<(), String> {
     let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
     let mut tx = begin_write_transaction(&mut connection).await?;
-    if !request.claim(&mut tx, &series.novel_id).await? {
-        return Err("Kakuyomu 목차가 갱신되었습니다. 다시 시도해 주세요.".into());
-    }
-    sync_kakuyomu_order(&mut tx, series).await?;
-    sqlx::query(
-        "UPDATE novels
-         SET title = COALESCE(NULLIF(?1, ''), title),
-             author = COALESCE(NULLIF(?2, ''), author),
-             total_chapters = CASE WHEN ?3 > 0 THEN ?3 ELSE total_chapters END,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?4",
-    )
-    .bind(series.title.trim())
-    .bind(series.author.as_deref().map(str::trim))
-    .bind(i64::from(series.total_chapters))
-    .bind(request.novel_row)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+    request.apply_parser_catalog(&mut tx, series).await?;
     tx.commit().await.map_err(|e| e.to_string())
 }
 
@@ -344,26 +377,38 @@ pub(crate) async fn prepare_kakuyomu_chapter(
     let work = &series.novel_id;
     let episode =
         episode_id(chapter_url, work).ok_or("Kakuyomu 에피소드 URL이 올바르지 않습니다.")?;
+    let position = series
+        .chapters
+        .iter()
+        .find(|chapter| episode_id(&chapter.url, work) == Some(episode))
+        .ok_or("Kakuyomu 목차에 없는 회차입니다.")?
+        .number;
     let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
     let mut tx = begin_write_transaction(&mut connection).await?;
-    if !request.claim(&mut tx, work).await? {
-        return Err("Kakuyomu 목차가 갱신되었습니다. 다시 시도해 주세요.".into());
-    }
+    request.apply_parser_catalog(&mut tx, series).await?;
     let number = episode_storage_number(&mut tx, work, episode).await?;
-    sqlx::query(
-        "INSERT INTO chapters (novel_id, chapter_number, chapter_url, episode_id, status, body_request)
-         SELECT id, ?, ?, ?, 'awaiting_body', ? FROM novels WHERE site = 'kakuyomu' AND novel_id = ?
-         ON CONFLICT(novel_id, chapter_number) DO UPDATE SET body_request = excluded.body_request",
+    // Keep the last reservation after consuming its one-use body_request token.
+    let reserved = sqlx::query(
+        "INSERT INTO chapters (novel_id, chapter_number, chapter_url, episode_id, status,
+             display_number, body_request, body_revision)
+         VALUES (?1, ?2, ?3, ?4, 'awaiting_body', ?5, ?6, ?6)
+         ON CONFLICT(novel_id, chapter_number) DO UPDATE SET
+             display_number = excluded.display_number,
+             body_request = excluded.body_request, body_revision = excluded.body_revision
+         WHERE chapters.body_revision < excluded.body_revision",
     )
+    .bind(request.novel_row)
     .bind(number)
     .bind(chapter_url)
     .bind(episode)
+    .bind(position)
     .bind(request.revision)
-    .bind(work)
     .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    sync_kakuyomu_order(&mut tx, series).await?;
+    if reserved.rows_affected() == 0 {
+        return Err("Kakuyomu 에피소드가 변경되었습니다. 다시 시도해 주세요.".into());
+    }
     tx.commit().await.map_err(|e| e.to_string())
 }
 

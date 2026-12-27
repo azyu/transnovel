@@ -197,7 +197,8 @@ src-tauri/src/
         ├── 011_watchlist_order.sql            # Persisted watchlist order (sort_order)
         ├── 012_watchlist_episode_dates.sql    # Source posting/revision datetime per episode
         ├── 013_kakuyomu_episode_identity.sql  # Stable episode IDs and catalog positions
-        └── 014_kakuyomu_request_revisions.sql # Catalog order and per-episode fetch reservations
+        ├── 014_kakuyomu_request_revisions.sql # Catalog order and per-episode fetch reservations
+        └── 015_kakuyomu_catalog_sync.sql      # Catalog fingerprint, watchlist check and body revisions
 ```
 
 ### 4.2 Registered Tauri Commands
@@ -343,10 +344,10 @@ pattern/replacement     # One rule per line
 
 ### Tables (12 total)
 ```sql
-novels (id, site, novel_id, title, author, total_chapters, created_at, updated_at, catalog_request, catalog_revision)
+novels (id, site, novel_id, title, author, total_chapters, created_at, updated_at, catalog_request, catalog_revision, catalog_fingerprint)
   UNIQUE(site, novel_id)
 
-chapters (id, novel_id FK→novels, chapter_number, chapter_url, title, subtitle, original_content, content_hash, status, created_at, episode_id, display_number, body_request)
+chapters (id, novel_id FK→novels, chapter_number, chapter_url, title, subtitle, original_content, content_hash, status, created_at, episode_id, display_number, body_request, body_revision)
   UNIQUE(novel_id, chapter_number)
 
 translations (id, chapter_id FK→chapters, paragraph_index, original_text, translated_text, model_used, created_at)
@@ -366,7 +367,7 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 novel_character_dictionary (site, novel_id, entries_json, updated_at)
   PRIMARY KEY (site, novel_id)
 
-watchlist_items (id, site, work_url, novel_id, title, author, last_known_chapter, last_checked_at, last_check_status, last_check_error, created_at, updated_at, sort_order)
+watchlist_items (id, site, work_url, novel_id, title, author, last_known_chapter, last_checked_at, last_check_status, last_check_error, created_at, updated_at, sort_order, last_check_revision)
   UNIQUE(site, novel_id)
 
 watchlist_episodes (id, site, novel_id, chapter_number, chapter_url, title, is_new, created_at, updated_at, published_at, revised_at, episode_id, display_number)
@@ -380,7 +381,9 @@ viewed_episodes (id, site, novel_id, chapter_number, viewed_at, episode_id)
 
 Kakuyomu stores an episode ID as text. Each chapter and watchlist row retains its original storage number. The two tables allocate numbers independently. Catalog refresh updates `display_number` and hides entries that leave the catalog.
 
-A first chapter request reserves its episode ID with status `awaiting_body` before fetching the body. The row stays unreadable until the body arrives. Each work numbers catalog requests before the network call. A catalog can advance the stored revision only inside the transaction that applies its order. A body response must still own the request for its episode. Reordering keeps that request valid, while a newer fetch of the same episode or its removal cancels the reservation.
+Each work numbers catalog requests before the network call. A chapter load, list read or watchlist refresh updates the chapter positions and any existing watchlist in one transaction. A late response can still load a chapter or register the work if its full catalog fingerprint matches the current one. The watchlist records the latest completed check separately so an older success cannot clear a newer error.
+
+A first chapter request reserves its episode ID with status `awaiting_body` before fetching the body. The row stays unreadable until the body arrives. A body response must still own the request for its episode. Reordering keeps that request valid, while a newer fetch of the same episode or its removal cancels the reservation. The chapter retains the last reservation number after saving the body so a late catalog cannot start an older fetch.
 
 During upgrade the saved watchlist provides the initial display order. A uniquely identifiable direct view stays hidden from the watchlist until a refresh confirms its position. Legacy records with missing, conflicting or duplicate identities stay in the database without assigning their state to another episode. Sequential sites continue to use chapter numbers.
 
