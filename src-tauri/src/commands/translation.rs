@@ -5,7 +5,7 @@ use tauri::AppHandle;
 use crate::commands::series::{reset_translation_control_flags, should_stop_translation};
 use crate::models::translation::TranslationResult;
 use crate::services::background_translation::{
-    claim_chapter, is_prefetch_enabled, translate_chapter_in_background,
+    claim_chapter, is_prefetch_enabled, translate_chapter_in_background, StopMark,
 };
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
@@ -192,10 +192,12 @@ pub async fn translate_paragraphs_streaming(
 /// from the cache. Returns `false` without doing anything when the prefetch toggle is off.
 #[tauri::command]
 pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
+    // Taken first: a Stop while the setting is read must end this prefetch too.
+    let requested = StopMark::now();
     if !is_prefetch_enabled().await? {
         return Ok(false);
     }
-    translate_chapter_in_background(&url).await?;
+    translate_chapter_in_background(&url, requested).await?;
     Ok(true)
 }
 

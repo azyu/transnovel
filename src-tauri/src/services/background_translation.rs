@@ -5,8 +5,9 @@
 //! translation cache instead of calling the provider again.
 
 use std::collections::HashSet;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use regex::Regex;
@@ -78,23 +79,49 @@ async fn claim_unless_stopped<'a>(
     }
 }
 
-/// Runs `work` until it ends or `should_stop` turns true. `work` is not started when
-/// `should_stop` is already true. Running work is dropped at the next poll, which also
-/// drops its provider request.
+/// The Stop requests counted when a background request arrived. A Stop after that ends
+/// the request, also while the request waits for something before it translates.
+#[derive(Debug, Clone, Copy)]
+pub struct StopMark(u64);
+
+impl StopMark {
+    pub fn now() -> Self {
+        Self(stop_request_count())
+    }
+
+    fn stopped(self) -> bool {
+        stop_request_count() != self.0
+    }
+}
+
+/// Runs `work` until it ends or `should_stop` turns true. `should_stop` is checked
+/// before and after every step of `work`: before it starts, and each time it continues
+/// after a wait. Work that reads the cache or prepares its request when a Stop arrives
+/// is therefore dropped before the HTTP client has a connection to send the request on.
+/// Running work is dropped at the next check, at most one poll interval later, which
+/// also drops its provider request.
 async fn run_unless_stopped<T>(
     should_stop: impl Fn() -> bool,
     work: impl Future<Output = T>,
 ) -> Option<T> {
     tokio::pin!(work);
-    loop {
+    let mut check = tokio::time::interval(IN_FLIGHT_POLL_INTERVAL);
+    poll_fn(|context| {
         if should_stop() {
-            return None;
+            return Poll::Ready(None);
         }
-        tokio::select! {
-            result = &mut work => return Some(result),
-            () = tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL) => {}
+        if let Poll::Ready(result) = work.as_mut().poll(context) {
+            return Poll::Ready(Some(result));
         }
-    }
+        // A Stop during this step: the step may have prepared a provider request.
+        if should_stop() {
+            return Poll::Ready(None);
+        }
+        // Asks for the next check while the work waits.
+        while check.poll_tick(context).is_ready() {}
+        Poll::Pending
+    })
+    .await
 }
 
 fn chapter_key(site: &str, novel_id: &str, chapter_number: u32) -> String {
@@ -161,9 +188,12 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
 /// before it translates; a running fetch is not interrupted. Otherwise a chapter that
 /// the reader stopped would be translated, and paid for, as soon as its claim is free.
 ///
+/// `requested` is the mark of the request. A caller that waits before this call takes
+/// the mark before the wait, so that a Stop during the wait counts.
+///
 /// The error text is safe to show and to log: credentials are removed from it.
-pub async fn translate_chapter_in_background(url: &str) -> Result<(), String> {
-    translate_chapter(url)
+pub async fn translate_chapter_in_background(url: &str, requested: StopMark) -> Result<(), String> {
+    translate_chapter(url, requested)
         .await
         .map_err(|error| redact_credentials(&error))
 }
@@ -189,9 +219,8 @@ pub(crate) fn redact_credentials(text: &str) -> String {
     redacted
 }
 
-async fn translate_chapter(url: &str) -> Result<(), String> {
-    let stops_at_request = stop_request_count();
-    let stopped = || stop_request_count() != stops_at_request;
+async fn translate_chapter(url: &str, requested: StopMark) -> Result<(), String> {
+    let stopped = || requested.stopped();
     let cancelled = || "번역이 취소되었습니다.".to_string();
 
     let registry = in_flight();
@@ -425,6 +454,47 @@ mod tests {
         .await
         .expect("the work ends soon after the stop");
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn work_that_waits_when_a_stop_arrives_does_not_take_its_next_step() {
+        // The first step stands for the cache lookup, the second for the provider request.
+        // The stop arrives during the lookup, and the lookup ends before the next timed
+        // check.
+        let stop = AtomicBool::new(false);
+        let lookup = tokio::sync::Notify::new();
+        let sent = AtomicBool::new(false);
+        let work = async {
+            lookup.notified().await;
+            sent.store(true, Ordering::SeqCst);
+        };
+        let reader = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stop.store(true, Ordering::SeqCst);
+            lookup.notify_one();
+        };
+        let (result, ()) = tokio::join!(
+            run_unless_stopped(|| stop.load(Ordering::SeqCst), work),
+            reader
+        );
+        assert!(result.is_none());
+        assert!(!sent.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn work_is_dropped_in_the_step_during_which_a_stop_arrives() {
+        // The step stands for the preparation of a provider request. The stop arrives
+        // while it runs, and the work then waits, as a request waits for its connection.
+        let stop = AtomicBool::new(false);
+        let work = async {
+            stop.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        };
+        let guarded = run_unless_stopped(|| stop.load(Ordering::SeqCst), work);
+        tokio::pin!(guarded);
+        // One step is enough: no later check is needed to end the work.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(guarded.as_mut().poll(&mut context), Poll::Ready(None));
     }
 
     #[tokio::test]
