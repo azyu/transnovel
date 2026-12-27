@@ -123,7 +123,9 @@ impl EndSignal {
         owner: Owner,
     ) -> Result<(), &'static str> {
         let stopped = gate.control(owner, Control::Stop);
-        drop(self.end().await);
+        // In a task of its own: the browser client can disconnect while its Stop waits
+        // for a result that is being stored, and the end must still happen.
+        let _ = tokio::spawn(async move { drop(self.end().await) }).await;
         stopped
     }
 }
@@ -545,6 +547,31 @@ mod tests {
         let requested = signal.mark().await;
         assert!(signal.stop_job(&gate, Owner::Desktop).await.is_err());
         assert!(requested.stopped());
+    }
+
+    #[tokio::test]
+    async fn a_stop_whose_caller_goes_away_still_ends_the_background_work() {
+        let signal = end_signal();
+        let gate = TranslationGate::default();
+        let _job = gate.begin(Owner::Desktop).expect("begin the job");
+        let requested = signal.mark().await;
+        // A result is being stored, so the Stop has to wait.
+        let storing = requested.hold().await.expect("not ended yet");
+
+        // The browser client disconnects: its request is dropped while it waits.
+        let stop = signal.stop_job(&gate, Owner::Desktop);
+        assert!(tokio::time::timeout(Duration::from_millis(50), stop)
+            .await
+            .is_err());
+        drop(storing);
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while requested.hold().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the background work was not ended");
     }
 
     async fn empty_pool() -> Pool<Sqlite> {
