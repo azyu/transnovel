@@ -178,6 +178,18 @@ fn cached_translation_chunks(
         .collect()
 }
 
+/// The paragraphs that a retry sends, with their indices in the chapter. A paragraph
+/// that the substitution rules reduce to nothing is not sent: an answer to it would be
+/// stored as the translation of a text that has none.
+fn retry_requests(indices: Vec<usize>, preprocessed: &[String]) -> (Vec<usize>, Vec<String>) {
+    indices
+        .into_iter()
+        .zip(preprocessed)
+        .filter(|(_, paragraph)| !paragraph.trim().is_empty())
+        .map(|(index, paragraph)| (index, paragraph.clone()))
+        .unzip()
+}
+
 pub(crate) fn build_translation_writes(
     paragraphs: &[String],
     results: &[String],
@@ -863,7 +875,7 @@ impl TranslatorService {
                 {
                     return Err("재시도 원본 색인이 유효하지 않습니다.".to_string());
                 }
-                let uncached = preprocessed.clone();
+                let (indices, uncached) = retry_requests(indices, &preprocessed);
                 let results = vec![String::new(); result_len];
                 (indices, uncached, results)
             } else {
@@ -2083,6 +2095,19 @@ mod tests {
                 ],
             )
         );
+    }
+
+    #[test]
+    fn a_retry_does_not_send_a_paragraph_that_the_rules_reduce_to_nothing() {
+        // The retried paragraphs after the substitution rules, with their indices in the
+        // chapter. A rule that was added since the first run removes the second one.
+        let (indices, paragraphs) = retry_requests(
+            vec![4, 1, 7],
+            &["本文".to_string(), " ".to_string(), "続き".to_string()],
+        );
+
+        assert_eq!(indices, vec![4, 7]);
+        assert_eq!(paragraphs, vec!["本文".to_string(), "続き".to_string()]);
     }
 
     #[test]
