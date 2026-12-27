@@ -53,6 +53,14 @@ describe('watchlist selection across tabs', () => {
     expect(button).toBeDefined();
     await act(async () => { button?.click(); });
   };
+  const registerWork = async () => {
+    const input = container.querySelector('form input') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, added.workUrl);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { container.querySelector('form')?.requestSubmit(); });
+  };
   const episodeCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'get_watchlist_episodes');
   const pause = () => {
     let resume!: () => void;
@@ -334,15 +342,50 @@ describe('watchlist selection across tabs', () => {
     expect(useUIStore.getState().toast?.detail).toBe('Initial episode read failed');
   });
 
+  it.each(['move', 'registration'])(
+    'recovers on refresh after the %s episode read fails during the initial selection',
+    async (operation) => {
+      const initial = pause();
+      const reordered = { ...episode(first), chapterNumber: 3 };
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === 'add_watchlist_item') throw new Error('Registration failed');
+        if (cmd === 'refresh_watchlist') return [{ ...first, lastKnownChapter: 3 }, other];
+        if (cmd !== 'get_watchlist_episodes') return [];
+        reads += 1;
+        if (reads === 1) {
+          await initial.pending;
+          return [episode(first)];
+        }
+        if (reads === 2) throw new Error('Episode read failed');
+        return [reordered];
+      });
+      await render('series');
+      if (operation === 'move') {
+        await click(messages.series.edit);
+        const move = messages.series.moveDownAriaLabel(first.title);
+        const button = container.querySelector<HTMLButtonElement>(`button[aria-label="${move}"]`);
+        expect(button).toBeTruthy();
+        await act(async () => { button?.click(); });
+      } else {
+        await registerWork();
+      }
+      await act(async () => { initial.resume(); });
+      expect(reads).toBe(2);
+      expect(useSeriesStore.getState().selectedWatchlistNovelId).toBeNull();
+
+      await click(messages.common.actions.refresh);
+
+      expect(useSeriesStore.getState().selectedWatchlistNovelId).toBe('kakuyomu:11');
+      expect(useSeriesStore.getState().watchlistEpisodes).toEqual([reordered]);
+      expect(container.textContent).toContain('#3');
+    },
+  );
+
   it('loads the first registration in SeriesManager exactly once', async () => {
     useSeriesStore.setState({ watchlistItems: [] });
     await render('series');
-    const input = container.querySelector('form input') as HTMLInputElement;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, added.workUrl);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await act(async () => { container.querySelector('form')?.requestSubmit(); });
+    await registerWork();
     expect(episodeCalls()).toHaveLength(1);
     expect(useSeriesStore.getState().watchlistEpisodes).toEqual([episode(added)]);
   });

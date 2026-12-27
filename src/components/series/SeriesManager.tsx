@@ -170,6 +170,24 @@ export const SeriesManager: React.FC = () => {
     };
   }, []);
 
+  const loadSelectionForMutation = async (item: WatchlistItem) => {
+    const targetKey = getWatchlistItemKey(item);
+    const requestId = ++selectionRequestIdRef.current;
+    selectionTargetKeyRef.current = targetKey;
+    try {
+      await loadWatchlistEpisodes(item.site, item.novelId, {
+        shouldApply: () =>
+          isMountedRef.current &&
+          requestId === selectionRequestIdRef.current &&
+          useSeriesStore
+            .getState()
+            .watchlistItems.some((entry) => getWatchlistItemKey(entry) === targetKey),
+      });
+    } finally {
+      if (requestId === selectionRequestIdRef.current) selectionTargetKeyRef.current = null;
+    }
+  };
+
   const handleRegister = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!registerUrl.trim() || isRefreshingWatchlist || isMutating) {
@@ -200,21 +218,8 @@ export const SeriesManager: React.FC = () => {
         currentState.watchlistItems[0] ??
         null;
       if (recoveryItem) {
-        const recoveryKey = getWatchlistItemKey(recoveryItem);
-        const recoveryRequestId = selectionRequestIdRef.current + 1;
-        selectionRequestIdRef.current = recoveryRequestId;
-        selectionTargetKeyRef.current = recoveryKey;
         try {
-          await loadWatchlistEpisodes(recoveryItem.site, recoveryItem.novelId, {
-            shouldApply: () =>
-              isMountedRef.current &&
-              recoveryRequestId === selectionRequestIdRef.current &&
-              useSeriesStore
-                .getState()
-                .watchlistItems.some(
-                  (watchlistItem) => getWatchlistItemKey(watchlistItem) === recoveryKey,
-                ),
-          });
+          await loadSelectionForMutation(recoveryItem);
         } catch {
           // Preserve the registration error when recovery loading also fails.
         }
@@ -287,18 +292,7 @@ export const SeriesManager: React.FC = () => {
       // before the move, so reordering does not switch the selection. A load discarded on
       // unmount leaves the selection implicit, and the next mount loads it again.
       if (selectedWatchlistNovelId === null && selectedItem) {
-        const targetKey = getWatchlistItemKey(selectedItem);
-        const requestId = selectionRequestIdRef.current + 1;
-        selectionRequestIdRef.current = requestId;
-        selectionTargetKeyRef.current = targetKey;
-        await loadWatchlistEpisodes(selectedItem.site, selectedItem.novelId, {
-          shouldApply: () =>
-            isMountedRef.current &&
-            requestId === selectionRequestIdRef.current &&
-            useSeriesStore
-              .getState()
-              .watchlistItems.some((watchlistItem) => getWatchlistItemKey(watchlistItem) === targetKey),
-        });
+        await loadSelectionForMutation(selectedItem);
       }
       await moveWatchlistItem(item.site, item.novelId, direction);
     } catch (error) {
