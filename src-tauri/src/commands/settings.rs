@@ -3,6 +3,7 @@ use sqlx::{Pool, Row, Sqlite};
 
 use crate::db::get_pool;
 use crate::services::codex::{CodexClient, CODEX_MODELS_CLIENT_VERSION};
+use crate::services::credential_store::{CredentialStore, KeyringStore};
 use crate::services::llm_config;
 use crate::services::openai_oauth;
 
@@ -23,8 +24,17 @@ pub struct Setting {
 
 #[tauri::command]
 pub async fn get_settings() -> Result<Vec<Setting>, String> {
-    let pool = get_pool()?;
+    let mut settings = read_settings_rows(get_pool()?).await?;
 
+    if settings.is_empty() {
+        settings = get_default_settings();
+    }
+
+    llm_config::load_effective_settings(settings)
+}
+
+/// Reads the settings rows for `get_settings`.
+async fn read_settings_rows(pool: &Pool<Sqlite>) -> Result<Vec<Setting>, String> {
     let rows = sqlx::query("SELECT key, value FROM settings")
         .fetch_all(pool)
         .await
@@ -37,12 +47,8 @@ pub async fn get_settings() -> Result<Vec<Setting>, String> {
             value: row.get("value"),
         })
         .collect();
-
-    if settings.is_empty() {
-        settings = get_default_settings();
-    }
-
-    llm_config::load_effective_settings(settings)
+    openai_oauth::hide_legacy_oauth_secrets(&mut settings);
+    Ok(settings)
 }
 
 fn get_default_settings() -> Vec<Setting> {
@@ -64,15 +70,44 @@ fn get_default_settings() -> Vec<Setting> {
 
 #[tauri::command]
 pub async fn set_setting(key: String, value: String) -> Result<(), String> {
-    let pool = get_pool()?;
+    set_setting_with_pool(get_pool()?, &key, &value).await
+}
 
+pub(crate) async fn set_setting_with_pool(
+    pool: &Pool<Sqlite>,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    if key != "llm_providers" {
+        return upsert_setting(pool, key, value).await;
+    }
+
+    // Read and write in one write transaction so a concurrent OAuth migration cannot interleave.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    let current: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let value = openai_oauth::preserve_oauth_api_keys(value, current.as_deref());
+    upsert_setting(&mut *tx, key, &value).await?;
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+pub(crate) async fn upsert_setting<'e, E>(executor: E, key: &str, value: &str) -> Result<(), String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     sqlx::query(
         "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
     )
-    .bind(&key)
-    .bind(&value)
-    .execute(pool)
+    .bind(key)
+    .bind(value)
+    .execute(executor)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -89,9 +124,10 @@ pub struct OpenAIOAuthStatus {
 
 #[tauri::command]
 pub async fn start_openai_oauth(provider_id: String) -> Result<OpenAIOAuthStatus, String> {
+    let ticket = openai_oauth::begin_login(&provider_id).await?;
     let tokens = openai_oauth::start_oauth_flow().await?;
     let email = tokens.email.clone();
-    openai_oauth::store_tokens(&provider_id, &tokens).await?;
+    openai_oauth::complete_login(&provider_id, &ticket, &tokens).await?;
 
     Ok(OpenAIOAuthStatus {
         authenticated: true,
@@ -104,7 +140,7 @@ pub async fn check_openai_oauth_status(provider_id: String) -> Result<OpenAIOAut
     get_settings().await?;
 
     // Try to get a valid token (auto-refreshes if expired)
-    match openai_oauth::ensure_valid_token(&provider_id).await {
+    match openai_oauth::ensure_valid_token_typed(&provider_id).await {
         Ok(access_token) => {
             let email = openai_oauth::get_or_fetch_email(&provider_id, &access_token).await?;
             Ok(OpenAIOAuthStatus {
@@ -112,11 +148,17 @@ pub async fn check_openai_oauth_status(provider_id: String) -> Result<OpenAIOAut
                 email,
             })
         }
-        Err(_) => Ok(OpenAIOAuthStatus {
+        Err(openai_oauth::OAuthError::Store(error)) => Err(error.to_string()),
+        Err(openai_oauth::OAuthError::Auth(_)) => Ok(OpenAIOAuthStatus {
             authenticated: false,
             email: None,
         }),
     }
+}
+
+#[tauri::command]
+pub async fn sign_out_openai_oauth(provider_id: String) -> Result<(), String> {
+    openai_oauth::sign_out(&provider_id).await
 }
 
 #[tauri::command]
@@ -646,7 +688,12 @@ pub(crate) async fn clear_translation_cache_by_novel_internal(
     let pool = get_pool()?;
     clear_translation_cache_by_novel_with_pool(pool, site, novel_id).await
 }
-async fn reset_all_with_pool(pool: &Pool<Sqlite>) -> Result<(), String> {
+async fn reset_all_with_pool(
+    store: &dyn CredentialStore,
+    pool: &Pool<Sqlite>,
+) -> Result<(), String> {
+    openai_oauth::delete_all_credentials_with(store, pool).await?;
+
     sqlx::query("DELETE FROM translation_cache")
         .execute(pool)
         .await
@@ -678,13 +725,14 @@ async fn reset_all_with_pool(pool: &Pool<Sqlite>) -> Result<(), String> {
 #[tauri::command]
 pub async fn reset_all() -> Result<(), String> {
     let pool = get_pool()?;
-    reset_all_with_pool(pool).await
+    reset_all_with_pool(&KeyringStore, pool).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     // Test helpers interpolate table names from test literals only.
+    use crate::services::credential_store::fake::FakeStore;
     use sqlx::{sqlite::SqlitePoolOptions, AssertSqlSafe, Pool, Sqlite};
 
     async fn setup_test_pool() -> Pool<Sqlite> {
@@ -935,13 +983,112 @@ mod tests {
         .await
         .expect("insert character dictionary");
 
-        reset_all_with_pool(&pool).await.expect("reset all data");
+        reset_all_with_pool(&FakeStore::default(), &pool)
+            .await
+            .expect("reset all data");
 
         assert_eq!(count_all_rows(&pool, "translation_cache").await, 0);
         assert_eq!(count_all_rows(&pool, "completed_chapters").await, 0);
         assert_eq!(count_all_rows(&pool, "settings").await, 0);
         assert_eq!(count_all_rows(&pool, "api_keys").await, 0);
         assert_eq!(count_all_rows(&pool, "novel_character_dictionary").await, 0);
+    }
+
+    #[tokio::test]
+    async fn reset_all_with_pool_deletes_oauth_credentials_before_settings() {
+        let pool = setup_test_pool().await;
+        sqlx::query(include_str!(
+            "../db/migrations/004_novel_character_dictionary.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply dictionary migration");
+        let providers = r#"[{"id":"provider-oauth","type":"openai-oauth","apiKey":""}]"#;
+        set_setting_with_pool(&pool, "llm_providers", providers)
+            .await
+            .expect("seed providers");
+        let store = FakeStore::default();
+        store.insert("openai-oauth:provider-oauth", "fake-secret-154");
+
+        FakeStore::switch(&store.fail_delete, true);
+        let error = reset_all_with_pool(&store, &pool)
+            .await
+            .expect_err("credential cleanup failure must stop the reset");
+        assert!(!error.contains("fake-secret-154"));
+        // llm_providers and the deletion marker that blocks re-migration until a retry succeeds.
+        assert_eq!(count_all_rows(&pool, "settings").await, 2);
+        assert!(!store.is_empty());
+
+        FakeStore::switch(&store.fail_delete, false);
+        reset_all_with_pool(&store, &pool).await.expect("reset");
+        assert!(store.is_empty());
+        assert_eq!(count_all_rows(&pool, "settings").await, 0);
+    }
+
+    #[tokio::test]
+    async fn settings_reads_hide_legacy_oauth_secrets_only() {
+        let pool = setup_test_pool().await;
+        let providers = r#"[{"id":"provider-oauth","type":"openai-oauth","apiKey":"fake-legacy-access-154"},{"id":"provider-gemini","type":"gemini","apiKey":"fake-gemini-key-154"}]"#;
+        for (key, value) in [
+            ("llm_providers", providers),
+            (
+                "openai_oauth_provider-oauth_refresh_token",
+                "fake-legacy-refresh-154",
+            ),
+            ("openai_oauth_provider-oauth_email", "user@example.com"),
+        ] {
+            sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
+                .bind(key)
+                .bind(value)
+                .execute(&pool)
+                .await
+                .expect("seed setting");
+        }
+
+        let settings = read_settings_rows(&pool).await.expect("read settings");
+        let response = serde_json::to_string(&settings).expect("serialize");
+
+        assert!(!response.contains("fake-legacy-access-154"), "{response}");
+        assert!(!response.contains("fake-legacy-refresh-154"), "{response}");
+        assert!(
+            response.contains("fake-gemini-key-154"),
+            "non-OAuth keys belong to #157"
+        );
+        assert!(response.contains("user@example.com"));
+        let kept: String = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE key = 'openai_oauth_provider-oauth_refresh_token'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("legacy row stays for migration");
+        assert_eq!(kept, "fake-legacy-refresh-154");
+    }
+
+    #[tokio::test]
+    async fn saving_llm_providers_keeps_the_stored_oauth_api_key() {
+        let pool = setup_test_pool().await;
+        set_setting_with_pool(
+            &pool,
+            "llm_providers",
+            r#"[{"id":"provider-oauth","type":"openai-oauth","apiKey":""}]"#,
+        )
+        .await
+        .expect("seed providers");
+
+        set_setting_with_pool(
+            &pool,
+            "llm_providers",
+            r#"[{"id":"provider-oauth","type":"openai-oauth","apiKey":"fake-stale-access-154"}]"#,
+        )
+        .await
+        .expect("save providers");
+
+        let saved: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_providers'")
+                .fetch_one(&pool)
+                .await
+                .expect("read providers");
+        assert!(!saved.contains("fake-stale-access-154"), "{saved}");
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ src/
 - `translator.rs` owns translation orchestration and provider routing.
 - `gemini.rs`, `openai_compatible.rs`, and `codex.rs` own provider-specific HTTP, auth, and streaming parsing.
 - `openai_oauth.rs` owns OAuth token acquisition, refresh, and storage for `openai-oauth`.
+- `credential_store.rs` owns OS credential store access (macOS Keychain, Windows Credential Manager, Linux keyutils) behind the `CredentialStore` trait; tests use its `fake::FakeStore`. Linux keyutils keeps entries in kernel memory, so they do not survive a reboot. Linux is not a release target (`release.yml` builds macOS and Windows only).
 - `cache.rs`, `paragraph.rs`, and `substitution.rs` own shared translation support logic.
 - `api_logger.rs` owns writes and queries for `api_logs`.
 
@@ -46,6 +47,14 @@ pub enum ApiClient {
 - Validate command inputs, construct the service, delegate the work, and return the result.
 - Keep provider-specific request formatting and SSE parsing in the provider client file, not in `translator.rs`.
 - Send provider credentials in request headers, never in the URL. Request URLs are stored in `api_logs.path`, and reqwest error messages append the URL, so a URL credential reaches `api_logs.error` and user-facing errors.
+- Keep OAuth secrets in the OS credential store through `credential_store.rs`, never in `settings`. On a store failure, return the error and leave settings unchanged; do not fall back to `settings`.
+- Write OAuth secrets with `write_chunked`. One Windows credential holds at most 2,560 bytes, and a JWT access token plus refresh token can exceed it. Remove a settings copy only after the write reads back.
+- Delete OAuth secrets with `delete_chunked`, which confirms each entry is gone. A macOS keychain delete can report success and keep the item, so drop settings references only after the confirmation.
+- Run OAuth credential reads and changes inside the `BEGIN IMMEDIATE` transaction of `openai_oauth.rs`. Read the pair and its expiry in one transaction; a writer between the two reads can delete the chunks of the manifest just read, or pair an old token with a new expiry. A refresh stores its result only if the store still holds the original access and refresh tokens. A sign-in stores its result only if its login ticket is still current. Otherwise a late refresh or sign-in restores credentials after a sign-out or reset.
+- Sign-out and reset first commit an `openai_oauth_<id>_deleting` marker and remove every settings copy of the secrets, then delete the store entry. A rollback after a partial store delete would otherwise restore legacy rows, and the next read would migrate them back. Reads treat a marked provider as signed out until a retry finishes.
+- Report token endpoint failures with `token_endpoint_error`: status and OAuth error code only. The body and `error_description` can echo the code, the PKCE verifier or a refresh token.
+- The credential store entry wins over `settings` rows. Rows next to a store entry are left over from a failed cleanup and are older than the entry.
+- `set_setting("llm_providers")` keeps the stored `apiKey` of `openai-oauth` providers. The frontend autosaves the provider list it loaded earlier, so a stale token would otherwise return to `settings` after a migration.
 - Keep parser-specific scraping in `parsers/`.
 - Keep shared data contracts in `models/`.
 - Return `Result<T, String>` at IPC boundaries.

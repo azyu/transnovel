@@ -202,6 +202,16 @@ export const LLMSettings: React.FC = () => {
     });
     if (!confirmed) return;
 
+    if (providers.find(p => p.id === id)?.type === 'openai-oauth') {
+      try {
+        await invoke('sign_out_openai_oauth', { providerId: id });
+      } catch (error) {
+        // Keep the provider so the user can retry once the credential store is available.
+        showError(String(error));
+        return;
+      }
+    }
+
     setProviders(prev => prev.filter(p => p.id !== id));
     setModels(prev => {
       const remaining = prev.filter(m => m.providerId !== id);

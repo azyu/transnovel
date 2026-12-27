@@ -160,6 +160,8 @@ src-tauri/src/
 │   ├── chapter_persistence.rs # Transactional chapter/translation upserts and reads
 │   ├── gemini.rs       # GeminiClient: Google Generative AI API (REST + SSE streaming)
 │   ├── openai_compatible.rs   # OpenAICompatibleClient: OpenAI-compatible API (REST + SSE streaming)
+│   ├── openai_oauth.rs # OpenAI OAuth sign-in, refresh, sign-out; secrets in the OS credential store
+│   ├── credential_store.rs # CredentialStore trait, KeyringStore (OS store), test FakeStore
 │   ├── cache.rs        # SHA256 cache: get_cached_translations, cache_translations (batched tx)
 │   ├── paragraph.rs    # Semantic ID encoding (title/subtitle/p-N), HTML response parsing
 │   ├── substitution.rs # Regex-based pre/post text substitution
@@ -206,6 +208,8 @@ commands::settings::     get_settings, set_setting, get_api_keys, add_api_key, r
                          open_url,
                          fetch_gemini_models, fetch_openrouter_models,
                          get_cache_stats, get_cache_stats_detailed, clear_cache, clear_cache_by_novel, reset_all
+                         start_openai_oauth, check_openai_oauth_status, sign_out_openai_oauth,
+                         refresh_openai_token, fetch_openai_oauth_models
 commands::api_logs::     get_api_logs, get_api_log_detail, get_api_logs_count, clear_api_logs
 commands::watchlist::    add_watchlist_item, remove_watchlist_item, move_watchlist_item,
                          list_watchlist_items, refresh_watchlist, get_watchlist_episodes, mark_episode_viewed

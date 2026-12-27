@@ -60,6 +60,8 @@ rand = "0.10"
 futures = "0.3"
 async-trait = "0.1"
 open = "5"
+# OS credential store for OAuth secrets (macOS Keychain, Windows Credential Manager, Linux keyutils).
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "linux-native"] }
 
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Database

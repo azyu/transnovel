@@ -233,4 +233,138 @@ describe('ProviderModal', () => {
     const inputs = Array.from(container.querySelectorAll('input')) as HTMLInputElement[];
     expect(inputs.some((input) => input.placeholder === 'Custom key sentinel')).toBe(true);
   });
+  it('shows a stored oauth sign-in from the backend status without a token in apiKey', async () => {
+    invokeMock.mockResolvedValueOnce({ authenticated: true, email: 'user@example.com' });
+    const onSave = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <ProviderModal
+          isOpen
+          onClose={() => {}}
+          onSave={onSave}
+          editingProvider={{
+            id: 'provider-oauth',
+            type: 'openai-oauth',
+            name: 'ChatGPT',
+            apiKey: '',
+            baseUrl: '',
+          }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(invokeMock).toHaveBeenCalledWith('check_openai_oauth_status', { providerId: 'provider-oauth' });
+    expect(container.textContent).toContain('user@example.com');
+    const saveButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('저장'),
+    ) as HTMLButtonElement | undefined;
+    expect(saveButton).toHaveProperty('disabled', false);
+
+    await act(async () => {
+      saveButton?.click();
+    });
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ id: 'provider-oauth', apiKey: '' }));
+  });
+
+  it('asks for sign-in when the backend has no oauth credentials despite a legacy apiKey', async () => {
+    invokeMock.mockResolvedValueOnce({ authenticated: false, email: null });
+    const onSave = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <ProviderModal
+          isOpen
+          onClose={() => {}}
+          onSave={onSave}
+          editingProvider={{
+            id: 'provider-oauth',
+            type: 'openai-oauth',
+            name: 'ChatGPT',
+            apiKey: 'fake-legacy-access-154',
+            baseUrl: '',
+          }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).not.toContain('인증됨');
+    const saveButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('저장'),
+    ) as HTMLButtonElement | undefined;
+    expect(saveButton).toHaveProperty('disabled', true);
+  });
+
+  it('shows a new provider sign-in failure and allows a retry before saving', async () => {
+    let attempts = 0;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_settings') return [];
+      if (command === 'start_openai_oauth') {
+        if (++attempts === 1) throw new Error('Credential store locked');
+        return { authenticated: true, email: 'retry@example.com' };
+      }
+    });
+    await act(async () => {
+      root.render(<ProviderModal isOpen onClose={() => {}} onSave={() => {}} />);
+    });
+    await act(async () => {
+      const select = container.querySelector('select')!;
+      select.value = 'openai-oauth';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const labels = messages.settings.llm.providerModal;
+    const button = (label: string) =>
+      [...container.querySelectorAll('button')].find((item) => item.textContent?.trim() === label)!;
+    await act(async () => button(labels.login).click());
+    expect(container.textContent).toContain('Credential store locked');
+    expect(button(labels.save).disabled).toBe(true);
+    await act(async () => button(labels.login).click());
+    expect(container.textContent).not.toContain('Credential store locked');
+    expect(container.textContent).toContain('retry@example.com');
+    expect(button(labels.save).disabled).toBe(false);
+  });
+
+  it('does not write a failed sign-in error to the console', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'check_openai_oauth_status') return { authenticated: false, email: null };
+      if (command === 'get_settings') return [];
+      if (command === 'start_openai_oauth') throw new Error('토큰 교환 실패 fake-endpoint-echo-154');
+      return undefined;
+    });
+
+    await act(async () => {
+      root.render(
+        <ProviderModal
+          isOpen
+          onClose={() => {}}
+          onSave={() => {}}
+          editingProvider={{ id: 'provider-oauth', type: 'openai-oauth', name: 'ChatGPT', apiKey: '', baseUrl: '' }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const loginButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('로그인'),
+    ) as HTMLButtonElement | undefined;
+    expect(loginButton).toBeTruthy();
+    await act(async () => {
+      loginButton?.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(invokeMock).toHaveBeenCalledWith('start_openai_oauth', { providerId: 'provider-oauth' });
+    expect(JSON.stringify(consoleError.mock.calls.map((call) => call.map(String)))).not.toContain('fake-endpoint-echo-154');
+    consoleError.mockRestore();
+  });
 });

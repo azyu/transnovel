@@ -87,6 +87,8 @@ pub struct CodexClient {
     access_token: String,
     pub model: String,
     account_id: Option<String>,
+    api_url: String,
+    models_url: String,
 }
 
 /// Extract account_id from JWT access token claims.
@@ -126,7 +128,24 @@ impl CodexClient {
             access_token,
             model: model.unwrap_or_else(|| "gpt-5.1-codex".to_string()),
             account_id,
+            api_url: CODEX_API_URL.to_string(),
+            models_url: CODEX_MODELS_URL.to_string(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_base_url(access_token: String, base_url: &str) -> Self {
+        Self {
+            client: Client::builder().no_proxy().build().expect("test client"),
+            api_url: format!("{base_url}/responses"),
+            models_url: format!("{base_url}/models"),
+            ..Self::new(access_token, None)
+        }
+    }
+
+    /// Endpoint text can echo the request; keep the OAuth access token out of logs and errors.
+    fn without_token(&self, text: &str) -> String {
+        super::gemini::redact_key(text, &self.access_token)
     }
 
     fn apply_auth_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -159,14 +178,14 @@ impl CodexClient {
     }
 
     fn build_http_request(&self, request: &CodexRequest) -> reqwest::RequestBuilder {
-        self.apply_auth_headers(self.client.post(CODEX_API_URL))
+        self.apply_auth_headers(self.client.post(&self.api_url))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .json(request)
     }
 
     pub async fn list_models(&self, client_version: &str) -> Result<Vec<CodexModelInfo>, String> {
-        let url = format!("{CODEX_MODELS_URL}?client_version={client_version}");
+        let url = format!("{}?client_version={client_version}", self.models_url);
         let response = self
             .apply_auth_headers(self.client.get(&url))
             .header("Accept", "application/json")
@@ -176,7 +195,7 @@ impl CodexClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = self.without_token(&response.text().await.unwrap_or_default());
             return Err(format!("Codex 모델 목록 API 오류 ({}): {}", status, error_text));
         }
 
@@ -193,14 +212,14 @@ impl CodexClient {
             "다음 입력을 처리하고 JSON 또는 일반 텍스트가 필요하면 그대로 반환하세요.",
             prompt,
         );
-        let request_json = serde_json::to_string(&request).unwrap_or_default();
+        let request_json = self.without_token(&serde_json::to_string(&request).unwrap_or_default());
 
         let mut log_entry = ApiLogEntry::new(
             "POST",
             CODEX_API_URL,
             "Codex",
             "Responses",
-            Some(self.model.clone()),
+            Some(self.without_token(&self.model)),
         );
         log_entry.request_body = Some(request_json);
 
@@ -225,7 +244,7 @@ impl CodexClient {
         log_entry.status = status.as_u16();
 
         if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = self.without_token(&response.text().await.unwrap_or_default());
             log_entry.duration_ms = start.elapsed().as_millis() as u64;
             log_entry.response_body = Some(error_text.clone());
             log_entry.error = Some(format!("HTTP {}", status));
@@ -248,7 +267,9 @@ impl CodexClient {
                     continue;
                 }
                 if let Ok(event) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if let Some(err_msg) = Self::extract_error(&event) {
+                    if let Some(err_msg) =
+                        Self::extract_error(&event).map(|message| self.without_token(&message))
+                    {
                         log_entry.duration_ms = start.elapsed().as_millis() as u64;
                         log_entry.error = Some(err_msg.clone());
                         let entry = log_entry;
@@ -280,7 +301,7 @@ impl CodexClient {
         }
 
         log_entry.duration_ms = start.elapsed().as_millis() as u64;
-        log_entry.response_body = Some(full_text.clone());
+        log_entry.response_body = Some(self.without_token(&full_text));
         let entry = log_entry;
         let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
 
@@ -366,14 +387,14 @@ impl CodexClient {
             .join("\n");
 
         let request = self.build_request(system_prompt, &numbered_text);
-        let request_json = serde_json::to_string(&request).unwrap_or_default();
+        let request_json = self.without_token(&serde_json::to_string(&request).unwrap_or_default());
 
         let mut log_entry = ApiLogEntry::new(
             "POST",
             CODEX_API_URL,
             "Codex",
             "Responses",
-            Some(self.model.clone()),
+            Some(self.without_token(&self.model)),
         );
         log_entry.request_body = Some(request_json);
 
@@ -399,7 +420,7 @@ impl CodexClient {
         log_entry.status = status.as_u16();
 
         if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = self.without_token(&response.text().await.unwrap_or_default());
             log_entry.duration_ms = start.elapsed().as_millis() as u64;
             log_entry.response_body = Some(error_text.clone());
             log_entry.error = Some(format!("HTTP {}", status));
@@ -423,7 +444,9 @@ impl CodexClient {
                     continue;
                 }
                 if let Ok(event) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if let Some(err_msg) = Self::extract_error(&event) {
+                    if let Some(err_msg) =
+                        Self::extract_error(&event).map(|message| self.without_token(&message))
+                    {
                         log_entry.duration_ms = start.elapsed().as_millis() as u64;
                         log_entry.error = Some(err_msg.clone());
                         let entry = log_entry;
@@ -456,11 +479,12 @@ impl CodexClient {
         }
 
         log_entry.duration_ms = start.elapsed().as_millis() as u64;
-        log_entry.response_body = Some(full_text.clone());
+        log_entry.response_body = Some(self.without_token(&full_text));
         let entry = log_entry;
         let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
 
         parse_translated_paragraphs_by_indices(&full_text, original_indices, has_subtitle)
+            .map_err(|_| "Codex 응답에서 유효한 번역 태그를 찾을 수 없습니다.".to_string())
     }
 
     pub async fn translate_streaming<R: tauri::Runtime>(
@@ -486,14 +510,15 @@ impl CodexClient {
             .join("\n");
 
         let request = self.build_request(system_prompt, &numbered_text);
-        let request_json = serde_json::to_string_pretty(&request).unwrap_or_default();
+        let request_json =
+            self.without_token(&serde_json::to_string_pretty(&request).unwrap_or_default());
 
         let _ = app_handle.emit(
             "debug-api",
             serde_json::json!({
                 "type": "request",
                 "provider": "codex",
-                "model": &self.model,
+                "model": self.without_token(&self.model),
                 "body": request_json
             }),
         );
@@ -503,7 +528,7 @@ impl CodexClient {
             CODEX_API_URL,
             "Codex",
             "Responses",
-            Some(self.model.clone()),
+            Some(self.without_token(&self.model)),
         );
         log_entry.request_body = Some(request_json);
 
@@ -529,7 +554,7 @@ impl CodexClient {
         log_entry.status = status.as_u16();
 
         if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
+            let error_text = self.without_token(&response.text().await.unwrap_or_default());
             let _ = app_handle.emit(
                 "debug-api",
                 serde_json::json!({
@@ -580,7 +605,7 @@ impl CodexClient {
                 )
                 .await
                 {
-                    stream_err = Some(err_msg);
+                    stream_err = Some(self.without_token(&err_msg));
                     break 'stream;
                 }
             }
@@ -600,7 +625,7 @@ impl CodexClient {
                 )
                 .await
                 {
-                    stream_err = Some(err_msg);
+                    stream_err = Some(self.without_token(&err_msg));
                 }
             }
         }
@@ -634,7 +659,7 @@ impl CodexClient {
         }
 
         log_entry.duration_ms = start.elapsed().as_millis() as u64;
-        log_entry.response_body = Some(full_text.clone());
+        log_entry.response_body = Some(self.without_token(&full_text));
         if let Some(ref usage) = final_usage {
             log_entry.input_tokens = Some(usage.input_tokens);
             log_entry.output_tokens = Some(usage.output_tokens);
@@ -648,12 +673,13 @@ impl CodexClient {
                 "type": "response",
                 "provider": "codex",
                 "status": 200,
-                "body": &full_text
+                "body": self.without_token(&full_text)
             }),
         );
 
         let result =
-            parse_translated_paragraphs_by_indices(&full_text, original_indices, has_subtitle)?;
+            parse_translated_paragraphs_by_indices(&full_text, original_indices, has_subtitle)
+                .map_err(|_| "Codex 응답에서 유효한 번역 태그를 찾을 수 없습니다.".to_string())?;
         Ok((result, final_usage))
     }
 }
@@ -980,6 +1006,132 @@ mod tests {
         match &err_events[0] {
             CodexStreamEvent::Error(msg) => assert_eq!(msg, "요청 한도 초과"),
             other => panic!("expected Error event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_codex_responses_keep_access_tokens_out_of_diagnostics() {
+        use crate::services::cache::TranslationCacheContext;
+        use crate::services::mock_http::serve_once;
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+        const TOKEN: &str = "fake-codex-success-154";
+        let pool = crate::db::shared_test_pool().await;
+        let app = tauri::test::mock_app();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        app.listen_any("debug-api", move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        for kind in ["generate", "direct", "stream", "malformed"] {
+            let text = if kind == "stream" {
+                format!(r#"<p id="title">{TOKEN}</p>"#)
+            } else {
+                TOKEN.to_string()
+            };
+            let event = if kind == "generate" || kind == "stream" {
+                serde_json::json!({"type":"response.output_text.delta", "delta":text})
+            } else {
+                serde_json::json!({"type":"response.completed", "response":{"output_text":text}})
+            };
+            let body = format!("data: {event}\n\n");
+            let (url, _) = serve_once(200, "text/event-stream", &body).await;
+            let prefix = format!("issue154-echo-{kind}-");
+            let mut client = CodexClient::with_base_url(TOKEN.to_string(), &url);
+            client.model = format!("{prefix}{TOKEN}");
+            match kind {
+                "generate" => assert_eq!(client.generate_text(TOKEN).await.unwrap(), TOKEN),
+                "direct" => {
+                    let error = client
+                        .translate(&["原題".into()], &[0], false, TOKEN)
+                        .await
+                        .unwrap_err();
+                    assert!(!error.contains(TOKEN));
+                }
+                _ => {
+                    let mut writer = StreamingCacheWriter::new(
+                        TranslationCacheContext::new("syosetu", "issue-154", "model"),
+                        "",
+                        false,
+                        Vec::<(usize, String)>::new(),
+                    );
+                    let result = client
+                        .translate_streaming(
+                            &["原題".into()],
+                            &[0],
+                            false,
+                            TOKEN,
+                            &mut writer,
+                            app.handle(),
+                        )
+                        .await;
+                    if kind == "stream" {
+                        assert_eq!(result.unwrap().0, [TOKEN]);
+                    } else {
+                        assert!(!result.unwrap_err().contains(TOKEN));
+                    }
+                }
+            }
+            let id: String = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let id = sqlx::query_scalar("SELECT id FROM api_logs WHERE model LIKE ?")
+                        .bind(format!("{prefix}%"))
+                        .fetch_optional(pool)
+                        .await
+                        .unwrap();
+                    if let Some(id) = id {
+                        return id;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let log = api_logger::get_api_log_detail_with_pool(pool, &id)
+                .await
+                .unwrap();
+            let payload = serde_json::to_string(&log).unwrap();
+            assert!(!payload.contains(TOKEN), "credential in {kind} diagnostics");
+            assert!(payload.contains("[REDACTED]"));
+        }
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events.iter().all(|event| !event.contains(TOKEN)));
+    }
+
+    #[tokio::test]
+    async fn endpoint_errors_hide_an_echoed_oauth_access_token() {
+        use crate::services::mock_http::{json_escaped, reveals, serve_once};
+        const FAKE_TOKEN: &str = "fake-codex-access-154.eyJzdWIiOiJ0ZXN0In0.sig";
+
+        for echo in [FAKE_TOKEN.to_string(), json_escaped(FAKE_TOKEN)] {
+            let body = format!(r#"{{"detail":"bad token {echo}"}}"#);
+            let (base_url, _request) = serve_once(401, "application/json", &body).await;
+            let client = CodexClient::with_base_url(FAKE_TOKEN.to_string(), &base_url);
+            let error = client.list_models("0.0.0").await.expect_err("401");
+            assert!(!reveals(&error, FAKE_TOKEN), "models error: {error}");
+            assert!(
+                error.contains("bad token"),
+                "models error lost detail: {error}"
+            );
+
+            let (base_url, _request) = serve_once(401, "application/json", &body).await;
+            let client = CodexClient::with_base_url(FAKE_TOKEN.to_string(), &base_url);
+            let error = client.generate_text("hello").await.expect_err("401");
+            assert!(!reveals(&error, FAKE_TOKEN), "generate error: {error}");
+
+            let sse = format!(
+                "data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"message\":\"bad token {}\"}}}}}}\n\n",
+                json_escaped(&echo)
+            );
+            let (base_url, _request) = serve_once(200, "text/event-stream", &sse).await;
+            let client = CodexClient::with_base_url(FAKE_TOKEN.to_string(), &base_url);
+            let error = client
+                .generate_text("hello")
+                .await
+                .expect_err("stream error");
+            assert!(!reveals(&error, FAKE_TOKEN), "stream error: {error}");
         }
     }
 }

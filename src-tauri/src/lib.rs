@@ -54,6 +54,7 @@ pub fn run() {
             commands::settings::fetch_openai_compatible_models,
             commands::settings::start_openai_oauth,
             commands::settings::check_openai_oauth_status,
+            commands::settings::sign_out_openai_oauth,
             commands::settings::refresh_openai_token,
             commands::settings::fetch_openai_oauth_models,
             commands::settings::get_cache_stats,

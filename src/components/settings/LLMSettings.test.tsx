@@ -11,6 +11,10 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
 }));
 
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  ask: vi.fn(async () => true),
+}));
+
 let providerModalProps: { isOpen: boolean; disabled?: boolean } | null = null;
 let modelModalProps: { isOpen: boolean; disabled?: boolean } | null = null;
 
@@ -478,5 +482,64 @@ describe('LLMSettings', () => {
         && (payload as { key?: string; value?: string } | undefined)?.value === 'model-2',
     );
     expect(activeModelSaveCalls).toHaveLength(0);
+  });
+  describe('deleting an OpenAI OAuth provider', () => {
+    const oauthSettings = unlockedSettings.map((setting) =>
+      setting.key === 'llm_providers'
+        ? {
+            ...setting,
+            value: JSON.stringify([
+              ...JSON.parse(setting.value),
+              { id: 'provider-oauth', type: 'openai-oauth', name: 'ChatGPT OAuth', apiKey: '', baseUrl: '' },
+            ]),
+          }
+        : setting,
+    );
+
+    const renderAndDelete = async (signOut: () => Promise<unknown>) => {
+      invokeMock.mockImplementation(async (command: string) => {
+        if (command === 'get_settings') return oauthSettings;
+        if (command === 'check_openai_oauth_status') return { authenticated: true, email: null };
+        if (command === 'sign_out_openai_oauth') return signOut();
+        return undefined;
+      });
+
+      await act(async () => {
+        root.render(<LLMSettings />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const deleteButton = container.querySelector('button[aria-label="ChatGPT OAuth 삭제"]') as HTMLButtonElement | null;
+      expect(deleteButton).toBeTruthy();
+      await act(async () => {
+        deleteButton?.click();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+    };
+
+    it('signs out before removing the provider', async () => {
+      await renderAndDelete(async () => undefined);
+
+      expect(invokeMock).toHaveBeenCalledWith('sign_out_openai_oauth', { providerId: 'provider-oauth' });
+      expect(container.textContent).not.toContain('ChatGPT OAuth');
+      expect(container.textContent).toContain('Provider A');
+    });
+
+    it('keeps the provider and shows the error when sign-out fails', async () => {
+      await renderAndDelete(async () => {
+        throw '운영체제 보안 저장소에 접근할 수 없습니다.';
+      });
+
+      expect(container.textContent).toContain('ChatGPT OAuth');
+      expect(useUIStore.getState().toast).toEqual({
+        message: '운영체제 보안 저장소에 접근할 수 없습니다.',
+        type: 'error',
+        detail: undefined,
+      });
+    });
   });
 });

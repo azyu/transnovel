@@ -123,6 +123,7 @@ models:
 ## Current Limitations
 
 - Watchlist registration currently supports Syosetu, Nocturne, and Kakuyomu work pages.
+- On Linux, `OpenAI (Codex)` OAuth sign-in is kept in the kernel keyring, which a reboot clears. Sign in again after a reboot.
 
 > [!IMPORTANT]
 > Translation quality, speed, and cost depend heavily on the provider, model, and prompt you choose. The same novel can feel noticeably different when you switch models.

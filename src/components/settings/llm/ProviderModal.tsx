@@ -61,12 +61,14 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
         setProviderType(editingProvider.type);
         setName(editingProvider.name);
         setBaseUrl(editingProvider.baseUrl);
-        setApiKey(editingProvider.apiKey);
-        setOauthDone(editingProvider.type === 'openai-oauth' && !!editingProvider.apiKey);
-        if (editingProvider.type === 'openai-oauth' && editingProvider.apiKey) {
+        // OAuth tokens live in the OS credential store; only the backend status says whether one exists.
+        setApiKey(editingProvider.type === 'openai-oauth' ? '' : editingProvider.apiKey);
+        setOauthDone(false);
+        if (editingProvider.type === 'openai-oauth') {
           invoke<{ authenticated: boolean; email: string | null }>('check_openai_oauth_status', { providerId: editingProvider.id })
             .then((r) => {
               if (cancelled) return;
+              setOauthDone(r.authenticated);
               setOauthEmail(r.email ?? null);
               setOauthStatusError(null);
             })
@@ -151,13 +153,6 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
     });
   };
 
-  const loadProviderFromSettings = async (providerId: string): Promise<ProviderConfig | undefined> => {
-    const settings = await invoke<{ key: string; value: string }[]>('get_settings');
-    const providersJson = settings.find((s) => s.key === 'llm_providers')?.value ?? '[]';
-    const providers = JSON.parse(providersJson) as ProviderConfig[];
-    return providers.find((p) => p.id === providerId);
-  };
-
   const handleOAuthLogin = async () => {
     setOauthLoading(true);
     try {
@@ -183,18 +178,10 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
         return;
       }
 
-      const persistedProvider = await loadProviderFromSettings(providerId);
-      const accessToken = persistedProvider?.apiKey ?? '';
-
-      setApiKey(accessToken);
-      setOauthDone(accessToken.length > 0);
+      setOauthDone(true);
       setOauthEmail(oauthResult.email ?? null);
       setOauthStatusError(null);
-
-      setApiKey(accessToken);
-      setOauthDone(accessToken.length > 0);
     } catch (error) {
-      console.error('OAuth failed:', error);
       setOauthStatusError(error instanceof Error ? error.message : String(error));
     } finally {
       setOauthLoading(false);
@@ -207,7 +194,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
   };
 
   const canSave = () => {
-    if (isOAuth) return apiKey.trim().length > 0 || oauthDone;
+    if (isOAuth) return oauthDone;
     if (preset.apiKeyRequired && !apiKey.trim()) return false;
     if (providerType === 'custom' && !baseUrl.trim()) return false;
     return true;
@@ -269,7 +256,7 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
             <p className={`block text-sm font-medium mb-2 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
               {providerModalMessages.oauthTitle}
             </p>
-            {oauthDone || (isEditing && apiKey) ? (
+            {oauthDone || (isEditing && oauthStatusError) ? (
               <div className="space-y-2">
                 <div className="flex items-center gap-3">
                   <span
@@ -285,14 +272,16 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
                     {providerModalMessages.reauthenticate}
                   </Button>
                 </div>
-                {oauthStatusError && (
-                  <p className={`text-xs ${isDark ? 'text-rose-300' : 'text-rose-700'}`}>{oauthStatusError}</p>
-                )}
               </div>
             ) : (
               <Button onClick={handleOAuthLogin} isLoading={oauthLoading} className="w-full" disabled={isLocked}>
                 {providerModalMessages.login}
               </Button>
+            )}
+            {oauthStatusError && (
+              <p role="alert" className={`text-xs mt-2 ${isDark ? 'text-rose-300' : 'text-rose-700'}`}>
+                {oauthStatusError}
+              </p>
             )}
             <p className={`text-xs mt-2 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
               {providerModalMessages.oauthDescription}
