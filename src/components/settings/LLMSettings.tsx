@@ -9,58 +9,22 @@ import { ModelModal } from './llm/ModelModal';
 import { ModelList } from './llm/ModelList';
 import { ProviderModal } from './llm/ProviderModal';
 import { ProviderList } from './llm/ProviderList';
-import type { ModelConfig, ProviderConfig, ProviderType } from './llm/types';
+import { PendingKeys } from './llm/pendingKeys';
+import { sameKeyDestination, type ModelConfig, type ProviderConfig } from './llm/types';
+import { getMessages } from '../../i18n';
 import { useSettingsMessages } from './useSettingsMessages';
 
-interface OldModelConfig {
-  id: string;
-  name: string;
-  providerType: ProviderType;
-  apiKey: string;
-  baseUrl: string;
-  modelId: string;
-}
-
-function migrateOldData(
-  oldModels: OldModelConfig[],
-  providerTypeMessages: ReturnType<typeof useSettingsMessages>['llm']['providerTypes'],
-): { providers: ProviderConfig[]; models: ModelConfig[] } {
-  const providerMap = new Map<string, ProviderConfig>();
-  const newModels: ModelConfig[] = [];
-
-  for (const oldModel of oldModels) {
-    const providerKey = `${oldModel.providerType}-${oldModel.apiKey}-${oldModel.baseUrl}`;
-
-    if (!providerMap.has(providerKey)) {
-      const providerTypeMessage = providerTypeMessages[oldModel.providerType];
-      providerMap.set(providerKey, {
-        id: crypto.randomUUID(),
-        type: oldModel.providerType,
-        name: providerTypeMessage?.label || oldModel.providerType,
-        apiKey: oldModel.apiKey,
-        baseUrl: oldModel.baseUrl,
-      });
-    }
-
-    const provider = providerMap.get(providerKey)!;
-    newModels.push({
-      id: oldModel.id,
-      name: oldModel.name,
-      providerId: provider.id,
-      modelId: oldModel.modelId,
-    });
-  }
-
-  return {
-    providers: Array.from(providerMap.values()),
-    models: newModels,
-  };
-}
-
-function isOldFormat(data: unknown): data is OldModelConfig[] {
-  if (!Array.isArray(data) || data.length === 0) return false;
-  const first = data[0];
-  return typeof first === 'object' && first !== null && 'providerType' in first && 'apiKey' in first;
+/** Marks the providers whose key a successful save stored as configured, unless edited since. */
+function markKeysSaved(current: ProviderConfig[], revisions: Map<string, number>): ProviderConfig[] {
+  let changed = false;
+  const next = current.map((provider) => {
+    if (provider.keyRevision === undefined || revisions.get(provider.id) !== provider.keyRevision) return provider;
+    changed = true;
+    const configured: ProviderConfig = { ...provider, apiKeyConfigured: true };
+    delete configured.keyRevision;
+    return configured;
+  });
+  return changed ? next : current;
 }
 
 export const LLMSettings: React.FC = () => {
@@ -72,7 +36,10 @@ export const LLMSettings: React.FC = () => {
 
   const [isLoaded, setIsLoaded] = useState(false);
   const [resetRevision, setResetRevision] = useState<string>();
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null);
+  const loadError = loadErrorDetail === null
+    ? null
+    : llmMessages.loadFailed(loadErrorDetail, /config\.yaml/i.test(loadErrorDetail));
 
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelConfig[]>([]);
@@ -85,24 +52,64 @@ export const LLMSettings: React.FC = () => {
   const [editingModel, setEditingModel] = useState<ModelConfig | null>(null);
 
   const [providerModalOpen, setProviderModalOpen] = useState(false);
-  const [editingProvider, setEditingProvider] = useState<ProviderConfig | null>(null);
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
+  const editingProvider = providers.find((p) => p.id === editingProviderId) ?? null;
   const isLocked = !isLoaded || llmConfigManaged;
 
+  const [pendingKeys] = useState(() => new PendingKeys());
+
   const handleSaveAll = useCallback(async () => {
+    // Keys are looked up when the save runs, for the revisions in this snapshot only.
+    const { providers: sentProviders, revisions } = pendingKeys.payload(providers);
     // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
     const results = await Promise.allSettled([
-      invoke('set_setting', { resetRevision, key: 'llm_providers', value: JSON.stringify(providers) }),
+      invoke('set_setting', { resetRevision, key: 'llm_providers', value: JSON.stringify(sentProviders) }),
       invoke('set_setting', { resetRevision, key: 'llm_models', value: JSON.stringify(models) }),
       invoke('set_setting', { resetRevision, key: 'active_model_id', value: activeModelId || '' }),
       invoke('set_setting', { resetRevision, key: 'use_streaming', value: useStreaming ? 'true' : 'false' }),
     ]);
+    // A failed provider save keeps the typed keys, so the next save sends them again.
+    if (results[0].status === 'fulfilled') {
+      pendingKeys.settle(revisions);
+      setProviders((current) => markKeysSaved(current, revisions));
+    } else {
+      showError(getMessages(useUIStore.getState().language).settings.llm.providers.saveFailed);
+    }
     const failure = results.find((result) => result.status === 'rejected');
     if (failure) {
       console.error('Failed to save settings:', failure.reason);
       return;
     }
     window.dispatchEvent(new Event('settings-changed'));
-  }, [providers, models, activeModelId, useStreaming, resetRevision]);
+  }, [providers, models, activeModelId, useStreaming, showError, pendingKeys, resetRevision]);
+
+  const saveRunningRef = useRef(false);
+  const nextSaveRef = useRef<(() => Promise<void>) | null>(null);
+
+  /**
+   * Runs the saves one at a time. A save requested while one runs waits and replaces any save
+   * already waiting, so an older provider list never lands after a newer one. Each save still goes through `runSettingsSave` when it starts,
+   * so Reset All waits for the running one and holds the next.
+   */
+  const queueSave = useCallback((save: () => Promise<void>) => {
+    if (saveRunningRef.current) {
+      nextSaveRef.current = save;
+      return;
+    }
+    saveRunningRef.current = true;
+    void (async () => {
+      let current: (() => Promise<void>) | null = save;
+      try {
+        while (current) {
+          nextSaveRef.current = null;
+          await runSettingsSave('llm', current);
+          current = nextSaveRef.current;
+        }
+      } finally {
+        saveRunningRef.current = false;
+      }
+    })();
+  }, []);
 
 
   useEffect(() => {
@@ -110,7 +117,7 @@ export const LLMSettings: React.FC = () => {
       try {
         const settings = await invoke<{ key: string; value: string }[]>('get_settings');
         setResetRevision(getResetRevision(settings));
-        setLoadError(null);
+        setLoadErrorDetail(null);
 
         const providersJson = settings.find(s => s.key === 'llm_providers')?.value;
         const modelsJson = settings.find(s => s.key === 'llm_models')?.value;
@@ -132,14 +139,7 @@ export const LLMSettings: React.FC = () => {
         if (!modelsJson) setModels([]);
         if (modelsJson) {
           try {
-            const parsedModels = JSON.parse(modelsJson);
-            if (isOldFormat(parsedModels)) {
-              const migrated = migrateOldData(parsedModels, llmMessages.providerTypes);
-              setProviders(migrated.providers);
-              setModels(migrated.models);
-            } else {
-              setModels(parsedModels);
-            }
+            setModels(JSON.parse(modelsJson));
           } catch {
             setModels([]);
           }
@@ -155,11 +155,11 @@ export const LLMSettings: React.FC = () => {
       } catch (error) {
         console.error('Failed to load settings:', error);
         const detail = error instanceof Error ? error.message : String(error);
-        setLoadError(llmMessages.loadFailed(detail, /config\.yaml/i.test(detail)));
+        setLoadErrorDetail(detail);
       }
     };
     loadSettings();
-  }, [llmMessages]);
+  }, []);
 
   const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
 
@@ -170,37 +170,56 @@ export const LLMSettings: React.FC = () => {
     }
     pendingSaveRef.current = handleSaveAll;
     const t = setTimeout(() => {
-      void runSettingsSave('llm', handleSaveAll);
+      queueSave(handleSaveAll);
       pendingSaveRef.current = null;
     }, 300);
     return () => clearTimeout(t);
-  }, [providers, models, activeModelId, useStreaming, isLocked, handleSaveAll]);
+  }, [providers, models, activeModelId, useStreaming, isLocked, handleSaveAll, queueSave]);
   useEffect(() => {
     return () => {
       const save = pendingSaveRef.current;
-      if (save) void runSettingsSave('llm', save);
+      if (save) queueSave(save);
     };
-  }, []);
+  }, [queueSave]);
 
   const handleAddProvider = () => {
-    setEditingProvider(null);
+    setEditingProviderId(null);
     setProviderModalOpen(true);
   };
 
   const handleEditProvider = (provider: ProviderConfig) => {
-    setEditingProvider(provider);
+    setEditingProviderId(provider.id);
     setProviderModalOpen(true);
   };
 
-  const handleSaveProvider = (provider: ProviderConfig) => {
+  /**
+   * Applies a modal save to the current provider list. A key typed in the modal replaces any
+   * waiting key; the list keeps only its revision. Without one, the provider keeps its waiting key
+   * and configured status while the key destination stays the same; otherwise it has no key.
+   */
+  const handleSaveProvider = ({ apiKey, ...provider }: ProviderConfig) => {
+    const typedKey = apiKey && provider.type !== 'openai-oauth' ? apiKey : undefined;
+    const typedRevision = typedKey === undefined ? undefined : pendingKeys.stage(provider.id, typedKey);
     setProviders(prev => {
       const existing = prev.findIndex(p => p.id === provider.id);
+      const current = existing >= 0 ? prev[existing] : undefined;
+      const keepsKey = !!current && sameKeyDestination(current, provider);
+      const saved: ProviderConfig = { ...provider, apiKeyConfigured: keepsKey && !!current.apiKeyConfigured };
+      if (apiKey !== undefined && typedKey === undefined) saved.apiKey = apiKey;
+      const keyRevision = typedRevision ?? (keepsKey ? current.keyRevision : undefined);
+      if (keyRevision === undefined) {
+        // Idempotent, so a repeated updater call is harmless.
+        pendingKeys.discard(provider.id);
+        delete saved.keyRevision;
+      } else {
+        saved.keyRevision = keyRevision;
+      }
       if (existing >= 0) {
         const updated = [...prev];
-        updated[existing] = provider;
+        updated[existing] = saved;
         return updated;
       }
-      return [...prev, provider];
+      return [...prev, saved];
     });
   };
 
@@ -222,6 +241,7 @@ export const LLMSettings: React.FC = () => {
       }
     }
 
+    pendingKeys.discard(id);
     setProviders(prev => prev.filter(p => p.id !== id));
     setModels(prev => {
       const remaining = prev.filter(m => m.providerId !== id);

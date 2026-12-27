@@ -204,7 +204,16 @@ impl CodexClient {
             .await
             .map_err(|e| format!("Codex 모델 목록 응답 읽기 실패: {}", e))?;
 
-        parse_codex_models_response(&body)
+        let models = parse_codex_models_response(&body)?;
+        let token = self.access_token.trim();
+        if !token.is_empty()
+            && models
+                .iter()
+                .any(|model| model.slug.contains(token) || model.display_name.contains(token))
+        {
+            return Err("모델 목록에 인증 정보가 포함되어 있습니다.".into());
+        }
+        Ok(models)
     }
 
     pub async fn generate_text(&self, prompt: &str) -> Result<String, String> {
@@ -686,8 +695,8 @@ impl CodexClient {
 }
 
 fn parse_codex_models_response(body: &[u8]) -> Result<Vec<CodexModelInfo>, String> {
-    let models_response: CodexModelsResponse = serde_json::from_slice(body)
-        .map_err(|e| format!("Codex 모델 목록 응답 파싱 실패: {}", e))?;
+    let models_response: CodexModelsResponse =
+        serde_json::from_slice(body).map_err(|_| "Codex 모델 목록 응답 파싱 실패".to_string())?;
 
     let mut models: Vec<CodexModelInfo> = models_response
         .models

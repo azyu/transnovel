@@ -6,6 +6,7 @@ import { LLMSettings } from './LLMSettings';
 import { messages } from '../../i18n';
 import { useTranslationStore } from '../../stores/translationStore';
 import { useUIStore } from '../../stores/uiStore';
+import { resumeAfterResetAll, suspendForResetAll } from '../../utils/resetAllGate';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -82,7 +83,7 @@ describe('LLMSettings', () => {
     document.body.appendChild(container);
     root = createRoot(container);
 
-    useUIStore.setState({ theme: 'dark', toast: null });
+    useUIStore.setState({ theme: 'dark', language: 'ko', toast: null });
     useTranslationStore.setState({ isTranslating: false });
     originalSettingsMessages = messages.settings;
   });
@@ -540,6 +541,412 @@ describe('LLMSettings', () => {
         type: 'error',
         detail: undefined,
       });
+    });
+  });
+
+  it('autosaves the loaded provider view without inventing a key', async () => {
+    vi.useFakeTimers();
+    const viewProviders = [
+      { id: 'p-saved', type: 'gemini', name: 'Saved', baseUrl: '', apiKeyConfigured: true },
+      { id: 'p-oauth', type: 'openai-oauth', name: 'Codex', baseUrl: '', apiKeyConfigured: false },
+    ];
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_settings') {
+        return [
+          { key: 'llm_providers', value: JSON.stringify(viewProviders) },
+          { key: 'llm_models', value: '[]' },
+          { key: 'use_streaming', value: 'false' },
+        ];
+      }
+      return undefined;
+    });
+
+    await act(async () => {
+      root.render(<LLMSettings />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    const providerSave = invokeMock.mock.calls.find(
+      ([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers',
+    );
+    expect(providerSave).toBeTruthy();
+    expect(JSON.parse((providerSave![1] as { value: string }).value)).toEqual(viewProviders);
+    expect(container.textContent).toContain('••••••••');
+  });
+
+  describe('a key typed in this session', () => {
+    const typedProvider = {
+      id: 'p-g',
+      type: 'gemini',
+      name: 'G',
+      baseUrl: '',
+      apiKey: 'fake-typed-157',
+      apiKeyConfigured: false,
+    };
+
+    /** Runs the autosave timers and the saves they start. Each step is its own act scope, because
+     *  React schedules the next autosave timer only when an act scope ends. */
+    const settle = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(300);
+        });
+      }
+    };
+
+    const providerSaves = () =>
+      invokeMock.mock.calls
+        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers')
+        .map(([, args]) => JSON.parse((args as { value: string }).value) as Record<string, unknown>[]);
+
+    const runSession = async (failKeySave: boolean) => {
+      vi.useFakeTimers();
+      let failNext = failKeySave;
+      invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'get_settings') {
+          return [
+            {
+              key: 'llm_providers',
+              value: JSON.stringify([{ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: false }]),
+            },
+            { key: 'llm_models', value: '[]' },
+          ];
+        }
+        const value = (args as { key?: string; value?: string } | undefined)?.value ?? '';
+        if (command === 'set_setting' && failNext && value.includes('fake-typed-157')) {
+          failNext = false;
+          throw new Error('database is locked');
+        }
+        return undefined;
+      });
+
+      await act(async () => {
+        root.render(<LLMSettings />);
+      });
+      await settle();
+      await act(async () => {
+        (providerModalProps as unknown as { onSave: (p: unknown) => void }).onSave(typedProvider);
+      });
+      await settle();
+      // An unrelated preference change autosaves the provider list again.
+      await act(async () => {
+        (container.querySelector('button[role="switch"]') as HTMLButtonElement).click();
+      });
+      await settle();
+      return providerSaves();
+    };
+
+    it('is sent once and only the configured status stays after the save succeeds', async () => {
+      const saves = await runSession(false);
+      const withKey = saves.filter((providers) => providers.some((p) => 'apiKey' in p));
+      expect(withKey).toHaveLength(1);
+      expect(withKey[0][0]).toMatchObject({ id: 'p-g', apiKey: 'fake-typed-157' });
+      const last = saves[saves.length - 1];
+      expect(saves.indexOf(withKey[0])).toBeLessThan(saves.length - 1);
+      expect(last[0]).toEqual({ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: true });
+      expect(container.textContent).toContain('••••••••');
+    });
+
+    it('is sent again by the next save after a failed save', async () => {
+      const saves = await runSession(true);
+      const withKey = saves.filter((providers) => providers.some((p) => p.apiKey === 'fake-typed-157'));
+      expect(withKey.length).toBeGreaterThanOrEqual(2);
+      const last = saves[saves.length - 1];
+      expect(last[0]).toMatchObject({ apiKeyConfigured: true });
+      expect(last[0]).not.toHaveProperty('apiKey');
+    });
+  });
+
+  describe('pending keys across edits before a save settles', () => {
+    type Deferred = { resolve: () => void; reject: (error: Error) => void };
+
+    const settle = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(300);
+        });
+      }
+    };
+    const modal = () =>
+      providerModalProps as unknown as {
+        onSave: (provider: unknown) => void;
+        editingProvider: Record<string, unknown> | null;
+      };
+    const providerSaves = () =>
+      invokeMock.mock.calls
+        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers')
+        .map(([, args]) => (JSON.parse((args as { value: string }).value) as Record<string, unknown>[])[0]);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let outstanding: Deferred[] = [];
+
+    afterEach(() => {
+      // The reset gate tracks saves across tests; leave none running and the gate open.
+      for (const deferred of outstanding) deferred.resolve();
+      resumeAfterResetAll();
+    });
+
+    /** Loads one Gemini provider; every llm_providers save waits until the test settles it. */
+    const start = async () => {
+      vi.useFakeTimers();
+      inFlight = 0;
+      maxInFlight = 0;
+      const pending: Deferred[] = [];
+      outstanding = pending;
+      invokeMock.mockImplementation((command: string, args?: unknown) => {
+        if (command === 'get_settings') {
+          return Promise.resolve([
+            {
+              key: 'llm_providers',
+              value: JSON.stringify([{ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: false }]),
+            },
+            { key: 'llm_models', value: '[]' },
+          ]);
+        }
+        if (command === 'set_setting' && (args as { key: string }).key === 'llm_providers') {
+          const saves = providerSaves();
+          if (saves.length === 1) return Promise.resolve(undefined);
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          return new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return false;
+              settled = true;
+              inFlight -= 1;
+              return true;
+            };
+            pending.push({
+              resolve: () => {
+                if (done()) resolve();
+              },
+              reject: (error) => {
+                if (done()) reject(error);
+              },
+            });
+          });
+        }
+        return Promise.resolve(undefined);
+      });
+      await act(async () => {
+        root.render(<LLMSettings />);
+      });
+      await settle();
+      return pending;
+    };
+    const finish = async (deferred: Deferred, error?: Error) => {
+      await act(async () => {
+        if (error) deferred.reject(error);
+        else deferred.resolve();
+      });
+      await settle();
+    };
+    /** Settles every save from `from` on, including saves queued while settling. */
+    const finishAll = async (pending: Deferred[], from: number) => {
+      for (let i = from; i < pending.length; i += 1) await finish(pending[i]);
+    };
+    const openEdit = async () => {
+      await act(async () => {
+        (container.querySelector('button[aria-label="G 수정"]') as HTMLButtonElement).click();
+      });
+    };
+    const saveFromModal = async (provider: Record<string, unknown>) => {
+      await act(async () => {
+        modal().onSave({ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', ...provider });
+      });
+      await settle();
+    };
+
+    it('keeps a pending key through a reopened edit and stops sending it once stored', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-typed-157' });
+      expect(providerSaves().at(-1)).toMatchObject({ apiKey: 'fake-typed-157' });
+
+      // Reopened and renamed before the save settles: the modal sends no key; the save path keeps
+      // it, and the rename is saved after the running save, without the key it stored.
+      await openEdit();
+      expect(modal().editingProvider).toMatchObject({ id: 'p-g' });
+      // The provider list holds only a revision for the waiting key, never the key.
+      expect(modal().editingProvider).not.toHaveProperty('apiKey');
+      expect(modal().editingProvider).toHaveProperty('keyRevision');
+      const savesBefore = providerSaves().length;
+      await saveFromModal({ name: 'Renamed' });
+      expect(providerSaves()).toHaveLength(savesBefore);
+
+      await finish(pending[0]);
+      expect(providerSaves().at(-1)).toMatchObject({ name: 'Renamed' });
+      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+      await finish(pending[1]);
+      expect(modal().editingProvider).not.toHaveProperty('apiKey');
+      expect(modal().editingProvider).not.toHaveProperty('keyRevision');
+      expect(modal().editingProvider).toMatchObject({ apiKeyConfigured: true, name: 'Renamed' });
+
+      const before = providerSaves().length;
+      await saveFromModal({ name: 'Again' });
+      await finishAll(pending, 2);
+      const later = providerSaves().slice(before);
+      expect(later.length).toBeGreaterThan(0);
+      for (const saved of later) expect(saved).not.toHaveProperty('apiKey');
+      expect(later.at(-1)).toMatchObject({ name: 'Again', apiKeyConfigured: true });
+
+      // Another key destination: no configured key until a new one is typed.
+      await saveFromModal({ type: 'openrouter', name: 'Again' });
+      await finishAll(pending, 2);
+      expect(providerSaves().at(-1)).toMatchObject({ type: 'openrouter', apiKeyConfigured: false });
+      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+    });
+
+    it('sends a replacement key typed while the first save is pending', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-first-157' });
+      await saveFromModal({ apiKey: 'fake-second-157' });
+
+      await finish(pending[0]);
+      expect(providerSaves().at(-1)).toMatchObject({ apiKey: 'fake-second-157' });
+      await finish(pending[1]);
+      await finishAll(pending, 2);
+
+      expect(modal().editingProvider ?? null).toBeNull();
+      const last = providerSaves().at(-1)!;
+      expect(last).not.toHaveProperty('apiKey');
+      expect(last).toMatchObject({ apiKeyConfigured: true });
+      expect(JSON.stringify(providerSaves().slice(-1))).not.toContain('fake-first-157');
+    });
+
+    it('keeps the key after a failed save and sends it with the next metadata edit', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-typed-157' });
+      await finish(pending[0], new Error('database is locked'));
+
+      await openEdit();
+      await saveFromModal({ name: 'Renamed' });
+      expect(providerSaves().at(-1)).toMatchObject({ name: 'Renamed', apiKey: 'fake-typed-157' });
+      await finish(pending[1]);
+      await finishAll(pending, 2);
+      expect(modal().editingProvider).toMatchObject({ apiKeyConfigured: true });
+      expect(modal().editingProvider).not.toHaveProperty('apiKey');
+    });
+
+    const toggleStreaming = async () => {
+      await act(async () => {
+        (container.querySelector('button[role="switch"]') as HTMLButtonElement).click();
+      });
+      await settle();
+    };
+    const streamingSaves = () =>
+      invokeMock.mock.calls
+        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'use_streaming')
+        .map(([, args]) => (args as { value: string }).value);
+
+    it('runs one provider save at a time and an unrelated edit does not resend the key', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-typed-157' });
+      const savesBefore = providerSaves().length;
+
+      await toggleStreaming();
+      expect(providerSaves()).toHaveLength(savesBefore);
+
+      await finish(pending[0]);
+      expect(providerSaves().length).toBeGreaterThan(savesBefore);
+      await finishAll(pending, 1);
+      expect(maxInFlight).toBe(1);
+      for (const saved of providerSaves().slice(savesBefore)) expect(saved).not.toHaveProperty('apiKey');
+      expect(providerSaves().at(-1)).toMatchObject({ apiKeyConfigured: true });
+      expect(streamingSaves().at(-1)).toBe('false');
+    });
+
+    it('sends the newest key typed while a save is pending, after that save settles', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-first-157' });
+      const savesBefore = providerSaves().length;
+      await saveFromModal({ apiKey: 'fake-second-157' });
+      expect(providerSaves()).toHaveLength(savesBefore);
+
+      await finish(pending[0]);
+      const later = providerSaves().slice(savesBefore);
+      expect(later[0]).toMatchObject({ apiKey: 'fake-second-157' });
+      await finishAll(pending, 1);
+      expect(maxInFlight).toBe(1);
+      expect(JSON.stringify(providerSaves().slice(savesBefore))).not.toContain('fake-first-157');
+      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+    });
+
+    it('lets Reset All wait for the running save and hold the next one', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-typed-157' });
+      await toggleStreaming();
+      const savesBefore = providerSaves().length;
+
+      let drained = false;
+      const suspended = suspendForResetAll().then(() => {
+        drained = true;
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(drained).toBe(false);
+      await finish(pending[0]);
+      await act(async () => {
+        await suspended;
+      });
+      expect(drained).toBe(true);
+      expect(providerSaves()).toHaveLength(savesBefore);
+
+      resumeAfterResetAll();
+      await settle();
+      await finishAll(pending, 1);
+      expect(providerSaves().length).toBeGreaterThan(savesBefore);
+      for (const saved of providerSaves().slice(savesBefore)) expect(saved).not.toHaveProperty('apiKey');
+      expect(streamingSaves().at(-1)).toBe('false');
+    });
+
+    it('keeps a failed key save across a language change and a later rename', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-pending-language-157' });
+      await finish(pending[0], new Error('busy'));
+      const saveCount = providerSaves().length;
+      await act(async () => { useUIStore.setState({ language: 'en' }); });
+      await settle();
+      expect(providerSaves()).toHaveLength(saveCount);
+      await saveFromModal({ name: 'Renamed' });
+      await finishAll(pending, 1);
+      expect(providerSaves()).toContainEqual(expect.objectContaining({
+        name: 'Renamed', apiKey: 'fake-pending-language-157',
+      }));
+    });
+
+    it('shows a localized error and keeps the key when the provider save fails', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-typed-157' });
+      await finish(pending[0], new Error('저장된 프로바이더 설정을 읽을 수 없어 fake-raw-157'));
+
+      const toast = useUIStore.getState().toast;
+      expect(toast).toMatchObject({ type: 'error', message: messages.settings.llm.providers.saveFailed });
+      expect(JSON.stringify(toast)).not.toContain('fake-raw-157');
+      expect(JSON.stringify(toast)).not.toContain('fake-typed-157');
+      await saveFromModal({ name: 'Renamed' });
+      expect(providerSaves().at(-1)).toMatchObject({ name: 'Renamed', apiKey: 'fake-typed-157' });
+    });
+
+    it('sends a key again when it is typed again after it was saved', async () => {
+      const pending = await start();
+      await saveFromModal({ apiKey: 'fake-typed-157' });
+      await finishAll(pending, 0);
+      const savesBefore = providerSaves().length;
+
+      await saveFromModal({ apiKey: 'fake-typed-157' });
+      await finishAll(pending, 0);
+
+      expect(providerSaves().slice(savesBefore)[0]).toMatchObject({ apiKey: 'fake-typed-157' });
+      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+      expect(providerSaves().at(-1)).not.toHaveProperty('keyRevision');
     });
   });
 });

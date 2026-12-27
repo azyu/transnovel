@@ -50,7 +50,7 @@ export const ModelModal: React.FC<ModelModalProps> = ({
   
   const [models, setModels] = useState<ModelOption[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
-  const providerIdRef = useRef(providerId);
+  const modelRequest = useRef<symbol | null>(null);
   const providerIdInputId = useId();
   const modelIdInputId = useId();
   const modelNameInputId = useId();
@@ -65,30 +65,26 @@ export const ModelModal: React.FC<ModelModalProps> = ({
     || providerType === 'openai-oauth'
     || providerType === 'custom';
 
+  const initialProviderId = editingModel?.providerId ?? providers[0]?.id ?? '';
+  const initialName = editingModel?.name ?? '';
+  const initialModelId = editingModel?.modelId ?? '';
+
   useEffect(() => {
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
-      if (editingModel) {
-        setProviderId(editingModel.providerId);
-        setName(editingModel.name);
-        setModelId(editingModel.modelId);
-      } else {
-        setProviderId(providers[0]?.id || '');
-        setName('');
-        setModelId('');
-      }
+      setProviderId(initialProviderId);
+      setName(initialName);
+      setModelId(initialModelId);
     });
     return () => {
       cancelled = true;
     };
-  }, [editingModel, isOpen, providers]);
-
-  useEffect(() => {
-    providerIdRef.current = providerId;
-  }, [providerId]);
+  }, [isOpen, initialProviderId, initialName, initialModelId]);
 
   const fetchModels = useCallback(async () => {
+    const request = Symbol();
+    modelRequest.current = request;
     setModels([]);
     if (isLocked) {
       setModels([]);
@@ -96,7 +92,7 @@ export const ModelModal: React.FC<ModelModalProps> = ({
       return;
     }
 
-    if (!selectedProvider || !providerType) {
+    if (!selectedProvider || !providerType || selectedProvider.keyRevision !== undefined) {
       setModels([]);
       setLoadingModels(false);
       return;
@@ -108,10 +104,12 @@ export const ModelModal: React.FC<ModelModalProps> = ({
       return;
     }
 
-    const apiKey = selectedProvider.apiKey;
     const requestedProviderId = selectedProvider.id;
+    // The backend lists models with the provider's stored key and destination only.
+    const hasKey = !!selectedProvider.apiKeyConfigured;
+    const keyArgs = { providerId: requestedProviderId };
 
-    if (!apiKey && preset?.apiKeyRequired) {
+    if (!hasKey && preset?.apiKeyRequired) {
       setModels(FALLBACK_MODELS[providerType] || []);
       setLoadingModels(false);
       return;
@@ -121,25 +119,22 @@ export const ModelModal: React.FC<ModelModalProps> = ({
     try {
       let fetchedModels: ModelOption[] = [];
       
-      if (providerType === 'gemini' && apiKey) {
-        const result = await invoke<GeminiModel[]>('fetch_gemini_models', { apiKey });
+      if (providerType === 'gemini' && hasKey) {
+        const result = await invoke<GeminiModel[]>('fetch_gemini_models', keyArgs);
         fetchedModels = result.map(m => ({
           id: m.name,
           name: m.display_name,
           contextLength: m.input_token_limit,
         }));
-      } else if (providerType === 'openrouter' && apiKey) {
-        const result = await invoke<OpenRouterModel[]>('fetch_openrouter_models', { apiKey });
+      } else if (providerType === 'openrouter' && hasKey) {
+        const result = await invoke<OpenRouterModel[]>('fetch_openrouter_models', keyArgs);
         fetchedModels = result.map(m => ({
           id: m.id,
           name: m.name,
           contextLength: m.context_length,
         }));
-      } else if ((providerType === 'openai' || providerType === 'custom') && apiKey) {
-        const result = await invoke<OpenRouterModel[]>('fetch_openai_compatible_models', {
-          apiKey,
-          baseUrl: selectedProvider.baseUrl || preset?.defaultBaseUrl || '',
-        });
+      } else if ((providerType === 'openai' || providerType === 'custom') && hasKey) {
+        const result = await invoke<OpenRouterModel[]>('fetch_openai_compatible_models', keyArgs);
         fetchedModels = result.map(m => ({
           id: m.id,
           name: m.name,
@@ -156,23 +151,19 @@ export const ModelModal: React.FC<ModelModalProps> = ({
         }));
       }
       
-      if (requestedProviderId !== providerIdRef.current) {
-        return;
-      }
+      if (request !== modelRequest.current) return;
 
       if (fetchedModels.length > 0) {
         setModels(fetchedModels);
       } else {
         setModels(FALLBACK_MODELS[providerType] || []);
       }
-    } catch (error) {
-      console.error('Failed to fetch models:', error);
-      if (requestedProviderId !== providerIdRef.current) {
-        return;
-      }
+    } catch {
+      // The error is not logged: it can name the provider endpoint.
+      if (request !== modelRequest.current) return;
       setModels(FALLBACK_MODELS[providerType] || []);
     } finally {
-      if (requestedProviderId === providerIdRef.current) {
+      if (request === modelRequest.current) {
         setLoadingModels(false);
       }
     }
@@ -186,6 +177,7 @@ export const ModelModal: React.FC<ModelModalProps> = ({
     });
     return () => {
       cancelled = true;
+      modelRequest.current = null;
     };
   }, [isOpen, providerId, fetchModels, isLocked]);
 
@@ -288,7 +280,7 @@ export const ModelModal: React.FC<ModelModalProps> = ({
               onClick={fetchModels}
               isLoading={loadingModels}
               className="shrink-0"
-              disabled={isLocked || !providerId || !supportsModelDiscovery}
+              disabled={isLocked || !providerId || !supportsModelDiscovery || selectedProvider?.keyRevision !== undefined}
               title={modelModalMessages.refreshModels}
               aria-label={modelModalMessages.refreshModels}
             >

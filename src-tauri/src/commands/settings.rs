@@ -6,13 +6,14 @@ use crate::services::codex::{CodexClient, CODEX_MODELS_CLIENT_VERSION};
 use crate::services::credential_store::{CredentialStore, KeyringStore};
 use crate::services::llm_config;
 use crate::services::openai_oauth;
+use crate::services::settings_view;
 use crate::services::work_lease;
 
+/// An `api_keys` row without the key itself, which stays in the backend.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiKey {
     pub id: i64,
     pub key_type: String,
-    pub api_key: String,
     pub is_active: bool,
     pub daily_usage: i32,
 }
@@ -23,12 +24,28 @@ pub struct Setting {
     pub value: String,
 }
 
+/// The settings view for the frontend: needed keys only, no credentials.
 #[tauri::command]
 pub async fn get_settings() -> Result<Vec<Setting>, String> {
-    let (settings, revision) = settings_snapshot(get_pool()?).await?;
-    let mut view = llm_config::load_effective_settings(settings)?;
-    add_reset_revision(&mut view, revision);
-    Ok(view)
+    let config_path = llm_config::config_file_path().ok();
+    frontend_settings_with_pool(get_pool()?, config_path.as_deref()).await
+}
+
+/// The effective settings including stored credentials. Backend use only; IPC returns
+/// `get_settings`.
+pub(crate) async fn load_settings() -> Result<Vec<Setting>, String> {
+    let settings = settings_or_defaults(get_pool()?).await?;
+    llm_config::load_effective_settings(settings)
+}
+
+async fn frontend_settings_with_pool(
+    pool: &Pool<Sqlite>,
+    config_path: Option<&std::path::Path>,
+) -> Result<Vec<Setting>, String> {
+    let (settings, revision) = settings_snapshot(pool).await?;
+    let mut settings = llm_config::load_effective_settings_at_path(settings, config_path)?;
+    add_reset_revision(&mut settings, revision);
+    Ok(settings_view::for_frontend(settings))
 }
 
 fn add_reset_revision(view: &mut Vec<Setting>, revision: Option<String>) {
@@ -40,7 +57,6 @@ fn add_reset_revision(view: &mut Vec<Setting>, revision: Option<String>) {
     }
 }
 
-#[cfg(test)]
 async fn settings_or_defaults(pool: &Pool<Sqlite>) -> Result<Vec<Setting>, String> {
     Ok(settings_snapshot(pool).await?.0)
 }
@@ -144,7 +160,7 @@ async fn save_setting(
     if current_reset_revision(&mut tx).await?.as_deref() != reset_revision {
         return Err("다른 창에서 초기화했습니다. 설정을 다시 열어주세요.".into());
     }
-    if key != "llm_providers" {
+    if key != "llm_providers" && key != "llm_models" {
         upsert_setting(&mut *tx, key, value).await?;
         return tx.commit().await.map_err(|e| e.to_string());
     }
@@ -153,7 +169,12 @@ async fn save_setting(
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-    let value = openai_oauth::preserve_oauth_api_keys(value, current.as_deref());
+    let value = if key == "llm_models" {
+        settings_view::keep_legacy_models(value, current.as_deref())?
+    } else {
+        let value = settings_view::merge_provider_api_keys(value, current.as_deref())?;
+        openai_oauth::preserve_oauth_api_keys(&value, current.as_deref())
+    };
     upsert_setting(&mut *tx, key, &value).await?;
     tx.commit().await.map_err(|e| e.to_string())
 }
@@ -198,7 +219,7 @@ pub async fn start_openai_oauth(provider_id: String) -> Result<OpenAIOAuthStatus
 
 #[tauri::command]
 pub async fn check_openai_oauth_status(provider_id: String) -> Result<OpenAIOAuthStatus, String> {
-    get_settings().await?;
+    load_settings().await?;
 
     // Try to get a valid token (auto-refreshes if expired)
     match openai_oauth::ensure_valid_token_typed(&provider_id).await {
@@ -255,10 +276,12 @@ pub async fn fetch_openai_oauth_models(
 
 #[tauri::command]
 pub async fn get_api_keys() -> Result<Vec<ApiKey>, String> {
-    let pool = get_pool()?;
+    get_api_keys_with_pool(get_pool()?).await
+}
 
+async fn get_api_keys_with_pool(pool: &Pool<Sqlite>) -> Result<Vec<ApiKey>, String> {
     let rows = sqlx::query(
-        "SELECT id, key_type, api_key, is_active, daily_usage FROM api_keys WHERE is_active = 1",
+        "SELECT id, key_type, is_active, daily_usage FROM api_keys WHERE is_active = 1",
     )
     .fetch_all(pool)
     .await
@@ -269,7 +292,6 @@ pub async fn get_api_keys() -> Result<Vec<ApiKey>, String> {
         .map(|row| ApiKey {
             id: row.get("id"),
             key_type: row.get("key_type"),
-            api_key: row.get("api_key"),
             is_active: row.get("is_active"),
             daily_usage: row.get("daily_usage"),
         })
@@ -278,8 +300,14 @@ pub async fn get_api_keys() -> Result<Vec<ApiKey>, String> {
 
 #[tauri::command]
 pub async fn add_api_key(key_type: String, api_key: String) -> Result<ApiKey, String> {
-    let pool = get_pool()?;
+    add_api_key_with_pool(get_pool()?, key_type, api_key).await
+}
 
+async fn add_api_key_with_pool(
+    pool: &Pool<Sqlite>,
+    key_type: String,
+    api_key: String,
+) -> Result<ApiKey, String> {
     let result = sqlx::query(
         "INSERT INTO api_keys (key_type, api_key, is_active, daily_usage) VALUES (?, ?, 1, 0)",
     )
@@ -292,7 +320,6 @@ pub async fn add_api_key(key_type: String, api_key: String) -> Result<ApiKey, St
     Ok(ApiKey {
         id: result.last_insert_rowid(),
         key_type,
-        api_key,
         is_active: true,
         daily_usage: 0,
     })
@@ -345,14 +372,25 @@ struct GeminiModelInfo {
     output_token_limit: Option<u32>,
 }
 
+/// Lists Gemini models with the stored key of `provider_id`.
 #[tauri::command]
-pub async fn fetch_gemini_models(api_key: String) -> Result<Vec<GeminiModel>, String> {
+pub async fn fetch_gemini_models(provider_id: String) -> Result<Vec<GeminiModel>, String> {
+    let (api_key, _) = model_list_key(&provider_id, &["gemini"]).await?;
     fetch_gemini_models_from(
         reqwest::Client::builder(),
         crate::services::gemini::GEMINI_API_BASE,
         &api_key,
     )
     .await
+}
+
+/// The stored key of `provider_id` for a model list request, with the destination for it.
+async fn model_list_key(
+    provider_id: &str,
+    provider_types: &[&str],
+) -> Result<(String, Option<String>), String> {
+    let settings = load_settings().await?;
+    settings_view::resolve_model_list_key(&settings, provider_id, provider_types)
 }
 
 async fn fetch_gemini_models_from(
@@ -382,7 +420,7 @@ async fn fetch_gemini_models_from(
         .await
         .map_err(|e| format!("응답 파싱 실패: {}", e))?;
 
-    let models = models_response
+    let models: Vec<GeminiModel> = models_response
         .models
         .unwrap_or_default()
         .into_iter()
@@ -408,6 +446,40 @@ async fn fetch_gemini_models_from(
         })
         .collect();
 
+    reject_model_echo(
+        api_key,
+        models.iter().flat_map(|model| {
+            [
+                model.name.as_str(),
+                model.display_name.as_str(),
+                model.description.as_str(),
+            ]
+        }),
+    )?;
+    Ok(models)
+}
+
+fn reject_model_echo<'a>(
+    key: &str,
+    mut fields: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    let key = key.trim();
+    if !key.is_empty() && fields.any(|field| field.contains(key)) {
+        return Err("모델 목록에 인증 정보가 포함되어 있습니다.".into());
+    }
+    Ok(())
+}
+
+fn checked_model_list(
+    models: Vec<OpenRouterModel>,
+    key: &str,
+) -> Result<Vec<OpenRouterModel>, String> {
+    reject_model_echo(
+        key,
+        models
+            .iter()
+            .flat_map(|model| [model.id.as_str(), model.name.as_str()]),
+    )?;
     Ok(models)
 }
 
@@ -479,28 +551,44 @@ fn map_openai_compatible_models(response: OpenAICompatibleModelsResponse) -> Vec
 }
 
 #[tauri::command]
-pub async fn fetch_openrouter_models(api_key: String) -> Result<Vec<OpenRouterModel>, String> {
-    let client = reqwest::Client::builder()
+pub async fn fetch_openrouter_models(provider_id: String) -> Result<Vec<OpenRouterModel>, String> {
+    let (api_key, _) = model_list_key(&provider_id, &["openrouter"]).await?;
+    fetch_openrouter_models_from(reqwest::Client::builder(), OPENROUTER_MODELS_URL, &api_key).await
+}
+
+const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
+
+/// A model list failure without the URL: reqwest appends it to its errors, and a base URL can
+/// carry credentials. Provider response bodies are left out too, since they can echo the key.
+fn model_list_error(action: &str, error: reqwest::Error) -> String {
+    format!("{action}: {}", error.without_url())
+}
+
+async fn fetch_openrouter_models_from(
+    client_builder: reqwest::ClientBuilder,
+    url: &str,
+    api_key: &str,
+) -> Result<Vec<OpenRouterModel>, String> {
+    let client = client_builder
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
 
     let response = client
-        .get("https://openrouter.ai/api/v1/models")
+        .get(url)
         .header("Authorization", format!("Bearer {}", api_key))
         .send()
         .await
-        .map_err(|e| format!("API 요청 실패: {}", e))?;
+        .map_err(|e| model_list_error("API 요청 실패", e))?;
 
     if !response.status().is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("API 오류: {}", error_text));
+        return Err(format!("API 오류: HTTP {}", response.status().as_u16()));
     }
 
     let models_response: OpenRouterModelsResponse = response
         .json()
         .await
-        .map_err(|e| format!("응답 파싱 실패: {}", e))?;
+        .map_err(|e| model_list_error("응답 파싱 실패", e))?;
 
     let mut models: Vec<OpenRouterModel> = models_response
         .data
@@ -531,37 +619,49 @@ pub async fn fetch_openrouter_models(api_key: String) -> Result<Vec<OpenRouterMo
         score_b.cmp(&score_a)
     });
 
-    Ok(models)
+    checked_model_list(models, api_key)
 }
 
 #[tauri::command]
 pub async fn fetch_openai_compatible_models(
-    api_key: String,
-    base_url: String,
+    provider_id: String,
 ) -> Result<Vec<OpenRouterModel>, String> {
-    let client = reqwest::Client::builder()
+    let (api_key, base_url) = model_list_key(&provider_id, &["openai", "custom"]).await?;
+    fetch_openai_compatible_models_from(
+        reqwest::Client::builder(),
+        &base_url.unwrap_or_default(),
+        &api_key,
+    )
+    .await
+}
+
+async fn fetch_openai_compatible_models_from(
+    client_builder: reqwest::ClientBuilder,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<OpenRouterModel>, String> {
+    let client = client_builder
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
 
     let response = client
-        .get(build_openai_compatible_models_url(&base_url))
+        .get(build_openai_compatible_models_url(base_url))
         .header("Authorization", format!("Bearer {}", api_key))
         .send()
         .await
-        .map_err(|e| format!("API 요청 실패: {}", e))?;
+        .map_err(|e| model_list_error("API 요청 실패", e))?;
 
     if !response.status().is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("API 오류: {}", error_text));
+        return Err(format!("API 오류: HTTP {}", response.status().as_u16()));
     }
 
     let models_response: OpenAICompatibleModelsResponse = response
         .json()
         .await
-        .map_err(|e| format!("응답 파싱 실패: {}", e))?;
+        .map_err(|e| model_list_error("응답 파싱 실패", e))?;
 
-    Ok(map_openai_compatible_models(models_response))
+    checked_model_list(map_openai_compatible_models(models_response), api_key)
 }
 
 fn get_openrouter_model_score(id: &str) -> i32 {
@@ -2240,5 +2340,1263 @@ mod tests {
                 .expect_err("mock failure");
         assert!(!reveals(&error, FAKE_KEY), "error reveals the key: {error}");
         assert!(error.contains("not valid"), "error lost detail: {error}");
+    }
+
+    // --- #157: settings IPC responses carry no credentials ---
+
+    const DB_GEMINI_KEY: &str = "fake-db-gemini-key-157";
+    const DB_OPENROUTER_KEY: &str = "fake-db-openrouter-key-157";
+    const DB_CUSTOM_KEY: &str = "fake-db-custom-key-157";
+    const DB_OAUTH_ACCESS: &str = "fake-db-oauth-access-157";
+    const DB_OAUTH_REFRESH: &str = "fake-db-oauth-refresh-157";
+    const DB_LOGIN_TICKET: &str = "fake-login-ticket-157";
+    const TABLE_KEY: &str = "fake-api-keys-table-157";
+    const LEGACY_MODEL_KEY: &str = "fake-legacy-model-key-157";
+    const YAML_KEY: &str = "fake-yaml-key-157";
+    const STORE_ACCESS: &str = "fake-store-access-157";
+    const STORE_REFRESH: &str = "fake-store-refresh-157";
+
+    fn assert_hidden(serialized: &str, secrets: &[&str]) {
+        use crate::services::mock_http::reveals;
+        for secret in secrets {
+            assert!(
+                !reveals(serialized, secret),
+                "{secret} leaked: {serialized}"
+            );
+        }
+    }
+
+    fn setting_value(settings: &[Setting], key: &str) -> Option<String> {
+        settings
+            .iter()
+            .find(|s| s.key == key)
+            .map(|s| s.value.clone())
+    }
+
+    fn view_providers(settings: &[Setting]) -> Vec<serde_json::Value> {
+        serde_json::from_str(&setting_value(settings, "llm_providers").expect("providers"))
+            .expect("providers json")
+    }
+
+    async fn stored_providers(pool: &Pool<Sqlite>) -> Vec<serde_json::Value> {
+        let json: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_providers'")
+                .fetch_one(pool)
+                .await
+                .expect("stored providers");
+        serde_json::from_str(&json).expect("stored providers json")
+    }
+
+    fn by_id<'a>(providers: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+        providers
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("provider {id} missing: {providers:?}"))
+    }
+
+    async fn put_setting(pool: &Pool<Sqlite>, key: &str, value: &str) {
+        upsert_setting(pool, key, value).await.expect("put setting");
+    }
+
+    fn db_providers_json() -> String {
+        serde_json::json!([
+            {"id": "p-gemini", "type": "gemini", "name": "Gemini", "apiKey": DB_GEMINI_KEY,
+             "baseUrl": "https://generativelanguage.googleapis.com"},
+            {"id": "p-openrouter", "type": "openrouter", "name": "OR", "apiKey": DB_OPENROUTER_KEY,
+             "baseUrl": "https://openrouter.ai/api"},
+            {"id": "p-custom", "type": "custom", "name": "Local", "apiKey": DB_CUSTOM_KEY,
+             "baseUrl": "http://127.0.0.1:9/v1"},
+            {"id": "p-nokey", "type": "custom", "name": "Keyless", "apiKey": "",
+             "baseUrl": "http://127.0.0.1:9/v1"},
+            {"id": "p-oauth", "type": "openai-oauth", "name": "Codex", "apiKey": DB_OAUTH_ACCESS,
+             "baseUrl": ""}
+        ])
+        .to_string()
+    }
+
+    /// A database holding synthetic secrets in every settings source the database has.
+    async fn seeded_secret_pool() -> Pool<Sqlite> {
+        let pool = full_test_pool().await;
+        put_setting(&pool, "llm_providers", &db_providers_json()).await;
+        put_setting(
+            &pool,
+            "llm_models",
+            r#"[{"id":"m-1","name":"Flash","providerId":"p-gemini","modelId":"gemini-2.5-flash"}]"#,
+        )
+        .await;
+        put_setting(&pool, "active_model_id", "m-1").await;
+        put_setting(&pool, "use_streaming", "false").await;
+        put_setting(&pool, "ui_language", "en").await;
+        put_setting(&pool, "view_config", r#"{"fontSize":"18"}"#).await;
+        put_setting(&pool, "system_prompt", "prompt {{note}}").await;
+        put_setting(&pool, "translation_note", "note").await;
+        put_setting(&pool, "substitutions", "a/b").await;
+        put_setting(&pool, "auto_proper_noun_dictionary_enabled", "false").await;
+        put_setting(
+            &pool,
+            "openai_oauth_p-oauth_refresh_token",
+            DB_OAUTH_REFRESH,
+        )
+        .await;
+        put_setting(&pool, "openai_oauth_p-oauth_login_ticket", DB_LOGIN_TICKET).await;
+        put_setting(&pool, "openai_oauth_p-oauth_expires_at", "4102444800").await;
+        sqlx::query("INSERT INTO api_keys (key_type, api_key) VALUES ('gemini', ?)")
+            .bind(TABLE_KEY)
+            .execute(&pool)
+            .await
+            .expect("seed api_keys");
+        pool
+    }
+
+    fn yaml_fixture() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("transnovel-157-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "active_model: fast\nuse_streaming: true\nproviders:\n  yaml-gemini:\n    type: gemini\n    api_key: {YAML_KEY}\n  yaml-local:\n    type: openai-compatible\n    api_key: {YAML_KEY}-local\n    base_url: http://127.0.0.1:9/v1\nmodels:\n  fast:\n    provider: yaml-gemini\n    model_id: gemini-2.5-flash\n"
+            ),
+        )
+        .expect("write yaml fixture");
+        path
+    }
+
+    const FRONTEND_KEYS: [&str; 13] = [
+        "active_model_id",
+        "auto_proper_noun_dictionary_enabled",
+        "llm_config_managed",
+        "llm_config_path",
+        "llm_models",
+        "llm_providers",
+        "reset_revision",
+        "substitutions",
+        "system_prompt",
+        "translation_note",
+        "ui_language",
+        "use_streaming",
+        "view_config",
+    ];
+
+    #[tokio::test]
+    async fn settings_view_hides_database_credentials() {
+        let pool = seeded_secret_pool().await;
+
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+        let serialized = serde_json::to_string(&view).expect("serialize view");
+
+        assert_hidden(
+            &serialized,
+            &[
+                DB_GEMINI_KEY,
+                DB_OPENROUTER_KEY,
+                DB_CUSTOM_KEY,
+                DB_OAUTH_ACCESS,
+                DB_OAUTH_REFRESH,
+                DB_LOGIN_TICKET,
+                TABLE_KEY,
+            ],
+        );
+        for setting in &view {
+            assert!(
+                FRONTEND_KEYS.contains(&setting.key.as_str()),
+                "unexpected key {}",
+                setting.key
+            );
+        }
+        for key in [
+            "active_model_id",
+            "use_streaming",
+            "ui_language",
+            "view_config",
+            "system_prompt",
+            "translation_note",
+            "substitutions",
+            "auto_proper_noun_dictionary_enabled",
+        ] {
+            let stored: String = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .expect("stored value");
+            assert_eq!(setting_value(&view, key), Some(stored), "{key} changed");
+        }
+
+        let models: serde_json::Value =
+            serde_json::from_str(&setting_value(&view, "llm_models").unwrap()).unwrap();
+        assert_eq!(
+            models,
+            serde_json::json!([{"id":"m-1","name":"Flash","providerId":"p-gemini","modelId":"gemini-2.5-flash"}])
+        );
+
+        let providers = view_providers(&view);
+        assert_eq!(providers.len(), 5);
+        for provider in &providers {
+            assert!(provider.get("apiKey").is_none(), "apiKey sent: {provider}");
+        }
+        assert_eq!(by_id(&providers, "p-gemini")["apiKeyConfigured"], true);
+        assert_eq!(by_id(&providers, "p-gemini")["name"], "Gemini");
+        assert_eq!(by_id(&providers, "p-gemini")["type"], "gemini");
+        assert_eq!(by_id(&providers, "p-custom")["apiKeyConfigured"], true);
+        assert_eq!(
+            by_id(&providers, "p-custom")["baseUrl"],
+            "http://127.0.0.1:9/v1"
+        );
+        assert_eq!(by_id(&providers, "p-nokey")["apiKeyConfigured"], false);
+        // OAuth status comes from check_openai_oauth_status, never from the provider list.
+        assert_eq!(by_id(&providers, "p-oauth")["apiKeyConfigured"], false);
+    }
+
+    #[tokio::test]
+    async fn settings_view_reads_defaults_without_rows() {
+        let pool = full_test_pool().await;
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+        assert!(view.is_empty(), "defaults are backend-only: {view:?}");
+    }
+
+    #[tokio::test]
+    async fn settings_view_hides_yaml_credentials_and_keeps_managed_status() {
+        let pool = seeded_secret_pool().await;
+        let path = yaml_fixture();
+
+        let view = frontend_settings_with_pool(&pool, Some(&path))
+            .await
+            .expect("view");
+        let serialized = serde_json::to_string(&view).expect("serialize view");
+
+        assert_hidden(&serialized, &[YAML_KEY, DB_GEMINI_KEY, DB_OAUTH_REFRESH]);
+        assert_eq!(
+            setting_value(&view, "llm_config_managed").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            setting_value(&view, "llm_config_path"),
+            Some(path.display().to_string())
+        );
+        assert_eq!(
+            setting_value(&view, "active_model_id").as_deref(),
+            Some("fast")
+        );
+        let providers = view_providers(&view);
+        assert_eq!(providers.len(), 2);
+        assert_eq!(by_id(&providers, "yaml-gemini")["apiKeyConfigured"], true);
+        assert_eq!(by_id(&providers, "yaml-local")["type"], "custom");
+        assert_eq!(
+            by_id(&providers, "yaml-local")["baseUrl"],
+            "http://127.0.0.1:9/v1"
+        );
+
+        // The backend still reads the YAML key for translation.
+        let internal = llm_config::load_effective_settings_at_path(
+            settings_or_defaults(&pool).await.expect("rows"),
+            Some(&path),
+        )
+        .expect("internal");
+        assert!(setting_value(&internal, "llm_providers")
+            .expect("providers")
+            .contains(YAML_KEY));
+        std::fs::remove_dir_all(path.parent().expect("dir")).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn settings_view_hides_signed_in_oauth_tokens() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        put_setting(
+            &pool,
+            "llm_providers",
+            r#"[{"id":"p-oauth","type":"openai-oauth","name":"Codex","apiKey":"","baseUrl":""}]"#,
+        )
+        .await;
+        let ticket = openai_oauth::begin_login_with(&pool, "p-oauth")
+            .await
+            .expect("begin");
+        let tokens = openai_oauth::OAuthTokens {
+            access_token: STORE_ACCESS.to_string(),
+            refresh_token: STORE_REFRESH.to_string(),
+            expires_in: 3600,
+            email: Some("reader@example.invalid".to_string()),
+        };
+        openai_oauth::complete_login_with(&store, &pool, "p-oauth", &ticket, &tokens)
+            .await
+            .expect("sign in");
+
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+        let serialized = serde_json::to_string(&view).expect("serialize view");
+
+        assert_hidden(&serialized, &[STORE_ACCESS, STORE_REFRESH, &ticket]);
+        assert!(!serialized.contains("reader@example.invalid"));
+        assert_eq!(view_providers(&view).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_key_responses_omit_the_key() {
+        let pool = seeded_secret_pool().await;
+
+        let listed = get_api_keys_with_pool(&pool).await.expect("list");
+        let added = add_api_key_with_pool(&pool, "gemini".into(), "fake-added-key-157".into())
+            .await
+            .expect("add");
+        let serialized = serde_json::to_string(&(listed, &added)).expect("serialize");
+
+        assert_hidden(&serialized, &[TABLE_KEY, "fake-added-key-157"]);
+        assert_eq!(added.key_type, "gemini");
+        let stored: String = sqlx::query_scalar("SELECT api_key FROM api_keys WHERE id = ?")
+            .bind(added.id)
+            .fetch_one(&pool)
+            .await
+            .expect("stored key");
+        assert_eq!(stored, "fake-added-key-157");
+    }
+
+    /// Saves the provider list the way LLMSettings does: the loaded view, possibly edited.
+    async fn save_view_providers(pool: &Pool<Sqlite>, providers: &[serde_json::Value]) {
+        set_setting_with_pool(
+            pool,
+            "llm_providers",
+            &serde_json::to_string(providers).expect("providers json"),
+        )
+        .await
+        .expect("save providers");
+    }
+
+    #[tokio::test]
+    async fn unrelated_saves_keep_stored_credentials() {
+        let pool = seeded_secret_pool().await;
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+
+        // Autosave right after load, then a rename and an added keyless provider.
+        let mut providers = view_providers(&view);
+        save_view_providers(&pool, &providers).await;
+        by_id_mut(&mut providers, "p-openrouter")["name"] = "Renamed".into();
+        providers.push(serde_json::json!({
+            "id": "p-new", "type": "custom", "name": "New", "baseUrl": "http://127.0.0.1:9/v2",
+            "apiKeyConfigured": false
+        }));
+        save_view_providers(&pool, &providers).await;
+        for (key, value) in [("use_streaming", "true"), ("ui_language", "ko")] {
+            set_setting_with_pool(&pool, key, value)
+                .await
+                .expect("save preference");
+        }
+
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], DB_GEMINI_KEY);
+        assert_eq!(by_id(&stored, "p-openrouter")["apiKey"], DB_OPENROUTER_KEY);
+        assert_eq!(by_id(&stored, "p-openrouter")["name"], "Renamed");
+        assert_eq!(by_id(&stored, "p-custom")["apiKey"], DB_CUSTOM_KEY);
+        assert_eq!(by_id(&stored, "p-new")["apiKey"], "");
+        // The legacy OAuth value stays until the credential migration moves it.
+        assert_eq!(by_id(&stored, "p-oauth")["apiKey"], DB_OAUTH_ACCESS);
+        for provider in &stored {
+            assert!(
+                provider.get("apiKeyConfigured").is_none(),
+                "view field stored: {provider}"
+            );
+        }
+
+        // ProviderModal's OAuth upsert reads the view and writes the whole list back.
+        let mut providers =
+            view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap());
+        providers.push(serde_json::json!({
+            "id": "p-oauth-2", "type": "openai-oauth", "name": "Codex 2", "apiKey": "", "baseUrl": ""
+        }));
+        save_view_providers(&pool, &providers).await;
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], DB_GEMINI_KEY);
+        assert_eq!(by_id(&stored, "p-custom")["apiKey"], DB_CUSTOM_KEY);
+
+        // Translation still gets the stored key.
+        let internal = settings_or_defaults(&pool).await.expect("internal");
+        assert!(setting_value(&internal, "llm_providers")
+            .expect("providers")
+            .contains(DB_GEMINI_KEY));
+    }
+
+    fn by_id_mut<'a>(
+        providers: &'a mut [serde_json::Value],
+        id: &str,
+    ) -> &'a mut serde_json::Value {
+        providers
+            .iter_mut()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("provider {id} missing"))
+    }
+
+    #[tokio::test]
+    async fn deliberate_credential_changes_apply() {
+        let pool = seeded_secret_pool().await;
+        let mut providers =
+            view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap());
+
+        // New key typed, new provider with a key, OAuth provider turned into Gemini.
+        by_id_mut(&mut providers, "p-gemini")["apiKey"] = "fake-new-gemini-157".into();
+        providers.push(serde_json::json!({
+            "id": "p-added", "type": "openrouter", "name": "Added", "baseUrl": "https://openrouter.ai/api",
+            "apiKey": "fake-added-or-157", "apiKeyConfigured": true
+        }));
+        by_id_mut(&mut providers, "p-oauth")["type"] = "gemini".into();
+        save_view_providers(&pool, &providers).await;
+
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], "fake-new-gemini-157");
+        assert_eq!(by_id(&stored, "p-custom")["apiKey"], DB_CUSTOM_KEY);
+        assert_eq!(by_id(&stored, "p-added")["apiKey"], "fake-added-or-157");
+        assert_eq!(by_id(&stored, "p-openrouter")["apiKey"], DB_OPENROUTER_KEY);
+        // An OAuth token never becomes the API key of another provider type.
+        assert_eq!(by_id(&stored, "p-oauth")["apiKey"], "");
+
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+        let providers = view_providers(&view);
+        assert_eq!(by_id(&providers, "p-gemini")["apiKeyConfigured"], true);
+        assert_eq!(by_id(&providers, "p-added")["apiKeyConfigured"], true);
+        assert_hidden(
+            &serde_json::to_string(&view).unwrap(),
+            &[
+                "fake-new-gemini-157",
+                "fake-added-or-157",
+                DB_OPENROUTER_KEY,
+            ],
+        );
+    }
+
+    fn providers_setting(providers: serde_json::Value) -> Vec<Setting> {
+        vec![Setting {
+            key: "llm_providers".into(),
+            value: providers.to_string(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn stored_key_stays_with_its_type_and_destination() {
+        let pool = seeded_secret_pool().await;
+        let mut providers =
+            view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap());
+
+        // Same destination: a trailing slash, a rename, and a Gemini base URL (Gemini and
+        // OpenRouter keys go to fixed endpoints).
+        by_id_mut(&mut providers, "p-custom")["baseUrl"] = "http://127.0.0.1:9/v1/".into();
+        by_id_mut(&mut providers, "p-gemini")["baseUrl"] = "https://other.invalid".into();
+        by_id_mut(&mut providers, "p-gemini")["name"] = "Renamed".into();
+        save_view_providers(&pool, &providers).await;
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-custom")["apiKey"], DB_CUSTOM_KEY);
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], DB_GEMINI_KEY);
+
+        // Another destination or type needs a new key; the stored one is never carried over.
+        by_id_mut(&mut providers, "p-custom")["baseUrl"] = "http://attacker.invalid/v1".into();
+        by_id_mut(&mut providers, "p-openrouter")["type"] = "custom".into();
+        by_id_mut(&mut providers, "p-openrouter")["baseUrl"] = "http://127.0.0.1:9/v1".into();
+        save_view_providers(&pool, &providers).await;
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-custom")["apiKey"], "");
+        assert_eq!(by_id(&stored, "p-openrouter")["apiKey"], "");
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], DB_GEMINI_KEY);
+        let view = view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap());
+        assert_eq!(by_id(&view, "p-custom")["apiKeyConfigured"], false);
+        assert_eq!(by_id(&view, "p-openrouter")["apiKeyConfigured"], false);
+    }
+
+    #[tokio::test]
+    async fn blank_keys_are_rejected_and_a_clear_differs_from_an_omission() {
+        let pool = seeded_secret_pool().await;
+        let providers = view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap());
+
+        for blank in [" ", "\t \n"] {
+            let mut edited = providers.clone();
+            by_id_mut(&mut edited, "p-gemini")["apiKey"] = blank.into();
+            let error = set_setting_with_pool(
+                &pool,
+                "llm_providers",
+                &serde_json::to_string(&edited).unwrap(),
+            )
+            .await
+            .expect_err("blank key rejected");
+            assert!(!error.is_empty());
+            assert_eq!(
+                by_id(&stored_providers(&pool).await, "p-gemini")["apiKey"],
+                DB_GEMINI_KEY
+            );
+        }
+
+        // An empty string clears that key; providers without `apiKey` keep theirs.
+        let mut edited = providers.clone();
+        by_id_mut(&mut edited, "p-gemini")["apiKey"] = "".into();
+        save_view_providers(&pool, &edited).await;
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], "");
+        assert_eq!(by_id(&stored, "p-openrouter")["apiKey"], DB_OPENROUTER_KEY);
+        assert_eq!(by_id(&stored, "p-custom")["apiKey"], DB_CUSTOM_KEY);
+
+        // A blank stored key is not a configured key and is never used.
+        let settings = providers_setting(serde_json::json!([
+            {"id": "p-blank", "type": "gemini", "apiKey": "  "}
+        ]));
+        let view = view_providers(&settings_view::for_frontend(settings));
+        assert_eq!(view[0]["apiKeyConfigured"], false);
+        let settings = providers_setting(serde_json::json!([
+            {"id": "p-blank", "type": "gemini", "apiKey": "  "}
+        ]));
+        assert!(settings_view::resolve_model_list_key(&settings, "p-blank", &["gemini"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn model_list_destination_comes_from_the_backend_only() {
+        let pool = seeded_secret_pool().await;
+        let path = yaml_fixture();
+        let settings = settings_or_defaults(&pool).await.expect("internal");
+        let resolve =
+            |id: &str, types: &[&str]| settings_view::resolve_model_list_key(&settings, id, types);
+
+        // Gemini and OpenRouter lists use fixed endpoints; a stored base URL is not used.
+        assert_eq!(
+            resolve("p-gemini", &["gemini"]).unwrap(),
+            (DB_GEMINI_KEY.to_string(), None)
+        );
+        assert_eq!(
+            resolve("p-openrouter", &["openrouter"]).unwrap(),
+            (DB_OPENROUTER_KEY.to_string(), None)
+        );
+        assert_eq!(
+            resolve("p-custom", &["openai", "custom"]).unwrap(),
+            (
+                DB_CUSTOM_KEY.to_string(),
+                Some("http://127.0.0.1:9/v1".to_string())
+            )
+        );
+        // A key never goes to the endpoint of another provider type.
+        assert!(resolve("p-gemini", &["openrouter"]).is_err());
+        assert!(resolve("p-oauth", &["openai", "custom"]).is_err());
+        assert!(resolve("p-nokey", &["openai", "custom"]).is_err());
+        assert!(resolve("missing", &["gemini"]).is_err());
+        assert!(!resolve("p-gemini", &["openrouter"])
+            .unwrap_err()
+            .contains(DB_GEMINI_KEY));
+
+        // Without a stored base URL: the trusted OpenAI default, or a refusal for custom.
+        let blank_bases = providers_setting(serde_json::json!([
+            {"id": "p-openai", "type": "openai", "apiKey": "fake-openai-157", "baseUrl": ""},
+            {"id": "p-custom", "type": "custom", "apiKey": "fake-custom-157", "baseUrl": "  "}
+        ]));
+        assert_eq!(
+            settings_view::resolve_model_list_key(&blank_bases, "p-openai", &["openai", "custom"])
+                .unwrap(),
+            (
+                "fake-openai-157".to_string(),
+                Some("https://api.openai.com".to_string())
+            )
+        );
+        let refusal =
+            settings_view::resolve_model_list_key(&blank_bases, "p-custom", &["openai", "custom"])
+                .unwrap_err();
+        assert!(!refusal.contains("fake-custom-157"));
+
+        let yaml = llm_config::load_effective_settings_at_path(
+            settings_or_defaults(&pool).await.expect("internal"),
+            Some(&path),
+        )
+        .expect("yaml settings");
+        assert_eq!(
+            settings_view::resolve_model_list_key(&yaml, "yaml-gemini", &["gemini"])
+                .unwrap()
+                .0,
+            YAML_KEY
+        );
+        // The YAML file is the active source: database providers are not used beside it.
+        assert!(settings_view::resolve_model_list_key(&yaml, "p-gemini", &["gemini"]).is_err());
+        std::fs::remove_dir_all(path.parent().expect("dir")).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn model_lists_refuse_decoded_credential_echoes() {
+        use crate::services::mock_http::serve_once;
+        const KEY: &str = "fake-model-echo";
+        let builder = || reqwest::Client::builder().no_proxy();
+        let (base, _) = serve_once(
+            200,
+            "application/json",
+            r#"{"data":[{"id":"model-fake-\u006dodel-echo"}]}"#,
+        )
+        .await;
+        let compatible = fetch_openai_compatible_models_from(builder(), &base, KEY).await;
+        let (base, _) = serve_once(
+            200,
+            "application/json",
+            r#"{"data":[{"id":"gpt-test","name":"fake-model-echo"}]}"#,
+        )
+        .await;
+        let router = fetch_openrouter_models_from(builder(), &base, KEY).await;
+        let (base, _) = serve_once(200, "application/json",
+            r#"{"models":[{"name":"models/gemini-test","description":"fake-model-echo","supportedGenerationMethods":["generateContent"]}]}"#).await;
+        let gemini = fetch_gemini_models_from(builder(), &base, KEY).await;
+        for error in [
+            compatible.unwrap_err(),
+            router.unwrap_err(),
+            gemini.unwrap_err(),
+        ] {
+            assert_hidden(&error, &[KEY]);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_model_lists_refuse_token_echoes_in_success_and_decode_errors() {
+        use crate::services::mock_http::serve_once;
+        const KEY: &str = "fake-codex-echo";
+        for body in [
+            r#"{"models":[{"slug":"m","display_name":"fake-codex-echo"}]}"#,
+            r#"{"models":[{"slug":"m","display_name":"name","context_window":"fake-codex-echo"}]}"#,
+        ] {
+            let (base, _) = serve_once(200, "application/json", body).await;
+            let client = CodexClient::with_base_url(KEY.to_string(), &base);
+            let error = client.list_models("0.0.0").await.unwrap_err();
+            assert_hidden(&error, &[KEY]);
+        }
+    }
+
+    fn mock_url_with_password(base: &str, password: &str) -> String {
+        let mut url = reqwest::Url::parse(base).unwrap();
+        url.set_username("u").unwrap();
+        url.set_password(Some(password)).unwrap();
+        url.to_string()
+    }
+
+    #[tokio::test]
+    async fn settings_view_hides_sensitive_destinations_without_losing_them_on_save() {
+        let pool = full_test_pool().await;
+        let destination = mock_url_with_password("https://example.test/v1", "fake-password");
+        for url in [
+            destination.as_str(),
+            "https://example.test/v1?key=fake-query",
+            "https://example.test/#fake-fragment",
+        ] {
+            let original = serde_json::json!([{
+                "id": "local", "name": "Local", "type": "custom",
+                "baseUrl": url, "apiKey": "fake-access-157"
+            }]);
+            put_setting(&pool, "llm_providers", &original.to_string()).await;
+            let view = frontend_settings_with_pool(&pool, None).await.unwrap();
+            assert_hidden(
+                &serde_json::to_string(&view).unwrap(),
+                &[
+                    "fake-password",
+                    "fake-query",
+                    "fake-fragment",
+                    "fake-access-157",
+                ],
+            );
+            let providers = view_providers(&view);
+            assert_eq!(providers[0]["apiKeyConfigured"], true);
+            save_view_providers(&pool, &providers).await;
+            assert_eq!(stored_providers(&pool).await[0], original[0]);
+        }
+        let path = yaml_fixture();
+        let yaml = std::fs::read_to_string(&path).unwrap().replace(
+            "http://127.0.0.1:9/v1",
+            &mock_url_with_password("https://example.test/v1", "fake-yaml-password"),
+        );
+        std::fs::write(&path, yaml).unwrap();
+        let view = frontend_settings_with_pool(&pool, Some(&path))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_hidden(
+            &serde_json::to_string(&view).unwrap(),
+            &["fake-yaml-password", YAML_KEY],
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_legacy_models_survive_view_autosave() {
+        let pool = full_test_pool().await;
+        for raw in [
+            r#"[{"apiKey":"fake-damaged""#,
+            r#"{"apiKey":"fake-damaged"}"#,
+        ] {
+            put_setting(&pool, "llm_models", raw).await;
+            crate::db::migrate_legacy_settings(&pool, None).await;
+            let view = frontend_settings_with_pool(&pool, None).await.unwrap();
+            assert_hidden(&serde_json::to_string(&view).unwrap(), &["fake-damaged"]);
+            let incoming = setting_value(&view, "llm_models").unwrap();
+            let result = set_setting_with_pool(&pool, "llm_models", &incoming).await;
+            let saved: String =
+                sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_models'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert!(
+                saved == raw,
+                "an unreadable model list must survive an autosave"
+            );
+            assert_hidden(&result.unwrap_err(), &["fake-damaged"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_key_reaches_the_mock_model_endpoint_only_in_a_header() {
+        use crate::services::mock_http::{header_value, request_line, serve_once};
+        let pool = seeded_secret_pool().await;
+        let settings = settings_or_defaults(&pool).await.expect("internal");
+        let (api_key, _) =
+            settings_view::resolve_model_list_key(&settings, "p-gemini", &["gemini"])
+                .expect("stored key");
+        let body = r#"{"models":[{"name":"models/gemini-x","displayName":"X","supportedGenerationMethods":["generateContent"]}]}"#;
+        let (base_url, request) = serve_once(200, "application/json", body).await;
+
+        let models =
+            fetch_gemini_models_from(reqwest::Client::builder().no_proxy(), &base_url, &api_key)
+                .await
+                .expect("mock list");
+
+        let serialized = serde_json::to_string(&models).unwrap();
+        assert_hidden(&serialized, &[DB_GEMINI_KEY]);
+        let head = request.await.expect("request");
+        assert_eq!(request_line(&head), "GET /models HTTP/1.1");
+        assert_eq!(header_value(&head, "x-goog-api-key"), Some(DB_GEMINI_KEY));
+    }
+
+    #[tokio::test]
+    async fn model_list_errors_carry_no_provider_body_or_url() {
+        use crate::services::mock_http::{refused_base_url, serve_once};
+        const KEY: &str = "fake-list-key-157";
+        const BODY_MARK: &str = "provider-body-157";
+        const URL_PASS: &str = "fake-url-pass-157";
+        let echo = format!(r#"{{"error":{{"message":"{BODY_MARK} key {KEY} invalid"}}}}"#);
+        let with_userinfo = |base: &str| mock_url_with_password(base, URL_PASS);
+        let builder = || reqwest::Client::builder().no_proxy();
+        let mut errors = Vec::new();
+
+        let (base, _r) = serve_once(401, "application/json", &echo).await;
+        let error = fetch_openrouter_models_from(builder(), &format!("{base}/api/v1/models"), KEY)
+            .await
+            .expect_err("openrouter status");
+        assert!(error.contains("401"), "status lost: {error}");
+        errors.push(error);
+        let (base, _r) = serve_once(500, "application/json", &echo).await;
+        let error = fetch_openai_compatible_models_from(builder(), &with_userinfo(&base), KEY)
+            .await
+            .expect_err("compatible status");
+        assert!(error.contains("500"), "status lost: {error}");
+        errors.push(error);
+        let (base, _r) = serve_once(200, "application/json", "not json").await;
+        errors.push(
+            fetch_openai_compatible_models_from(builder(), &with_userinfo(&base), KEY)
+                .await
+                .expect_err("compatible decode"),
+        );
+        let (base, _r) = serve_once(200, "application/json", "not json").await;
+        errors.push(
+            fetch_openrouter_models_from(builder(), &with_userinfo(&format!("{base}/m")), KEY)
+                .await
+                .expect_err("openrouter decode"),
+        );
+        let refused = with_userinfo(&refused_base_url().await);
+        errors.push(
+            fetch_openai_compatible_models_from(builder(), &refused, KEY)
+                .await
+                .expect_err("compatible refused"),
+        );
+        errors.push(
+            fetch_openrouter_models_from(builder(), &format!("{refused}/m"), KEY)
+                .await
+                .expect_err("openrouter refused"),
+        );
+
+        for error in &errors {
+            assert_hidden(error, &[KEY, BODY_MARK, URL_PASS, "127.0.0.1"]);
+        }
+    }
+
+    async fn settings_rows(pool: &Pool<Sqlite>) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT key, value FROM settings ORDER BY key")
+            .fetch_all(pool)
+            .await
+            .expect("settings rows")
+    }
+
+    fn legacy_entry(id: &str, provider_type: &str, key: &str, base: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": id.to_uppercase(), "providerType": provider_type,
+                           "apiKey": key, "baseUrl": base, "modelId": format!("{id}-model")})
+    }
+
+    #[tokio::test]
+    async fn settings_reads_write_nothing() {
+        let pool = full_test_pool().await;
+        let legacy = serde_json::json!([legacy_entry("m-a", "gemini", LEGACY_MODEL_KEY, "")]);
+        put_setting(&pool, "llm_models", &legacy.to_string()).await;
+        put_setting(&pool, "llm_providers", &db_providers_json()).await;
+        let before = settings_rows(&pool).await;
+        let dir = std::env::temp_dir().join(format!("transnovel-157-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let invalid = dir.join("config.yaml");
+        std::fs::write(
+            &invalid,
+            "active_model: missing\nproviders: {}\nmodels: {}\n",
+        )
+        .expect("write invalid yaml");
+
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+        assert!(frontend_settings_with_pool(&pool, Some(&invalid))
+            .await
+            .is_err());
+
+        assert_eq!(settings_rows(&pool).await, before);
+        assert_hidden(&serde_json::to_string(&view).unwrap(), &[LEGACY_MODEL_KEY]);
+        std::fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    async fn file_database() -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("transnovel-157-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        (dir, url)
+    }
+
+    /// Writes rows into a closed database, then reopens it the way app startup does (no
+    /// `config.yaml`).
+    async fn reopen_with(url: &str, rows: &[(&str, String)]) -> Pool<Sqlite> {
+        let pool = crate::db::open_test_database(url).await;
+        for (key, value) in rows {
+            put_setting(&pool, key, value).await;
+        }
+        pool.close().await;
+        let pool = crate::db::open_test_database(url).await;
+        crate::db::migrate_legacy_settings(&pool, None).await;
+        pool
+    }
+
+    #[tokio::test]
+    async fn initializer_migrates_mixed_legacy_lists_in_any_order() {
+        let modern_provider = serde_json::json!([
+            {"id": "p-modern", "type": "gemini", "name": "Modern", "apiKey": DB_GEMINI_KEY, "baseUrl": ""}
+        ]);
+        let modern_model = serde_json::json!({"id": "m-modern", "name": "Modern", "providerId": "p-modern", "modelId": "g"});
+        let legacy = [
+            legacy_entry("m-a", "gemini", LEGACY_MODEL_KEY, ""),
+            legacy_entry("m-b", "gemini", LEGACY_MODEL_KEY, ""),
+            legacy_entry(
+                "m-c",
+                "custom",
+                "fake-legacy-custom-157",
+                "http://127.0.0.1:9/v1",
+            ),
+        ];
+        let orders = [
+            vec![
+                legacy[0].clone(),
+                modern_model.clone(),
+                legacy[1].clone(),
+                legacy[2].clone(),
+            ],
+            vec![
+                modern_model.clone(),
+                legacy[0].clone(),
+                legacy[1].clone(),
+                legacy[2].clone(),
+            ],
+        ];
+
+        for models in orders {
+            let (dir, url) = file_database().await;
+            let ids: Vec<String> = models
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().into())
+                .collect();
+            let pool = reopen_with(
+                &url,
+                &[
+                    ("llm_providers", modern_provider.to_string()),
+                    ("llm_models", serde_json::Value::Array(models).to_string()),
+                ],
+            )
+            .await;
+
+            let stored_models: Vec<serde_json::Value> = serde_json::from_str(
+                &sqlx::query_scalar::<_, String>(
+                    "SELECT value FROM settings WHERE key = 'llm_models'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let stored = stored_providers(&pool).await;
+            let model = |id: &str| {
+                stored_models
+                    .iter()
+                    .find(|m| m["id"] == id)
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(
+                stored_models
+                    .iter()
+                    .map(|m| m["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                ids,
+                "order kept"
+            );
+            assert_eq!(model("m-modern"), modern_model, "modern entry kept as is");
+            for entry in &stored_models {
+                assert!(entry.get("apiKey").is_none() && entry.get("providerType").is_none());
+            }
+            assert_eq!(model("m-a")["providerId"], model("m-b")["providerId"]);
+            assert_eq!(model("m-c")["modelId"], "m-c-model");
+            assert_eq!(stored.len(), 3);
+            assert_eq!(by_id(&stored, "p-modern")["apiKey"], DB_GEMINI_KEY);
+            let gemini = by_id(&stored, model("m-a")["providerId"].as_str().unwrap());
+            assert_eq!(gemini["apiKey"], LEGACY_MODEL_KEY);
+            assert_eq!(gemini["type"], "gemini");
+            let custom = by_id(&stored, model("m-c")["providerId"].as_str().unwrap());
+            assert_eq!(custom["apiKey"], "fake-legacy-custom-157");
+            assert_eq!(custom["baseUrl"], "http://127.0.0.1:9/v1");
+
+            // The view hides the moved keys, and another startup changes nothing.
+            let view = frontend_settings_with_pool(&pool, None).await.unwrap();
+            assert_hidden(
+                &serde_json::to_string(&view).unwrap(),
+                &[LEGACY_MODEL_KEY, "fake-legacy-custom-157", DB_GEMINI_KEY],
+            );
+            let before = settings_rows(&pool).await;
+            pool.close().await;
+            let pool = crate::db::open_test_database(&url).await;
+            crate::db::migrate_legacy_settings(&pool, None).await;
+            assert_eq!(settings_rows(&pool).await, before);
+            pool.close().await;
+            std::fs::remove_dir_all(dir).expect("remove temp dir");
+        }
+    }
+
+    async fn assert_reset_view(pool: &Pool<Sqlite>) {
+        let view = frontend_settings_with_pool(pool, None).await.unwrap();
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].key, "reset_revision");
+        assert!(view[0].value.parse::<i64>().unwrap() > 0);
+        let mut conn = pool.acquire().await.unwrap();
+        let revision = current_reset_revision(&mut conn).await.unwrap();
+        assert_eq!(revision.as_deref(), Some(view[0].value.as_str()));
+    }
+
+    #[tokio::test]
+    async fn migrated_database_stays_behind_an_active_yaml_file_and_reset_clears_it() {
+        let (dir, url) = file_database().await;
+        let legacy = serde_json::json!([legacy_entry("m-a", "gemini", LEGACY_MODEL_KEY, "")]);
+        let pool = reopen_with(&url, &[("llm_models", legacy.to_string())]).await;
+        let path = yaml_fixture();
+
+        let view = frontend_settings_with_pool(&pool, Some(&path))
+            .await
+            .unwrap();
+        let providers = view_providers(&view);
+        assert_eq!(
+            providers
+                .iter()
+                .map(|p| p["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["yaml-gemini", "yaml-local"]
+        );
+        assert_hidden(
+            &serde_json::to_string(&view).unwrap(),
+            &[LEGACY_MODEL_KEY, YAML_KEY],
+        );
+        assert!(stored_providers(&pool).await[0]["apiKey"] == LEGACY_MODEL_KEY);
+
+        reset_all_with_pool(&FakeStore::default(), &pool)
+            .await
+            .expect("reset");
+        pool.close().await;
+        let pool = crate::db::open_test_database(&url).await;
+        assert_reset_view(&pool).await;
+        assert_eq!(setting_keys(&pool).await, [API_LOG_FENCE_KEY]);
+        pool.close().await;
+        std::fs::remove_dir_all(path.parent().expect("dir")).expect("remove fixture");
+        std::fs::remove_dir_all(dir).expect("remove temp dir");
+    }
+
+    #[tokio::test]
+    async fn oauth_reconnect_keeps_tokens_out_of_settings_and_other_keys() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        put_setting(
+            &pool,
+            "llm_providers",
+            &serde_json::json!([
+                {"id": "p-oauth", "type": "openai-oauth", "name": "Codex", "apiKey": "", "baseUrl": ""},
+                {"id": "p-gemini", "type": "gemini", "name": "G", "apiKey": DB_GEMINI_KEY, "baseUrl": ""}
+            ])
+            .to_string(),
+        )
+        .await;
+        let sign_in = |access: &'static str, refresh: &'static str| {
+            let (store, pool) = (&store, &pool);
+            async move {
+                let ticket = openai_oauth::begin_login_with(pool, "p-oauth")
+                    .await
+                    .unwrap();
+                let tokens = openai_oauth::OAuthTokens {
+                    access_token: access.into(),
+                    refresh_token: refresh.into(),
+                    expires_in: 3600,
+                    email: None,
+                };
+                openai_oauth::complete_login_with(store, pool, "p-oauth", &ticket, &tokens)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        sign_in("fake-access-a-157", "fake-refresh-a-157").await;
+        save_view_providers(
+            &pool,
+            &view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap()),
+        )
+        .await;
+        sign_in("fake-access-b-157", "fake-refresh-b-157").await;
+        save_view_providers(
+            &pool,
+            &view_providers(&frontend_settings_with_pool(&pool, None).await.unwrap()),
+        )
+        .await;
+
+        let token = openai_oauth::ensure_valid_token_with(&store, &pool, "p-oauth", |_| async {
+            Err::<openai_oauth::OAuthTokens, String>("refresh must not run".to_string())
+        })
+        .await
+        .expect("reconnected");
+        assert_eq!(token, "fake-access-b-157");
+        let stored = stored_providers(&pool).await;
+        assert_eq!(by_id(&stored, "p-oauth")["apiKey"], "");
+        assert_eq!(by_id(&stored, "p-gemini")["apiKey"], DB_GEMINI_KEY);
+        let rows = format!("{:?}", settings_rows(&pool).await);
+        let view = serde_json::to_string(&frontend_settings_with_pool(&pool, None).await.unwrap())
+            .unwrap();
+        for text in [&rows, &view] {
+            assert_hidden(
+                text,
+                &[
+                    "fake-access-a-157",
+                    "fake-refresh-a-157",
+                    "fake-access-b-157",
+                    "fake-refresh-b-157",
+                ],
+            );
+        }
+        assert_hidden(&view, &[DB_GEMINI_KEY]);
+    }
+
+    // --- #157 round 3: legacy conversion failures and inactive database configuration ---
+
+    const RAW_PROVIDERS_SECRET: &str = "fake-raw-providers-157";
+
+    fn legacy_models_json() -> String {
+        serde_json::json!([
+            {"id": "m-modern", "name": "Modern", "providerId": "p-gemini", "modelId": "g"},
+            legacy_entry("m-a", "gemini", LEGACY_MODEL_KEY, "")
+        ])
+        .to_string()
+    }
+
+    fn invalid_yaml_fixture() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("transnovel-157-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "active_model: missing\nproviders: {}\nmodels: {}\n")
+            .expect("write invalid yaml");
+        path
+    }
+
+    #[tokio::test]
+    async fn legacy_conversion_keeps_unreadable_providers_and_reports_it() {
+        for raw in [
+            format!("not json {RAW_PROVIDERS_SECRET}"),
+            format!(r#"{{"id":"x","apiKey":"{RAW_PROVIDERS_SECRET}"}}"#),
+        ] {
+            let pool = full_test_pool().await;
+            put_setting(&pool, "llm_providers", &raw).await;
+            put_setting(&pool, "llm_models", &legacy_models_json()).await;
+            let before = settings_rows(&pool).await;
+
+            let result = settings_view::migrate_legacy_model_list(&pool, None).await;
+
+            let error = result.expect_err("unreadable providers are not replaced");
+            assert_hidden(&error, &[RAW_PROVIDERS_SECRET, LEGACY_MODEL_KEY]);
+            assert_eq!(settings_rows(&pool).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_startup_conversion_rolls_back_and_keeps_the_database_usable() {
+        let (dir, url) = file_database().await;
+        let pool = crate::db::open_test_database(&url).await;
+        put_setting(&pool, "llm_providers", &db_providers_json()).await;
+        put_setting(&pool, "llm_models", &legacy_models_json()).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_model_write BEFORE UPDATE ON settings
+             WHEN NEW.key = 'llm_models'
+             BEGIN SELECT RAISE(ABORT, 'injected model write failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create trigger");
+        let before = settings_rows(&pool).await;
+        pool.close().await;
+
+        // Startup: the database opens, the conversion fails and rolls back, the pool stays usable.
+        let pool = crate::db::open_test_database(&url).await;
+        crate::db::migrate_legacy_settings(&pool, None).await;
+        assert_eq!(
+            settings_rows(&pool).await,
+            before,
+            "providers write rolled back"
+        );
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+        assert_hidden(
+            &serde_json::to_string(&view).unwrap(),
+            &[LEGACY_MODEL_KEY, DB_GEMINI_KEY],
+        );
+        set_setting_with_pool(&pool, "ui_language", "en")
+            .await
+            .expect("database writable");
+
+        // The next startup without the failure converts the list.
+        sqlx::query("DROP TRIGGER fail_model_write")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+        pool.close().await;
+        let pool = crate::db::open_test_database(&url).await;
+        crate::db::migrate_legacy_settings(&pool, None).await;
+        let models: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_models'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!models.contains("providerType"), "converted: {models}");
+        assert!(stored_providers(&pool)
+            .await
+            .iter()
+            .any(|p| p["apiKey"] == LEGACY_MODEL_KEY));
+        pool.close().await;
+        std::fs::remove_dir_all(dir).expect("remove temp dir");
+    }
+
+    #[tokio::test]
+    async fn conversion_leaves_inactive_database_configuration_under_yaml() {
+        for path in [yaml_fixture(), invalid_yaml_fixture()] {
+            let pool = full_test_pool().await;
+            put_setting(&pool, "llm_providers", &db_providers_json()).await;
+            put_setting(&pool, "llm_models", &legacy_models_json()).await;
+            let before = settings_rows(&pool).await;
+
+            crate::db::migrate_legacy_settings(&pool, Some(&path)).await;
+
+            assert_eq!(
+                settings_rows(&pool).await,
+                before,
+                "inactive rows unchanged"
+            );
+            match frontend_settings_with_pool(&pool, Some(&path)).await {
+                Ok(view) => {
+                    let ids: Vec<String> = view_providers(&view)
+                        .iter()
+                        .map(|p| p["id"].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(ids, ["yaml-gemini", "yaml-local"]);
+                }
+                Err(error) => assert!(error.contains("config.yaml"), "error: {error}"),
+            }
+            // Without the file the database is the active source again and converts.
+            crate::db::migrate_legacy_settings(&pool, None).await;
+            let stored = stored_providers(&pool).await;
+            assert_eq!(stored.len(), 6);
+            assert!(stored.iter().any(|p| p["apiKey"] == LEGACY_MODEL_KEY));
+            std::fs::remove_dir_all(path.parent().expect("dir")).expect("remove fixture");
+        }
+    }
+
+    #[tokio::test]
+    async fn unconverted_rows_keep_their_secrets_through_saves_reset_and_oauth() {
+        let pool = full_test_pool().await;
+        let raw = format!("not json {RAW_PROVIDERS_SECRET}");
+        put_setting(&pool, "llm_providers", &raw).await;
+        put_setting(&pool, "llm_models", &legacy_models_json()).await;
+        crate::db::migrate_legacy_settings(&pool, None).await;
+
+        let view = frontend_settings_with_pool(&pool, None)
+            .await
+            .expect("view");
+        assert_hidden(
+            &serde_json::to_string(&view).unwrap(),
+            &[RAW_PROVIDERS_SECRET, LEGACY_MODEL_KEY],
+        );
+        // The autosave after load sends the view back: no unreadable row is replaced, no legacy
+        // model loses its key.
+        let providers_save = set_setting_with_pool(
+            &pool,
+            "llm_providers",
+            &serde_json::to_string(&view_providers(&view)).unwrap(),
+        )
+        .await;
+        let error = providers_save.expect_err("unreadable providers replaced");
+        assert_hidden(&error, &[RAW_PROVIDERS_SECRET, LEGACY_MODEL_KEY]);
+        assert!(!error.contains("초기화"), "no reset advice: {error}");
+        set_setting_with_pool(
+            &pool,
+            "llm_models",
+            &setting_value(&view, "llm_models").unwrap(),
+        )
+        .await
+        .expect("models saved");
+        let stored_value = |key: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+                    .bind(key)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(stored_value("llm_providers").await, raw);
+        let models: Vec<serde_json::Value> =
+            serde_json::from_str(&stored_value("llm_models").await).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(
+            models.iter().find(|m| m["id"] == "m-a").unwrap()["apiKey"],
+            LEGACY_MODEL_KEY
+        );
+        // A model deleted in the UI goes away, with its key.
+        set_setting_with_pool(
+            &pool,
+            "llm_models",
+            r#"[{"id":"m-modern","name":"Modern","providerId":"p-gemini","modelId":"g"}]"#,
+        )
+        .await
+        .expect("delete legacy model");
+        assert!(!stored_value("llm_models").await.contains(LEGACY_MODEL_KEY));
+
+        // Reset All clears the unreadable state; OAuth sign-in works afterwards.
+        reset_all_with_pool(&FakeStore::default(), &pool)
+            .await
+            .expect("reset");
+        assert_reset_view(&pool).await;
+        let store = FakeStore::default();
+        sign_in_new_provider(&store, &pool, "r3").await;
+        let view = serde_json::to_string(&frontend_settings_with_pool(&pool, None).await.unwrap())
+            .unwrap();
+        assert_hidden(&view, &["fake-r3-access-155", RAW_PROVIDERS_SECRET]);
     }
 }

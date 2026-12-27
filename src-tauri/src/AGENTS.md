@@ -55,6 +55,10 @@ pub enum ApiClient {
 - Report token endpoint failures with `token_endpoint_error`: status and OAuth error code only. The body and `error_description` can echo the code, the PKCE verifier or a refresh token.
 - The credential store entry wins over `settings` rows. Rows next to a store entry are left over from a failed cleanup and are older than the entry.
 - `set_setting("llm_providers")` keeps the stored `apiKey` of `openai-oauth` providers. The frontend autosaves the provider list it loaded earlier, so a stale token would otherwise return to `settings` after a migration.
+- Return settings to the frontend only through `settings_view::for_frontend`; backend code reads `load_settings`. The view carries `apiKeyConfigured` instead of a key, so `set_setting("llm_providers")` fills in the stored key of every API key provider saved without `apiKey`. Without that merge, the autosave after a settings load erases every stored key. A new settings key that the frontend reads must be added to `FRONTEND_KEYS`, or the frontend never receives it.
+- Keep a stored key only while type and key destination stay the same (`same_key_destination`). The frontend controls `type` and `baseUrl`, so a key kept across a change would go to an endpoint the user never entered it for. Model list commands take only a provider id for the same reason: the backend picks the destination.
+- Keep `get_settings` free of writes. The legacy model list moves at startup through `db::migrate_legacy_settings`, so an invalid `config.yaml` or a read during Reset All changes nothing.
+- Keep the legacy model conversion out of `initialize_database`. Its failure must roll back and be logged, not leave `DB_POOL` unset. It skips while `config.yaml` exists (the database settings are inactive then), and it never replaces a stored value it cannot parse: that value can hold keys.
 - Keep parser-specific scraping in `parsers/`.
 - Keep shared data contracts in `models/`.
 - Return `Result<T, String>` at IPC boundaries.

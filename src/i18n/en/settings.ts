@@ -240,6 +240,7 @@ Example:
           ? `Delete this AI provider?\n\nIts ${count} linked model(s) will also be deleted.`
           : 'Delete this AI provider?',
       deleteTitle: 'Delete AI provider',
+      saveFailed: 'Could not save the AI provider settings. The saved settings are unchanged.',
     },
     models: {
       title: 'Models',
@@ -324,8 +325,10 @@ Example:
       login: 'Sign in with ChatGPT',
       oauthDescription: 'Sign in with your ChatGPT account in the browser.',
       apiKeyLabel: 'API key',
+      apiKeySavedPlaceholder: 'Saved. Leave blank to keep it.',
       optional: 'Optional',
       baseUrlLabel: 'Base URL',
+      baseUrlSavedPlaceholder: 'Address hidden. Enter a new address to replace the key.',
     },
     modelModal: {
       addTitle: 'Add model',

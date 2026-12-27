@@ -4,9 +4,34 @@ export interface ProviderConfig {
   id: string;
   type: ProviderType;
   name: string;
-  apiKey: string;
-  baseUrl: string;
+  /**
+   * A key typed in the provider modal, on its way to LLMSettings, or `''` for OAuth providers.
+   * Keys loaded from the backend never reach the frontend.
+   */
+  apiKey?: string;
+  /** The backend holds a key for this provider. */
+  apiKeyConfigured?: boolean;
+  /** A typed key waits to be saved; LLMSettings holds the key itself (`PendingKeys`). */
+  keyRevision?: number;
+  /** Omitted when the stored address contains credentials. */
+  baseUrl?: string;
 }
+
+const normalizeBaseUrl = (url = '') => url.trim().replace(/\/+$/, '');
+
+/**
+ * Whether a key stored for `stored` reaches the same endpoint when used for `next`; the backend
+ * keeps a stored key only then. Gemini and OpenRouter keys go to fixed endpoints.
+ */
+export const sameKeyDestination = (
+  stored: Pick<ProviderConfig, 'type' | 'baseUrl'>,
+  next: Pick<ProviderConfig, 'type' | 'baseUrl'>,
+): boolean =>
+  stored.type !== 'openai-oauth' &&
+  stored.type === next.type &&
+  (stored.type === 'gemini' ||
+    stored.type === 'openrouter' ||
+    normalizeBaseUrl(stored.baseUrl) === normalizeBaseUrl(next.baseUrl));
 
 export interface ModelConfig {
   id: string;

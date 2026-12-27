@@ -28,6 +28,9 @@ pub async fn init_db(app: &AppHandle) -> Result<(), String> {
 
     DB_POOL.set(pool).map_err(|_| "DB already initialized")?;
 
+    let config_path = crate::services::llm_config::config_file_path().ok();
+    migrate_legacy_settings(get_pool()?, config_path.as_deref()).await;
+
     Ok(())
 }
 
@@ -270,6 +273,20 @@ async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Converts the legacy model list once the database is available. The conversion is not part of
+/// `initialize_database`: a failure there rolls back, leaves the rows unchanged for the next
+/// startup and is logged, but it does not make the database unavailable.
+pub(crate) async fn migrate_legacy_settings(
+    pool: &Pool<Sqlite>,
+    config_path: Option<&std::path::Path>,
+) {
+    if let Err(error) =
+        crate::services::settings_view::migrate_legacy_model_list(pool, config_path).await
+    {
+        log::warn!("Legacy model list not converted: {}", error);
+    }
 }
 
 pub fn get_pool() -> Result<&'static Pool<Sqlite>, String> {

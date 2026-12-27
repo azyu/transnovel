@@ -108,7 +108,7 @@ describe('ProviderModal', () => {
             id: 'provider-custom',
             type: 'custom',
             name: 'OpenAI-compatible',
-            apiKey: 'sk-test',
+            keyRevision: 1,
             baseUrl: 'https://example.com/v1',
           }}
         />,
@@ -405,6 +405,39 @@ describe('ProviderModal', () => {
     expect(container.textContent).toContain(messages.settings.advanced.resetAllRunning);
   });
 
+  it('shows a localized error when the provider cannot be saved for the sign-in', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'check_openai_oauth_status') return { authenticated: false, email: null };
+      if (command === 'get_settings') return [];
+      if (command === 'set_setting') throw new Error('저장된 프로바이더 설정을 읽을 수 없어 fake-raw-157');
+      return undefined;
+    });
+    await act(async () => {
+      root.render(
+        <ProviderModal
+          isOpen
+          onClose={() => {}}
+          onSave={() => {}}
+          editingProvider={{ id: 'provider-oauth', type: 'openai-oauth', name: 'ChatGPT', apiKey: '', baseUrl: '' }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const loginButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('로그인'),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      loginButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('start_openai_oauth');
+    expect(container.textContent).toContain(messages.settings.llm.providers.saveFailed);
+    expect(container.textContent).not.toContain('fake-raw-157');
+  });
+
   it('does not start the sign-in when a reset begins while the provider is being saved', async () => {
     let finishProviderSave!: () => void;
     invokeMock.mockImplementation(async (command: string) => {
@@ -449,5 +482,230 @@ describe('ProviderModal', () => {
 
     expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('start_openai_oauth');
     expect(container.textContent).toContain(messages.settings.advanced.resetAllRunning);
+  });
+
+  describe('a provider whose key the backend holds', () => {
+    const savedProvider = {
+      id: 'p-saved',
+      type: 'gemini' as const,
+      name: 'Saved Gemini',
+      apiKeyConfigured: true,
+      baseUrl: 'https://generativelanguage.googleapis.com',
+    };
+
+    const renderSaved = async (onSave: (provider: unknown) => void) => {
+      await act(async () => {
+        root.render(
+          <ProviderModal isOpen onClose={() => {}} onSave={onSave} editingProvider={savedProvider} />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+    };
+    const keyInput = () => container.querySelector('input[type="password"]') as HTMLInputElement;
+    const saveButton = () =>
+      Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('저장'));
+
+    it('allows renaming a stored OpenAI provider without an explicit base URL', async () => {
+      const onSave = vi.fn();
+      const provider = { id: 'openai', type: 'openai' as const, name: 'Old', apiKeyConfigured: true };
+      await act(async () => {
+        root.render(<ProviderModal isOpen onClose={vi.fn()} onSave={onSave} editingProvider={provider} />);
+      });
+      const input = container.querySelector('input:not([type="password"])')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'Renamed');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => { saveButton()!.click(); });
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ name: 'Renamed' }));
+      expect(onSave.mock.calls[0][0]).not.toHaveProperty('apiKey');
+    });
+
+    it('keeps the saved key when the key field stays empty', async () => {
+      const onSave = vi.fn();
+      await renderSaved(onSave);
+
+      expect(keyInput().value).toBe('');
+      expect(keyInput().placeholder).toBe(messages.settings.llm.providerModal.apiKeySavedPlaceholder);
+      expect(saveButton()).toHaveProperty('disabled', false);
+
+      await act(async () => {
+        saveButton()!.click();
+      });
+
+      expect(onSave).toHaveBeenCalledTimes(1);
+      const saved = onSave.mock.calls[0][0];
+      expect(saved).toMatchObject({ id: 'p-saved', type: 'gemini', name: 'Saved Gemini' });
+      expect(saved.apiKey).toBeUndefined();
+      expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    it('sends a newly typed key once', async () => {
+      const onSave = vi.fn();
+      await renderSaved(onSave);
+
+      await act(async () => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setValue.call(keyInput(), 'fake-new-key-157');
+        keyInput().dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        saveButton()!.click();
+      });
+
+      expect(onSave.mock.calls[0][0]).toMatchObject({ apiKey: 'fake-new-key-157' });
+    });
+
+    const typeInto = async (input: HTMLInputElement, value: string) => {
+      await act(async () => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setValue.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+
+    it('does not accept a key of only spaces', async () => {
+      const onSave = vi.fn();
+      await renderSaved(onSave);
+      await typeInto(keyInput(), '   ');
+      expect(saveButton()).toHaveProperty('disabled', true);
+    });
+
+    it('requires a replacement address before rotating a key tied to a hidden URL', async () => {
+      const onSave = vi.fn();
+      const provider = { id: 'p', type: 'openai' as const, name: 'P', apiKeyConfigured: true };
+      await act(async () => {
+        root.render(<ProviderModal isOpen onClose={vi.fn()} onSave={onSave} editingProvider={provider} />);
+      });
+      await typeInto(keyInput(), 'fake-new-key-157');
+      expect(saveButton()).toBeDisabled();
+      const address = Array.from(container.querySelectorAll('input')).find(
+        (input) => input.placeholder === messages.settings.llm.providerModal.baseUrlSavedPlaceholder,
+      )!;
+      await typeInto(address, 'https://example.test/v1');
+      await act(async () => { saveButton()!.click(); });
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+        id: 'p', apiKey: 'fake-new-key-157', baseUrl: 'https://example.test/v1',
+      }));
+    });
+
+    it('keeps an unsaved replacement address editable after a failed key rotation', async () => {
+      const onSave = vi.fn();
+      const provider = {
+        id: 'p', type: 'openai' as const, name: 'P', keyRevision: 1,
+        baseUrl: 'https://example.test/fake-old-key',
+      };
+      await act(async () => {
+        root.render(<ProviderModal isOpen onClose={vi.fn()} onSave={onSave} editingProvider={provider} />);
+      });
+      const address = Array.from(container.querySelectorAll('input')).find((input) => input.value === provider.baseUrl);
+      expect(address).toBeDefined();
+      await typeInto(address!, 'https://example.test/v1');
+      await typeInto(keyInput(), 'fake-new-key-157');
+      await act(async () => { saveButton()!.click(); });
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+        apiKey: 'fake-new-key-157', baseUrl: 'https://example.test/v1',
+      }));
+    });
+
+    it('asks for a new key when the key destination changes', async () => {
+      const onSave = vi.fn();
+      const savedCustom = {
+        id: 'p-custom',
+        type: 'custom' as const,
+        name: 'Local',
+        apiKeyConfigured: true,
+        baseUrl: 'http://127.0.0.1:9/v1',
+      };
+      await act(async () => {
+        root.render(<ProviderModal isOpen onClose={() => {}} onSave={onSave} editingProvider={savedCustom} />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const baseUrlInput = Array.from(container.querySelectorAll('input')).find(
+        (input) => input.value === 'http://127.0.0.1:9/v1',
+      ) as HTMLInputElement;
+
+      await typeInto(baseUrlInput, 'http://127.0.0.1:9/v1/');
+      expect(saveButton()).toHaveProperty('disabled', false);
+      await typeInto(baseUrlInput, 'http://attacker.invalid/v1');
+      expect(saveButton()).toHaveProperty('disabled', true);
+      expect(keyInput().placeholder).not.toBe(messages.settings.llm.providerModal.apiKeySavedPlaceholder);
+
+      await typeInto(keyInput(), 'fake-new-key-157');
+      await act(async () => {
+        saveButton()!.click();
+      });
+      expect(onSave.mock.calls[0][0]).toMatchObject({
+        baseUrl: 'http://attacker.invalid/v1',
+        apiKey: 'fake-new-key-157',
+      });
+    });
+
+    const nameInput = () =>
+      Array.from(container.querySelectorAll('input')).find((input) => input.type !== 'password' && input.value !== '' && !input.value.startsWith('http')) as HTMLInputElement;
+    const flushMicrotasks = async () => {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    };
+
+    it('clears a typed key when the modal closes', async () => {
+      const render = async (isOpen: boolean) => {
+        await act(async () => {
+          root.render(
+            <ProviderModal isOpen={isOpen} onClose={() => {}} onSave={() => {}} editingProvider={savedProvider} />,
+          );
+        });
+        await flushMicrotasks();
+      };
+      await render(true);
+      await typeInto(keyInput(), 'fake-closed-157');
+
+      await render(false);
+
+      expect(keyInput().value).toBe('');
+      expect(container.innerHTML).not.toContain('fake-closed-157');
+    });
+
+    it('does not send a key it did not receive from the input', async () => {
+      const onSave = vi.fn();
+      await act(async () => {
+        root.render(
+          <ProviderModal
+            isOpen
+            onClose={() => {}}
+            onSave={onSave}
+            editingProvider={{ ...savedProvider, keyRevision: 1 }}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        saveButton()!.click();
+      });
+      expect(onSave.mock.calls[0][0]).not.toHaveProperty('apiKey');
+    });
+
+    it('keeps the edit when the provider is refreshed by id while open', async () => {
+      const render = async (provider: typeof savedProvider & { keyRevision?: number }) => {
+        await act(async () => {
+          root.render(<ProviderModal isOpen onClose={() => {}} onSave={() => {}} editingProvider={provider} />);
+        });
+        await flushMicrotasks();
+      };
+      await render({ ...savedProvider, apiKeyConfigured: false, keyRevision: 1 });
+      await typeInto(nameInput(), 'Renamed');
+      await typeInto(keyInput(), 'fake-typed-157');
+
+      // A save settled meanwhile: the same provider comes back configured, without the pending key.
+      await render({ ...savedProvider });
+
+      expect(nameInput().value).toBe('Renamed');
+      expect(keyInput().value).toBe('fake-typed-157');
+    });
   });
 });

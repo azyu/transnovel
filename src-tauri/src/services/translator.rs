@@ -6,7 +6,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::series::should_stop_translation;
-use crate::commands::settings::get_settings;
+use crate::commands::settings::load_settings;
 
 #[derive(Debug, Clone, Default)]
 pub struct TokenUsage {
@@ -595,7 +595,7 @@ impl TranslatorService {
         })
     }
     async fn load_settings() -> Result<TranslatorSettings, String> {
-        let settings = get_settings().await?;
+        let settings = load_settings().await?;
         build_translator_settings_from_records(&settings)
     }
 

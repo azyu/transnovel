@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::commands::settings::{get_settings, upsert_setting, Setting};
+use crate::commands::settings::{load_settings, upsert_setting, Setting};
 use crate::db::get_pool;
 use crate::services::credential_store::{
     delete_chunked, read_chunked, write_chunked, CredentialStore, CredentialStoreError,
@@ -512,7 +512,7 @@ pub async fn get_or_fetch_email(
 
 /// Get the stored email for a provider from settings.
 pub async fn get_stored_email(provider_id: &str) -> Result<Option<String>, String> {
-    let settings = get_settings().await?;
+    let settings = load_settings().await?;
     Ok(settings
         .iter()
         .find(|s| s.key == settings_key_email(provider_id))

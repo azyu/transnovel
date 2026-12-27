@@ -12,6 +12,7 @@ pub mod novel_metadata;
 pub mod openai_compatible;
 pub mod openai_oauth;
 pub mod paragraph;
+pub(crate) mod settings_view;
 pub mod sse;
 pub mod substitution;
 pub mod translator;

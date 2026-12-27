@@ -142,4 +142,24 @@ describe('ProviderList', () => {
     expect(editButton?.getAttribute('title')).toBe('Edit sentinel');
     expect(deleteButton?.getAttribute('title')).toBe('Delete sentinel');
   });
+
+  it('shows the configured status of a provider without any part of a key', async () => {
+    const providers: ProviderConfig[] = [
+      { id: 'p-saved', type: 'gemini', name: 'Saved', apiKeyConfigured: true, baseUrl: '' },
+      { id: 'p-none', type: 'openrouter', name: 'None', apiKeyConfigured: false, baseUrl: '' },
+      { id: 'p-typed', type: 'openai', name: 'Typed', keyRevision: 1, baseUrl: '' },
+    ];
+
+    await act(async () => {
+      root.render(<ProviderList providers={providers} onEdit={() => {}} onDelete={() => {}} />);
+    });
+
+    const rows = Array.from(container.querySelectorAll('div.flex.items-center.justify-between'));
+    const rowText = (name: string) => rows.find((row) => row.textContent?.includes(name))?.textContent ?? '';
+    expect(rowText('Saved')).toContain('••••••••');
+    expect(rowText('None')).toContain(messages.settings.llm.providerList.noApiKey);
+    expect(rowText('Typed')).toContain('••••••••');
+    expect(container.textContent).not.toContain('sk-f');
+    expect(container.textContent).not.toContain('tail');
+  });
 });

@@ -237,6 +237,7 @@ export const settingsMessages = {
           ? `이 AI 서비스 제공자를 삭제하시겠습니까?\n\n연결된 모델 ${count}개도 함께 삭제됩니다.`
           : '이 AI 서비스 제공자를 삭제하시겠습니까?',
       deleteTitle: 'AI 서비스 제공자 삭제',
+      saveFailed: 'AI 서비스 제공자 설정을 저장하지 못했습니다. 저장된 설정은 바뀌지 않았습니다.',
     },
     models: {
       title: '모델',
@@ -321,8 +322,10 @@ export const settingsMessages = {
       login: 'ChatGPT로 로그인',
       oauthDescription: '브라우저에서 ChatGPT 계정으로 로그인합니다',
       apiKeyLabel: 'API 키',
+      apiKeySavedPlaceholder: '저장됨. 비워 두면 그대로 유지됩니다.',
       optional: '선택',
       baseUrlLabel: '기본 URL',
+      baseUrlSavedPlaceholder: '저장된 주소는 숨겨져 있습니다. 키 교체 시 새 주소를 입력하세요.',
     },
     modelModal: {
       addTitle: '모델 추가',

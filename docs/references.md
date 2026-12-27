@@ -359,7 +359,7 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 ### Settings Keys (key-value store)
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `llm_providers` | JSON array | `[]` | `[{id, type, apiKey, baseUrl}]` |
+| `llm_providers` | JSON array | `[]` | `[{id, type, name, apiKey, baseUrl}]` |
 | `llm_models` | JSON array | `[]` | `[{id, providerId, modelId}]` |
 | `active_model_id` | string | none | Currently selected model |
 | `system_prompt` | string | Built-in Korean translation prompt | LLM system instruction |
@@ -370,6 +370,42 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 | `model` | string | `gemini-2.0-flash` | Legacy default model |
 | `temperature` | string | `1.0` | Legacy default temperature |
 | `top_p` | string | `0.95` | Legacy default top_p |
+
+`get_settings` returns the frontend view, not the stored rows: only the keys the frontend reads
+(`services/settings_view.rs`), providers as `{id, type, name, baseUrl, apiKeyConfigured}` and models as
+`{id, name, providerId, modelId}`. The view omits `baseUrl` when the address contains user information,
+a query, a fragment, or the stored key. Re-saving the same provider and type without that field
+preserves the address. Replacing a key embedded in the address requires a new address without the
+previous key. Stored keys stay in the backend. The read writes nothing.
+Backend code reads the full settings through `load_settings`.
+
+After Reset All, the view includes a `reset_revision` string. Each `set_setting` call sends that
+snapshot's `resetRevision`. The write transaction rejects older snapshots so a delayed save in
+another app instance cannot restore deleted settings.
+
+A `set_setting("llm_providers")` entry handles `apiKey` as follows:
+- A non-blank value is a new key. A blank value rejects the save.
+- `""` removes the key.
+- Without `apiKey`, the entry keeps the stored key of the same id while type and key destination stay the
+  same (Gemini and OpenRouter: fixed endpoints; other types: base URL). Otherwise it has no key.
+
+The model list commands take only `providerId`. The backend picks the stored key and its destination: fixed
+endpoints for Gemini and OpenRouter, the stored base URL or `https://api.openai.com` for `openai`, and the
+stored base URL for `custom` (refused without one). Their errors carry the HTTP status or the request
+failure without the URL. The model list commands reject model identifiers or labels that echo
+the credential. A pending replacement key defers model discovery until the save succeeds.
+
+Models of the format before providers existed (`providerType` and `apiKey` in each model) move into
+providers at app startup, after the database is available (`db::migrate_legacy_settings`), one entry at a
+time; current entries stay unchanged. The conversion does nothing while `config.yaml` exists. A stored
+`llm_providers` value that is not a JSON array stops it; a failure rolls back and is logged, and the
+database stays available. Until the conversion runs, a `llm_providers` save over an unreadable stored value
+is refused, and a `llm_models` save keeps the stored legacy entries it sends back without `providerId`.
+
+The LLM settings screen runs its autosaves one at a time, and a save requested meanwhile replaces the waiting
+one. The screen holds a typed key only until a save stores it (`llm/pendingKeys.ts`); the provider list and
+queued saves carry a revision number instead of the key. A failed provider save, or provider upsert before an
+OAuth sign-in, shows a localized message instead of the backend error.
 
 ### Migration Strategy
 - **No sqlx::migrate!** — Uses `include_str!()` + manual `sqlx::query().execute()` per migration
