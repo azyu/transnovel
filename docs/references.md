@@ -211,11 +211,12 @@ commands::series::       start_batch_translation, pause_translation, resume_tran
 commands::export::       export_novel, save_chapter, save_chapter_with_dialog
 commands::settings::     get_settings, set_setting, get_api_keys, add_api_key, remove_api_key,
                          open_url,
-                         fetch_gemini_models, fetch_openrouter_models,
-                         get_cache_stats, get_cache_stats_detailed, clear_cache, clear_cache_by_novel, reset_all
+                         fetch_gemini_models, fetch_openrouter_models, fetch_openai_compatible_models,
+                         get_cache_stats, get_cache_stats_detailed, clear_cache, clear_cache_by_novel, reset_all,
                          prepare_openai_oauth_login, start_openai_oauth, check_openai_oauth_status, sign_out_openai_oauth,
                          start_openai_oauth_draft, finish_openai_oauth_draft,
                          refresh_openai_token, fetch_openai_oauth_models
+commands::updater::      check_for_update, install_update
 commands::api_logs::     get_api_logs, get_api_log_detail, get_api_logs_count, clear_api_logs
 commands::watchlist::    add_watchlist_item, remove_watchlist_item, move_watchlist_item,
                          list_watchlist_items, refresh_watchlist, get_watchlist_episodes, mark_episode_viewed
