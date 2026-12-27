@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tauri::{AppHandle, State};
 
+use crate::db::get_pool;
 use crate::models::translation::TranslationResult;
 use crate::services::background_translation::{
-    claim_chapter, is_prefetch_enabled, translate_chapter_in_background, StopMark,
+    claim_chapter_revision, is_prefetch_enabled, translate_chapter_in_background, StopMark,
 };
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
@@ -167,10 +168,17 @@ pub(crate) async fn run_streaming_translation(
         // the cache, so wait for it instead of paying for the same paragraphs twice.
         // A retry of failed paragraphs skips the cache and only waits for its turn.
         // This job holds the gate while it waits, so no other job can clear its Stop.
-        chapter_claim = claim_chapter(&request.site, &request.novel_id, chapter_number, || {
-            job.gate.stopped()
-        })
-        .await;
+        // The task that held the chapter can have stored a newer source of it, so the
+        // revision is checked again after the wait.
+        chapter_claim = claim_chapter_revision(
+            get_pool()?,
+            &request.site,
+            &request.novel_id,
+            chapter_number,
+            expected_content_hash,
+            || job.gate.stopped(),
+        )
+        .await?;
         if chapter_claim.is_none() {
             // A Stop arrived during the wait. Another task still holds the chapter, so
             // this request ends here: it reads and stores nothing.

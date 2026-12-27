@@ -20,8 +20,9 @@ use crate::parsers::ParsedUrl;
 use crate::services::cache::cache_translations_with_pool;
 use crate::services::chapter_persistence::{
     chapter_translation_texts, ensure_fetched_chapter_is_current_with_pool,
-    extract_chapter_paragraphs, store_fetched_chapter_translation_with_pool,
-    stored_chapter_revisions, FetchedChapterTranslation, StoredRevisions,
+    extract_chapter_paragraphs, get_persisted_chapter_with_pool,
+    store_fetched_chapter_translation_with_pool, stored_chapter_revisions,
+    FetchedChapterTranslation, StoredRevisions,
 };
 use crate::services::translation_control::{Control, Owner, TranslationGate};
 use crate::services::translator::{build_translation_writes, CacheWrite, TranslatorService};
@@ -221,7 +222,30 @@ pub struct ChapterClaim(#[allow(dead_code)] InFlightClaim<'static>);
 /// translation that starts later waits for the returned claim in the same way.
 /// Returns `None` when `should_stop` is true. The Stop that makes it true also ends
 /// the background translation that holds the chapter.
-pub async fn claim_chapter(
+///
+/// Then checks that the stored source of the chapter is still the revision
+/// `content_hash`, which the caller read before the wait. The task that held the chapter
+/// can have stored a newer source. A translation of the older text would be paid for,
+/// and the write of it would be refused.
+pub async fn claim_chapter_revision(
+    pool: &Pool<Sqlite>,
+    site: &str,
+    novel_id: &str,
+    chapter_number: u32,
+    content_hash: &str,
+    should_stop: impl Fn() -> bool,
+) -> Result<Option<ChapterClaim>, String> {
+    let Some(claim) = claim_chapter(site, novel_id, chapter_number, should_stop).await else {
+        return Ok(None);
+    };
+    let stored = get_persisted_chapter_with_pool(pool, site, novel_id, chapter_number).await?;
+    if !stored.is_some_and(|chapter| chapter.content_hash == content_hash) {
+        return Err("챕터 원문이 변경되어 번역을 시작하지 않았습니다.".to_string());
+    }
+    Ok(Some(claim))
+}
+
+async fn claim_chapter(
     site: &str,
     novel_id: &str,
     chapter_number: u32,
@@ -497,10 +521,9 @@ mod tests {
     use crate::models::novel::ChapterContent;
     use crate::services::cache::TranslationCacheContext;
     use crate::services::chapter_persistence::{
-        get_persisted_chapter_with_pool, persist_translations_with_pool,
-        stored_chapter_revisions_with_pool, upsert_chapter_with_pool, PersistedChapter,
-        TranslationCompletion, TranslationPersistenceContext, TranslationWrite,
-        TranslationWriteMode,
+        persist_translations_with_pool, stored_chapter_revisions_with_pool,
+        upsert_chapter_with_pool, PersistedChapter, TranslationCompletion,
+        TranslationPersistenceContext, TranslationWrite, TranslationWriteMode,
     };
     use crate::services::novel_metadata::upsert_novel_metadata_with_pool;
     use std::sync::atomic::AtomicU32;
@@ -937,6 +960,47 @@ mod tests {
         assert_eq!(after.content_hash, before.content_hash);
         assert_eq!(after.translations.len(), 1);
         assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_claim_is_refused_when_a_newer_revision_was_stored_during_the_wait() {
+        let pool = empty_pool().await;
+        store_completed(&pool, &fetched("<p>本文</p>"), &[("本文", "본문")]).await;
+        // The revision that the reader has on screen.
+        let opened = stored_chapter(&pool).await.content_hash;
+        let claim = |pool: Pool<Sqlite>, revision: String| async move {
+            claim_chapter_revision(&pool, "syosetu", "n1234", 1, &revision, || false).await
+        };
+
+        // Nothing holds the chapter, and the revision is the stored one.
+        let holder = claim(pool.clone(), opened.clone())
+            .await
+            .expect("the stored revision is accepted")
+            .expect("the chapter is free");
+
+        // The reader's request waits for the holder, as it waits for a prefetch.
+        let waiter = tokio::spawn(claim(pool.clone(), opened.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        // The holder stores a newer source of the chapter and ends.
+        upsert_chapter_with_pool(&pool, fetched("<p>改稿</p>").as_upsert())
+            .await
+            .expect("store the newer source");
+        drop(holder);
+
+        let error = waiter
+            .await
+            .expect("waiting request")
+            .err()
+            .expect("the request must not translate the older text");
+        assert!(error.contains("변경"), "{error}");
+        // The refused request released the chapter.
+        let current = stored_chapter(&pool).await.content_hash;
+        let next = tokio::time::timeout(Duration::from_secs(5), claim(pool.clone(), current))
+            .await
+            .expect("the chapter is free again")
+            .expect("the stored revision is accepted");
+        assert!(next.is_some());
     }
 
     #[tokio::test]
