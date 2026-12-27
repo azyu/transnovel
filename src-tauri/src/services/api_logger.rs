@@ -8,7 +8,10 @@ pub async fn save_api_log(entry: &ApiLogEntry) -> Result<(), String> {
     save_api_log_with_pool(get_pool()?, entry).await
 }
 
-async fn save_api_log_with_pool(pool: &Pool<Sqlite>, entry: &ApiLogEntry) -> Result<(), String> {
+pub(crate) async fn save_api_log_with_pool(
+    pool: &Pool<Sqlite>,
+    entry: &ApiLogEntry,
+) -> Result<(), String> {
     sqlx::query(
         r#"
         INSERT INTO api_logs (

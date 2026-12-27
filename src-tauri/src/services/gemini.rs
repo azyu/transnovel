@@ -17,6 +17,9 @@ use super::translator::{StreamingCacheWriter, TokenUsage};
 use crate::models::api_log::ApiLogEntry;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+/// The API key is sent in this header and not in the URL. The URL is stored in the API
+/// log and printed in transport errors.
+const API_KEY_HEADER: &str = "x-goog-api-key";
 
 #[derive(Debug, Serialize)]
 struct GeminiRequest {
@@ -97,6 +100,7 @@ struct GeminiError {
 
 pub struct GeminiClient {
     client: Client,
+    api_base: String,
     api_keys: Vec<String>,
     current_key_index: usize,
     pub model: String,
@@ -105,7 +109,13 @@ pub struct GeminiClient {
 impl GeminiClient {
     pub fn new(api_keys: Vec<String>, model: Option<String>) -> Self {
         Self {
-            client: Client::new(),
+            // Redirects are not followed: the client would send the API key header on
+            // to the redirect target.
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Gemini HTTP client"),
+            api_base: GEMINI_API_BASE.to_string(),
             api_keys,
             current_key_index: 0,
             model: model.unwrap_or_else(|| "gemini-2.5-flash-preview-05-20".to_string()),
@@ -155,10 +165,7 @@ impl GeminiClient {
 
     pub async fn generate_text(&mut self, prompt: &str) -> Result<String, String> {
         let api_key = self.get_next_api_key()?.to_string();
-        let url = format!(
-            "{}/models/{}:generateContent?key={}",
-            GEMINI_API_BASE, self.model, api_key
-        );
+        let url = format!("{}/models/{}:generateContent", self.api_base, self.model);
 
         let request = self.build_request(prompt);
         let request_json = serde_json::to_string(&request).unwrap_or_default();
@@ -168,7 +175,14 @@ impl GeminiClient {
         log_entry.request_body = Some(request_json);
 
         let start = Instant::now();
-        let response = match self.client.post(&url).json(&request).send().await {
+        let response = match self
+            .client
+            .post(&url)
+            .header(API_KEY_HEADER, &api_key)
+            .json(&request)
+            .send()
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 log_entry.duration_ms = start.elapsed().as_millis() as u64;
@@ -250,8 +264,35 @@ impl GeminiClient {
         system_prompt: &str,
         unterminated: UnterminatedParagraph,
     ) -> Result<Vec<String>, String> {
+        let mut log = None;
+        let result = self
+            .translate_logged(
+                paragraphs,
+                original_indices,
+                has_subtitle,
+                system_prompt,
+                unterminated,
+                &mut log,
+            )
+            .await;
+        if let Some(entry) = log {
+            let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
+        }
+        result
+    }
+
+    /// `translate`, with the API log entry of the request put in `log` instead of saved.
+    async fn translate_logged(
+        &mut self,
+        paragraphs: &[String],
+        original_indices: &[usize],
+        has_subtitle: bool,
+        system_prompt: &str,
+        unterminated: UnterminatedParagraph,
+        log: &mut Option<ApiLogEntry>,
+    ) -> Result<Vec<String>, String> {
         let api_key = self.get_next_api_key()?.to_string();
-        let url = format!("{}/models/{}:generateContent?key={}", GEMINI_API_BASE, self.model, api_key);
+        let url = format!("{}/models/{}:generateContent", self.api_base, self.model);
 
         let numbered_text = paragraphs
             .iter()
@@ -276,13 +317,19 @@ impl GeminiClient {
 
         let start = Instant::now();
 
-        let response = match self.client.post(&url).json(&request).send().await {
+        let response = match self
+            .client
+            .post(&url)
+            .header(API_KEY_HEADER, &api_key)
+            .json(&request)
+            .send()
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 log_entry.duration_ms = start.elapsed().as_millis() as u64;
                 log_entry.error = Some(e.to_string());
-                let entry = log_entry;
-                let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
+                *log = Some(log_entry);
                 let prefix = if e.is_builder() || e.is_redirect() {
                     "API 요청 구성 실패"
                 } else {
@@ -300,8 +347,7 @@ impl GeminiClient {
             log_entry.duration_ms = start.elapsed().as_millis() as u64;
             log_entry.response_body = Some(error_text.clone());
             log_entry.error = Some(format!("HTTP {}", status));
-            let entry = log_entry;
-            let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
+            *log = Some(log_entry);
             return Err(format!("API 오류 ({}): {}", status, error_text));
         }
 
@@ -323,13 +369,11 @@ impl GeminiClient {
 
         if let Some(error) = gemini_response.error {
             log_entry.error = Some(error.message.clone());
-            let entry = log_entry;
-            let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
+            *log = Some(log_entry);
             return Err(format!("Gemini 오류: {}", error.message));
         }
 
-        let entry = log_entry;
-        let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
+        *log = Some(log_entry);
 
         let text = gemini_response
             .candidates
@@ -360,7 +404,10 @@ impl GeminiClient {
         app_handle: &AppHandle<R>,
     ) -> Result<(Vec<String>, Option<TokenUsage>), String> {
         let api_key = self.get_next_api_key()?.to_string();
-        let url = format!("{}/models/{}:streamGenerateContent?alt=sse&key={}", GEMINI_API_BASE, self.model, api_key);
+        let url = format!(
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            self.api_base, self.model
+        );
 
         let numbered_text = paragraphs
             .iter()
@@ -395,7 +442,14 @@ impl GeminiClient {
 
         let start = Instant::now();
 
-        let response = match self.client.post(&url).json(&request).send().await {
+        let response = match self
+            .client
+            .post(&url)
+            .header(API_KEY_HEADER, &api_key)
+            .json(&request)
+            .send()
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 log_entry.duration_ms = start.elapsed().as_millis() as u64;
@@ -602,7 +656,196 @@ async fn apply_gemini_delta<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::GeminiStreamParser;
+    use super::{GeminiClient, GeminiStreamParser};
+    use crate::models::api_log::ApiLogEntry;
+    use crate::services::api_logger::save_api_log_with_pool;
+    use crate::services::paragraph::UnterminatedParagraph;
+    use sqlx::{sqlite::SqlitePoolOptions, Row};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const TEST_KEY: &str = "AIzaSyTEST-key-0123456789abcdef";
+
+    fn http_response(status_line: &str, extra_header: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\n{extra_header}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Answers one request with `response`. The task returns what the client sent.
+    async fn serve_once(response: String) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("local address"));
+        let request = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).await.expect("read request");
+                received.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&received);
+                let complete = text.find("\r\n\r\n").is_some_and(|head_end| {
+                    let body_length = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    received.len() >= head_end + 4 + body_length
+                });
+                if complete || read == 0 {
+                    break;
+                }
+            }
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            let _ = stream.shutdown().await;
+            String::from_utf8_lossy(&received).into_owned()
+        });
+        (base, request)
+    }
+
+    fn client_for(api_base: String) -> GeminiClient {
+        let mut client = GeminiClient::new(vec![TEST_KEY.to_string()], Some("m".to_string()));
+        client.api_base = api_base;
+        client
+    }
+
+    async fn translate_title(
+        client: &mut GeminiClient,
+    ) -> (Result<Vec<String>, String>, Option<ApiLogEntry>) {
+        let mut log = None;
+        let result = client
+            .translate_logged(
+                &["題".to_string()],
+                &[0],
+                false,
+                "prompt",
+                UnterminatedParagraph::Reject,
+                &mut log,
+            )
+            .await;
+        (result, log)
+    }
+
+    /// Saves `entry` like the client does, and returns every text column of the stored row.
+    async fn persisted_log_text(entry: &ApiLogEntry) -> String {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("create sqlite memory pool");
+        for migration in [
+            include_str!("../db/migrations/002_api_logs.sql"),
+            include_str!("../db/migrations/003_api_logs_provider.sql"),
+        ] {
+            sqlx::raw_sql(migration)
+                .execute(&pool)
+                .await
+                .expect("apply api_logs migration");
+        }
+        save_api_log_with_pool(&pool, entry)
+            .await
+            .expect("save log");
+        let row = sqlx::query(
+            "SELECT path, model, request_body, response_body, error FROM api_logs WHERE id = ?",
+        )
+        .bind(&entry.id)
+        .fetch_one(&pool)
+        .await
+        .expect("stored log row");
+        ["path", "model", "request_body", "response_body", "error"]
+            .into_iter()
+            .map(|column| row.get::<Option<String>, _>(column).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn a_successful_request_sends_the_key_in_a_header_and_logs_no_key() {
+        let body = r#"{"candidates":[{"content":{"parts":[{"text":"<p id=\"title\">제목</p>\n</main>"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2}}"#;
+        let (base, request) = serve_once(http_response("200 OK", "", body)).await;
+        let mut client = client_for(base);
+
+        let (result, log) = translate_title(&mut client).await;
+
+        assert_eq!(result.expect("translation"), vec!["제목".to_string()]);
+        let request = request.await.expect("request");
+        let request_line = request.lines().next().expect("request line");
+        assert!(
+            request_line.ends_with("/models/m:generateContent HTTP/1.1"),
+            "{request_line}"
+        );
+        assert!(
+            request.contains(&format!("x-goog-api-key: {TEST_KEY}")),
+            "the request must still be authenticated"
+        );
+        let stored = persisted_log_text(&log.expect("log entry")).await;
+        assert!(stored.contains("/models/m:generateContent"), "{stored}");
+        assert!(!stored.contains(TEST_KEY), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn an_error_response_logs_no_key() {
+        let (base, _request) = serve_once(http_response(
+            "400 Bad Request",
+            "",
+            r#"{"error":{"message":"bad request"}}"#,
+        ))
+        .await;
+        let mut client = client_for(base);
+
+        let (result, log) = translate_title(&mut client).await;
+
+        let error = result.expect_err("error response");
+        assert!(error.contains("400"), "{error}");
+        assert!(!error.contains(TEST_KEY), "{error}");
+        let stored = persisted_log_text(&log.expect("log entry")).await;
+        assert!(stored.contains("HTTP 400"), "{stored}");
+        assert!(!stored.contains(TEST_KEY), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_logs_and_returns_no_key() {
+        // Nothing listens on this address once the listener is dropped.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("local address"));
+        drop(listener);
+        let mut client = client_for(base.clone());
+
+        let (result, log) = translate_title(&mut client).await;
+
+        let error = result.expect_err("transport failure");
+        assert!(!error.contains(TEST_KEY), "{error}");
+        let stored = persisted_log_text(&log.expect("log entry")).await;
+        // The transport error prints the request URL. It is stored as it is.
+        assert!(stored.contains(&base), "{stored}");
+        assert!(!stored.contains(TEST_KEY), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_with_the_key_header() {
+        let target = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let location = format!(
+            "location: http://{}/elsewhere\r\n",
+            target.local_addr().expect("target address")
+        );
+        let (base, _request) = serve_once(http_response("302 Found", &location, "")).await;
+        let mut client = client_for(base);
+
+        let (result, _log) = translate_title(&mut client).await;
+
+        let error = result.expect_err("redirect response");
+        assert!(error.contains("302"), "{error}");
+        let followed =
+            tokio::time::timeout(std::time::Duration::from_millis(200), target.accept()).await;
+        assert!(followed.is_err(), "the redirect target must get no request");
+    }
 
     #[test]
     fn decodes_multibyte_utf8_and_crlf_split_across_chunks() {
