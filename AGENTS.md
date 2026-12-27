@@ -105,11 +105,13 @@ Tauri 2.0 desktop app for translating Japanese web novels into Korean. The React
   pnpm tsc --noEmit
   pnpm test
   node --test scripts/render-homebrew-cask.test.mjs
+  node --test scripts/check-advisories.test.mjs
   pnpm build
   cd src-tauri && cargo test
   cd src-tauri && cargo clippy --all-targets -- -D warnings
   ```
 - For docs-only changes, state that runtime verification was skipped because application behavior did not change.
+- Lockfile advisory checks run in `.github/workflows/advisories.yml`. Follow `docs/dependency-advisories.md` for the severity threshold and exceptions.
 
 ## After Code Changes
 

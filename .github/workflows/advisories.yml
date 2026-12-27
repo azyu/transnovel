@@ -1,0 +1,76 @@
+name: Dependency advisories
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories-${{ github.ref }}
+  cancel-in-progress: true
+
+# Policy (severity threshold, exceptions, exit codes): docs/dependency-advisories.md.
+jobs:
+  pnpm:
+    runs-on: ubuntu-latest
+    name: pnpm-lock.yaml advisories
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      # Node 26 no longer bundles Corepack; the version comes from package.json packageManager.
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Advisory policy tests
+        run: node --test scripts/check-advisories.test.mjs
+
+      - name: Audit pnpm-lock.yaml
+        run: |
+          set +e
+          pnpm audit --json > "$RUNNER_TEMP/pnpm-audit.json"
+          status=$?
+          set -e
+          node scripts/check-advisories.mjs pnpm "$RUNNER_TEMP/pnpm-audit.json" "$status"
+
+  cargo:
+    runs-on: ubuntu-latest
+    name: src-tauri/Cargo.lock advisories
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit src-tauri/Cargo.lock
+        run: |
+          set +e
+          cargo audit --file src-tauri/Cargo.lock --json > "$RUNNER_TEMP/cargo-audit.json"
+          status=$?
+          set -e
+          node scripts/check-advisories.mjs cargo "$RUNNER_TEMP/cargo-audit.json" "$status"
