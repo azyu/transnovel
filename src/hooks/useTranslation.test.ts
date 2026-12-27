@@ -304,7 +304,11 @@ describe('next chapter prefetch', () => {
     listenGate = null;
     unlisteners = [];
     runtime.isWeb = false;
-    useTranslationStore.setState({ prefetchChoice: null, failedParagraphIndices: [] });
+    useTranslationStore.setState({
+      prefetchChoice: null,
+      prefetchUnsaved: false,
+      failedParagraphIndices: [],
+    });
     autoDictionaryEnabled = false;
     prefetchResult = async () => true;
     useUpdateStore.setState({ status: 'idle' });
@@ -552,6 +556,16 @@ describe('next chapter prefetch', () => {
     // The stored value can still be "on" while the settings write is pending.
     await startChapter(nextUrl);
     await useTranslationStore.getState().choosePrefetch(false);
+
+    await complete(true);
+
+    expect(prefetchCalls()).toHaveLength(0);
+  });
+
+  it('does not prefetch while the selected setting is not saved', async () => {
+    // The stored value is "on", and the last write of the selection "on" failed.
+    await startChapter(nextUrl);
+    useTranslationStore.setState({ prefetchChoice: true, prefetchUnsaved: true });
 
     await complete(true);
 

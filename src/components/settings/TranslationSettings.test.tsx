@@ -124,7 +124,7 @@ describe('TranslationSettings', () => {
     beforeEach(() => {
       vi.useFakeTimers();
       pendingSaves = [];
-      useTranslationStore.setState({ prefetchChoice: null });
+      useTranslationStore.setState({ prefetchChoice: null, prefetchUnsaved: false });
     });
 
     afterEach(async () => {
@@ -222,6 +222,71 @@ describe('TranslationSettings', () => {
       await clickPrefetchToggle();
 
       expect(keySaves().at(-1)).toEqual(['set_setting', { key, value: 'true' }]);
+    });
+
+    const unsavedNotice = () => container.querySelector('[role="alert"]');
+
+    it('shows that a failed write left the setting unsaved, and saves it again on request', async () => {
+      await renderWithStoredValue('true');
+      invokeMock.mockRejectedValueOnce(new Error('disk full'));
+
+      await clickPrefetchToggle();
+
+      expect(unsavedNotice()).not.toBeNull();
+      expect(isSwitchedOn()).toBe(false);
+      // The opt-out still holds for this session.
+      expect(useTranslationStore.getState().prefetchChoice).toBe(false);
+
+      // The notice does not go away with the settings screen.
+      await remount();
+      expect(unsavedNotice()).not.toBeNull();
+
+      const saveAgain = unsavedNotice()!.querySelector('button')!;
+      await act(async () => {
+        saveAgain.click();
+      });
+      expect(keySaves().at(-1)).toEqual(['set_setting', { key, value: 'false' }]);
+      // Still unsaved until the write ends.
+      expect(unsavedNotice()).not.toBeNull();
+
+      await finishAllSaves();
+
+      expect(unsavedNotice()).toBeNull();
+      expect(isSwitchedOn()).toBe(false);
+    });
+
+    it('shows the notice for a failed write of either selection', async () => {
+      await renderWithStoredValue('false');
+      invokeMock.mockRejectedValueOnce(new Error('disk full'));
+
+      await clickPrefetchToggle();
+
+      expect(unsavedNotice()).not.toBeNull();
+      expect(isSwitchedOn()).toBe(true);
+    });
+
+    it('shows the notice again when a write fails after one that was saved', async () => {
+      await renderWithStoredValue('true');
+      await clickPrefetchToggle();
+      await finishAllSaves();
+      expect(unsavedNotice()).toBeNull();
+      invokeMock.mockRejectedValueOnce(new Error('disk full'));
+
+      await clickPrefetchToggle();
+
+      expect(unsavedNotice()).not.toBeNull();
+    });
+
+    it('removes the notice when a later selection is saved', async () => {
+      await renderWithStoredValue('true');
+      invokeMock.mockRejectedValueOnce(new Error('disk full'));
+      await clickPrefetchToggle();
+
+      await clickPrefetchToggle();
+      await finishAllSaves();
+
+      expect(unsavedNotice()).toBeNull();
+      expect(isSwitchedOn()).toBe(true);
     });
 
     it('suppresses prefetches before the save finishes and allows them again when switched on', async () => {

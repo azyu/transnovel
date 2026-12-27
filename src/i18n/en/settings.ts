@@ -95,6 +95,9 @@ If an existing translated section is included, continue from the line after the 
     prefetchNextChapterToggleLabel: 'Translate the next chapter ahead',
     prefetchNextChapterToggleDescription:
       'When enabled, the app translates one chapter ahead in the background after a chapter finishes, so the next chapter opens immediately. The next chapter costs API usage even if you do not read it.',
+    prefetchNextChapterUnsaved:
+      'This setting could not be saved. The next chapter is not translated ahead until it is saved, and after a restart the app uses the value that was saved before.',
+    prefetchNextChapterSaveAgain: 'Save again',
     translationNoteLabel: 'Translation note',
     translationNotePlaceholder: `Content inserted into {{note}} in the prompt. Add extra instructions or glossary rules.
 Example:

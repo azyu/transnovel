@@ -92,6 +92,9 @@ export const settingsMessages = {
     prefetchNextChapterToggleLabel: '다음 화 미리 번역',
     prefetchNextChapterToggleDescription:
       '켜면 한 화의 번역이 끝난 뒤 읽는 동안 다음 화 하나를 백그라운드에서 번역해 둡니다. 다음 화로 넘어가면 바로 표시됩니다. 읽지 않더라도 다음 화 한 편의 API 비용이 발생합니다.',
+    prefetchNextChapterUnsaved:
+      '이 설정을 저장하지 못했습니다. 저장될 때까지 다음 화를 미리 번역하지 않으며, 앱을 다시 시작하면 이전에 저장된 값이 적용됩니다.',
+    prefetchNextChapterSaveAgain: '다시 저장',
     translationNoteLabel: '번역 노트',
     translationNotePlaceholder: `프롬프트에서 {{note}}에 삽입할 내용. 추가 지시 및 용어집을 작성
 예시:

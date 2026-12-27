@@ -15,6 +15,7 @@ export const TranslationSettings: React.FC = () => {
   const [autoProperNounDictionaryEnabled, setAutoProperNounDictionaryEnabled] = useState(true);
   const [storedPrefetchEnabled, setStoredPrefetchEnabled] = useState(false);
   const prefetchChoice = useTranslationStore((state) => state.prefetchChoice);
+  const prefetchUnsaved = useTranslationStore((state) => state.prefetchUnsaved);
   const choosePrefetch = useTranslationStore((state) => state.choosePrefetch);
   const systemPromptId = useId();
   const translationNoteId = useId();
@@ -161,6 +162,20 @@ export const TranslationSettings: React.FC = () => {
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
               {translationMessages.prefetchNextChapterToggleDescription}
             </p>
+            {prefetchUnsaved && (
+              <div role="alert" className="flex justify-between items-center gap-3">
+                <p className={`text-xs ${isDark ? 'text-amber-400' : 'text-amber-600'}`}>
+                  {translationMessages.prefetchNextChapterUnsaved}
+                </p>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => choosePrefetch(prefetchChoice ?? storedPrefetchEnabled)}
+                >
+                  {translationMessages.prefetchNextChapterSaveAgain}
+                </Button>
+              </div>
+            )}
           </div>
         </div>
 

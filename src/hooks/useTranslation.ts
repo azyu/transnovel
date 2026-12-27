@@ -328,6 +328,8 @@ export const useTranslation = () => {
       isWeb
       || isUpdateInstallationActive(useUpdateStore.getState().status)
       || useTranslationStore.getState().prefetchChoice === false
+      // The stored value, which the backend reads, is not the selection that is shown.
+      || useTranslationStore.getState().prefetchUnsaved
     ) {
       return;
     }

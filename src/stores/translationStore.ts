@@ -63,6 +63,9 @@ interface TranslationState {
   // The last prefetch setting selected in this session. It wins over the stored value,
   // which can be old while a write is pending.
   prefetchChoice: boolean | null;
+  // True when the last write of that selection failed, so the stored value can be
+  // another one. No prefetch is requested until a write succeeds.
+  prefetchUnsaved: boolean;
   choosePrefetch: (enabled: boolean) => Promise<void>;
 
   pendingCharacterDictionaryReview: CharacterDictionaryReview | null;
@@ -151,6 +154,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
   prefetchRequestedLoadId: 0,
 
   prefetchChoice: null,
+  prefetchUnsaved: false,
   choosePrefetch: (enabled) => {
     set({ prefetchChoice: enabled });
     prefetchSave = prefetchSave
@@ -158,8 +162,11 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         key: 'prefetch_next_chapter_enabled',
         value: enabled ? 'true' : 'false',
       }))
+      // The writes run in the order of the clicks, so the last result is the current one.
+      .then(() => set({ prefetchUnsaved: false }))
       .catch((error) => {
         console.error('Failed to save settings:', error);
+        set({ prefetchUnsaved: true });
       });
     return prefetchSave;
   },
