@@ -183,22 +183,34 @@ pub(crate) fn build_translation_writes(
     results: &[String],
     has_subtitle: bool,
     original_indices: Option<&[usize]>,
+    translatable: &[bool],
 ) -> (TranslationWriteMode, Vec<TranslationWrite>) {
     let body_offset = if has_subtitle { 2 } else { 1 };
+    // `position` is the place of the paragraph in `paragraphs`. `translatable` has the
+    // same order. It is false for a paragraph that the substitution rules reduce to
+    // nothing, and a missing entry counts as true.
+    let without_translation = |position: usize, body_index: usize, original_text: &str| {
+        if translatable.get(position) == Some(&false) {
+            TranslationWrite::untranslatable(body_index, original_text)
+        } else {
+            TranslationWrite::failed(body_index, original_text)
+        }
+    };
 
     if let Some(indices) = original_indices {
         let writes = indices
             .iter()
             .copied()
             .zip(paragraphs)
-            .filter(|(original_index, _)| *original_index >= body_offset)
-            .map(|(original_index, original_text)| {
+            .enumerate()
+            .filter(|(_, (original_index, _))| *original_index >= body_offset)
+            .map(|(position, (original_index, original_text))| {
                 let body_index = original_index - body_offset;
                 results
                     .get(original_index)
                     .filter(|translation| !translation.is_empty())
                     .map_or_else(
-                        || TranslationWrite::failed(body_index, original_text),
+                        || without_translation(position, body_index, original_text),
                         |translation| {
                             TranslationWrite::success(body_index, original_text, translation)
                         },
@@ -218,7 +230,7 @@ pub(crate) fn build_translation_writes(
                 .get(original_index)
                 .filter(|translation| !translation.is_empty())
                 .map_or_else(
-                    || TranslationWrite::failed(body_index, original_text),
+                    || without_translation(original_index, body_index, original_text),
                     |translation| TranslationWrite::success(body_index, original_text, translation),
                 )
         })
@@ -259,6 +271,8 @@ struct StreamingPersistenceContext<'a> {
     results: &'a [String],
     has_subtitle: bool,
     original_indices: Option<&'a [usize]>,
+    /// In the order of `paragraphs`: false for a paragraph without translatable text.
+    translatable: &'a [bool],
     model_used: &'a str,
     completion: TranslationCompletion,
 }
@@ -275,6 +289,7 @@ async fn persist_streaming_results(context: StreamingPersistenceContext<'_>) -> 
         context.results,
         context.has_subtitle,
         context.original_indices,
+        context.translatable,
     );
     persist_translations(
         TranslationPersistenceContext {
@@ -824,6 +839,10 @@ impl TranslatorService {
         }
 
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
+        let translatable: Vec<bool> = preprocessed
+            .iter()
+            .map(|paragraph| !paragraph.trim().is_empty())
+            .collect();
         let (prompt, cache_context) = self
             .build_prompt_and_context(site, novel_id, note, has_subtitle)
             .await?;
@@ -1216,6 +1235,7 @@ impl TranslatorService {
                     results: &results,
                     has_subtitle,
                     original_indices: persistence_indices.as_deref(),
+                    translatable: &translatable,
                     model_used: &model_used,
                     completion: TranslationCompletion::Clear,
                 })
@@ -1244,6 +1264,7 @@ impl TranslatorService {
                 results: &results,
                 has_subtitle,
                 original_indices: persistence_indices.as_deref(),
+                translatable: &translatable,
                 model_used: &model_used,
                 completion: if failed_indices.is_empty() {
                     TranslationCompletion::MarkIfComplete
@@ -1274,6 +1295,7 @@ impl TranslatorService {
                 results: &results,
                 has_subtitle,
                 original_indices: persistence_indices.as_deref(),
+                translatable: &translatable,
                 model_used: &model_used,
                 completion: if stopped {
                     TranslationCompletion::Clear
@@ -2004,6 +2026,7 @@ mod tests {
             &["title", "subtitle", "body 1", "body 2"].map(str::to_string),
             true,
             None,
+            &[],
         );
         assert_eq!(
             with_subtitle,
@@ -2021,6 +2044,7 @@ mod tests {
             &["title", "body 1"].map(str::to_string),
             false,
             None,
+            &[],
         );
         assert_eq!(
             without_subtitle,
@@ -2044,6 +2068,7 @@ mod tests {
             ],
             true,
             Some(&[0, 3, 4]),
+            &[],
         );
 
         assert_eq!(
@@ -2055,6 +2080,45 @@ mod tests {
                     TranslationWrite::failed(2, "원래 본문 3"),
                 ],
             )
+        );
+    }
+
+    #[test]
+    fn a_paragraph_without_translatable_text_is_mapped_to_its_own_write() {
+        let paragraphs = ["제목", "広告", "본문", "실패"].map(str::to_string);
+        // `translatable` follows `paragraphs`. Only the second entry has no text left.
+        let translatable = [true, false, true, true];
+        let full = build_translation_writes(
+            &paragraphs,
+            &["title", "", "body", ""].map(str::to_string),
+            false,
+            None,
+            &translatable,
+        );
+        assert_eq!(
+            full.1,
+            vec![
+                TranslationWrite::untranslatable(0, "広告"),
+                TranslationWrite::success(1, "본문", "body"),
+                TranslationWrite::failed(2, "실패"),
+            ]
+        );
+
+        // A retry sends a part of the chapter: the flags follow the sent paragraphs,
+        // not the indices of the chapter.
+        let retry = build_translation_writes(
+            &["広告", "실패"].map(str::to_string),
+            &vec![String::new(); 4],
+            false,
+            Some(&[1, 3]),
+            &[false, true],
+        );
+        assert_eq!(
+            retry.1,
+            vec![
+                TranslationWrite::untranslatable(0, "広告"),
+                TranslationWrite::failed(2, "실패"),
+            ]
         );
     }
 

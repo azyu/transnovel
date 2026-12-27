@@ -48,6 +48,8 @@ pub struct TranslationWrite {
     pub paragraph_index: usize,
     pub original_text: String,
     pub translated_text: Option<String>,
+    /// True for a paragraph that the substitution rules reduce to nothing.
+    pub untranslatable: bool,
 }
 
 impl TranslationWrite {
@@ -56,6 +58,7 @@ impl TranslationWrite {
             paragraph_index,
             original_text: original_text.to_string(),
             translated_text: Some(translated_text.to_string()),
+            untranslatable: false,
         }
     }
 
@@ -64,6 +67,17 @@ impl TranslationWrite {
             paragraph_index,
             original_text: original_text.to_string(),
             translated_text: None,
+            untranslatable: false,
+        }
+    }
+
+    /// For a paragraph that has no text to translate under the current substitution
+    /// rules. A translation that an earlier write stored for it is removed: the
+    /// paragraph has none now, and the old row must not complete the chapter.
+    pub fn untranslatable(paragraph_index: usize, original_text: &str) -> Self {
+        Self {
+            untranslatable: true,
+            ..Self::failed(paragraph_index, original_text)
         }
     }
 }
@@ -582,10 +596,12 @@ pub async fn persist_translations_with_pool(
         } else {
             sqlx::query(
                 "DELETE FROM translations
-                 WHERE chapter_id = ? AND paragraph_index = ? AND original_text <> ?",
+                 WHERE chapter_id = ? AND paragraph_index = ?
+                   AND (? OR original_text <> ?)",
             )
             .bind(chapter_id)
             .bind(paragraph_index)
+            .bind(write.untranslatable)
             .bind(&write.original_text)
             .execute(&mut *transaction)
             .await
@@ -1555,5 +1571,101 @@ mod tests {
         assert_eq!(after.content_hash, stored.content_hash);
         assert_eq!(after.translations.len(), 1);
         assert_eq!(completion_marker_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_paragraph_without_translatable_text_loses_its_older_row_in_every_write_mode() {
+        for mode in [
+            TranslationWriteMode::Full { body_length: 2 },
+            TranslationWriteMode::Retry,
+        ] {
+            let pool = setup_test_pool().await;
+            let chapter = insert_chapter_with_content(&pool, "<p>광고</p><p>본문</p>").await;
+            let context = TranslationPersistenceContext {
+                completion: TranslationCompletion::MarkIfComplete,
+                ..translation_context(&chapter, "model")
+            };
+            persist_translations_with_pool(
+                &pool,
+                context,
+                TranslationWriteMode::Full { body_length: 2 },
+                &[
+                    TranslationWrite::success(0, "광고", "광고 번역"),
+                    TranslationWrite::success(1, "본문", "번역"),
+                ],
+            )
+            .await
+            .expect("persist the complete chapter");
+
+            // A substitution rule now removes the first paragraph.
+            let writes = [
+                TranslationWrite::untranslatable(0, "광고"),
+                TranslationWrite::success(1, "본문", "새 번역"),
+            ];
+            let completed = persist_translations_with_pool(&pool, context, mode, &writes)
+                .await
+                .expect("persist the later write");
+
+            assert!(!completed, "{mode:?}");
+            let rows = stored_chapter(&pool).await.translations;
+            assert_eq!(rows.len(), 1, "{mode:?}");
+            assert_eq!(rows[0].original_text, "본문");
+            assert_eq!(completion_marker_count(&pool).await, 0, "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_does_not_complete_a_chapter_with_the_row_from_before_a_rule() {
+        let pool = setup_test_pool().await;
+        let chapter = insert_chapter_with_content(&pool, "<p>광고</p><p>본문</p>").await;
+        let context = TranslationPersistenceContext {
+            completion: TranslationCompletion::MarkIfComplete,
+            ..translation_context(&chapter, "model")
+        };
+        let complete = persist_translations_with_pool(
+            &pool,
+            context,
+            TranslationWriteMode::Full { body_length: 2 },
+            &[
+                TranslationWrite::success(0, "광고", "광고 번역"),
+                TranslationWrite::success(1, "본문", "번역"),
+            ],
+        )
+        .await
+        .expect("persist the complete chapter");
+        assert!(complete);
+
+        // A substitution rule now removes the first paragraph, and the translation of
+        // the second one fails when the chapter is opened again.
+        let incomplete = persist_translations_with_pool(
+            &pool,
+            TranslationPersistenceContext {
+                completion: TranslationCompletion::Clear,
+                ..context
+            },
+            TranslationWriteMode::Full { body_length: 2 },
+            &[
+                TranslationWrite::untranslatable(0, "광고"),
+                TranslationWrite::failed(1, "본문"),
+            ],
+        )
+        .await
+        .expect("persist the later write");
+        assert!(!incomplete);
+        // The failed paragraph keeps the translation of its unchanged original.
+        assert_eq!(stored_chapter(&pool).await.translations.len(), 1);
+
+        // The reader retries the failed paragraph only.
+        let retried = persist_translations_with_pool(
+            &pool,
+            context,
+            TranslationWriteMode::Retry,
+            &[TranslationWrite::success(1, "본문", "새 번역")],
+        )
+        .await
+        .expect("persist the retry");
+
+        assert!(!retried);
+        assert_eq!(completion_marker_count(&pool).await, 0);
     }
 }

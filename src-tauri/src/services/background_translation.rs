@@ -456,6 +456,7 @@ async fn store_translation(
         finished.translated,
         finished.has_subtitle,
         None,
+        finished.translatable,
     );
     persist_translations_with_pool(
         pool,
@@ -741,6 +742,33 @@ mod tests {
         assert_eq!(row_count(&pool, "translation_cache").await, 2);
         assert_eq!(row_count(&pool, "translations").await, 1);
         assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_translation_of_the_paragraph_from_before_its_rule_does_not_complete_the_chapter() {
+        // The chapter was translated completely before the rule for `広告` existed, and
+        // the cache was cleared since. The row of `広告` is still stored.
+        let pool = empty_pool().await;
+        let source = fetched("<p>広告</p><p>本文</p>");
+        store_completed(&pool, &source, &[("広告", "광고"), ("本文", "본문")]).await;
+        let requested = end_signal().mark().await;
+
+        let stored = store(
+            &pool,
+            requested,
+            &source,
+            &stored_revisions(&pool).await,
+            &translated(&[("広告", ""), ("本文", "새 본문")]),
+        )
+        .await;
+
+        assert_eq!(stored, Ok(Some(false)));
+        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+        // The old row is removed, so that a later retry of another paragraph cannot
+        // complete the chapter with it.
+        let rows = stored_chapter(&pool).await.translations;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].original_text, "本文");
     }
 
     #[tokio::test]
