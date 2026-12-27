@@ -41,6 +41,7 @@ export const TranslationView: React.FC = () => {
   const failedParagraphIndices = useTranslationStore((s) => s.failedParagraphIndices);
   const pendingCharacterDictionaryReview = useTranslationStore((s) => s.pendingCharacterDictionaryReview);
   const setPendingCharacterDictionaryReview = useTranslationStore((s) => s.setPendingCharacterDictionaryReview);
+  const cancelUnsentTranslation = useTranslationStore((s) => s.cancelUnsentTranslation);
 
   const { parseAndTranslate, retryFailedParagraphs, getCharacterDictionary, saveCharacterDictionary } = useTranslation();
   const { addWatchlistItem } = useWatchlist();
@@ -52,6 +53,8 @@ export const TranslationView: React.FC = () => {
   const [dictionaryEntries, setDictionaryEntries] = useState<CharacterDictionaryEntry[]>([]);
   const [dictionaryLoading, setDictionaryLoading] = useState(false);
   const [dictionarySaving, setDictionarySaving] = useState(false);
+  // Read by the close handler, which can run before the re-render.
+  const dictionarySavingRef = useRef(false);
   const [addingWatchlist, setAddingWatchlist] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
@@ -139,6 +142,7 @@ export const TranslationView: React.FC = () => {
 
   const handleStop = async () => {
     setIsStopping(true);
+    if (cancelUnsentTranslation()) return;
     try {
       await invoke('stop_translation');
     } catch (err) {
@@ -242,6 +246,8 @@ export const TranslationView: React.FC = () => {
   };
 
   const handleCloseDictionary = () => {
+    // Closing a review releases the next chapter prefetch, which the save would outdate.
+    if (dictionarySavingRef.current) return;
     setShowDictionaryModal(false);
     if (dictionaryMode === 'review') {
       setPendingCharacterDictionaryReview(null);
@@ -262,6 +268,7 @@ export const TranslationView: React.FC = () => {
       return;
     }
 
+    dictionarySavingRef.current = true;
     setDictionarySaving(true);
     try {
       const entriesToSave = dictionaryMode === 'review'
@@ -278,6 +285,7 @@ export const TranslationView: React.FC = () => {
     } catch (err) {
       showError(localeMessages.translation.dictionary.saveFailed, String(err));
     } finally {
+      dictionarySavingRef.current = false;
       setDictionarySaving(false);
     }
   };

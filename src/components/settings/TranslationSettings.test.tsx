@@ -91,6 +91,7 @@ describe('TranslationSettings', () => {
   describe('next chapter prefetch toggle', () => {
     const key = 'prefetch_next_chapter_enabled';
     let finishSave: () => void;
+    let pendingSaves: (() => void)[];
 
     const keySaves = () =>
       invokeMock.mock.calls.filter(
@@ -103,6 +104,7 @@ describe('TranslationSettings', () => {
         if (command === 'set_setting' && args?.key === key) {
           return new Promise<void>((resolve) => {
             finishSave = resolve;
+            pendingSaves.push(resolve);
           });
         }
         return undefined;
@@ -121,10 +123,17 @@ describe('TranslationSettings', () => {
 
     beforeEach(() => {
       vi.useFakeTimers();
-      useTranslationStore.setState({ prefetchSwitchedOff: false });
+      pendingSaves = [];
+      useTranslationStore.setState({ prefetchChoice: null });
     });
 
-    afterEach(() => {
+    afterEach(async () => {
+      // The save queue outlives the component, so finish every write before the next test.
+      while (pendingSaves.length > 0) {
+        await act(async () => {
+          pendingSaves.shift()!();
+        });
+      }
       vi.useRealTimers();
     });
 
@@ -157,18 +166,76 @@ describe('TranslationSettings', () => {
       expect(keySaves()).toHaveLength(1);
     });
 
+    const remount = async () => {
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      await act(async () => {
+        root.render(<TranslationSettings />);
+      });
+    };
+
+    const isSwitchedOn = () =>
+      container.querySelectorAll('[role="switch"]')[1].getAttribute('aria-checked') === 'true';
+
+    const finishAllSaves = async () => {
+      while (pendingSaves.length > 0) {
+        await act(async () => {
+          pendingSaves.shift()!();
+        });
+      }
+    };
+
+    it('keeps the writes in click order across a remount', async () => {
+      await renderWithStoredValue('true');
+      await clickPrefetchToggle();
+      await clickPrefetchToggle();
+      await remount();
+      await clickPrefetchToggle();
+      // The new mount queues behind the writes of the old one.
+      expect(keySaves()).toHaveLength(1);
+      await finishAllSaves();
+
+      expect(keySaves().map(([, args]) => (args as { value: string }).value)).toEqual([
+        'false',
+        'true',
+        'false',
+      ]);
+      expect(isSwitchedOn()).toBe(false);
+    });
+
+    it('shows the last selection when a remount still reads the old value', async () => {
+      await renderWithStoredValue('true');
+      await clickPrefetchToggle();
+
+      await remount();
+
+      expect(isSwitchedOn()).toBe(false);
+    });
+
+    it('keeps saving after a failed write', async () => {
+      await renderWithStoredValue('true');
+      invokeMock.mockRejectedValueOnce(new Error('disk full'));
+
+      await clickPrefetchToggle();
+      await clickPrefetchToggle();
+
+      expect(keySaves().at(-1)).toEqual(['set_setting', { key, value: 'true' }]);
+    });
+
     it('suppresses prefetches before the save finishes and allows them again when switched on', async () => {
       await renderWithStoredValue('true');
 
       await clickPrefetchToggle();
-      expect(useTranslationStore.getState().prefetchSwitchedOff).toBe(true);
+      expect(useTranslationStore.getState().prefetchChoice).toBe(false);
 
       await act(async () => {
         finishSave();
       });
       await clickPrefetchToggle();
 
-      expect(useTranslationStore.getState().prefetchSwitchedOff).toBe(false);
+      expect(useTranslationStore.getState().prefetchChoice).toBe(true);
       expect(keySaves().at(-1)).toEqual(['set_setting', { key, value: 'true' }]);
     });
 

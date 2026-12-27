@@ -13,7 +13,9 @@ export const TranslationSettings: React.FC = () => {
   const [translationNote, setTranslationNote] = useState('');
   const [substitutions, setSubstitutions] = useState('');
   const [autoProperNounDictionaryEnabled, setAutoProperNounDictionaryEnabled] = useState(true);
-  const [prefetchNextChapterEnabled, setPrefetchNextChapterEnabled] = useState(false);
+  const [storedPrefetchEnabled, setStoredPrefetchEnabled] = useState(false);
+  const prefetchChoice = useTranslationStore((state) => state.prefetchChoice);
+  const choosePrefetch = useTranslationStore((state) => state.choosePrefetch);
   const systemPromptId = useId();
   const translationNoteId = useId();
   const substitutionsId = useId();
@@ -41,7 +43,7 @@ export const TranslationSettings: React.FC = () => {
             ? autoProperNounDictionarySetting.value !== 'false'
             : true,
         );
-        setPrefetchNextChapterEnabled(
+        setStoredPrefetchEnabled(
           settings.find(s => s.key === 'prefetch_next_chapter_enabled')?.value === 'true',
         );
 
@@ -83,23 +85,6 @@ export const TranslationSettings: React.FC = () => {
   useEffect(() => {
     return () => { pendingSaveRef.current?.(); };
   }, []);
-
-  const prefetchSaveRef = useRef<Promise<void>>(Promise.resolve());
-
-  // Saved at once, not with the debounced fields: a prefetch costs money.
-  const handlePrefetchNextChapterChange = (enabled: boolean) => {
-    setPrefetchNextChapterEnabled(enabled);
-    useTranslationStore.getState().setPrefetchSwitchedOff(!enabled);
-    // One write after the other, so that the last click is the stored value.
-    prefetchSaveRef.current = prefetchSaveRef.current
-      .then(() => invoke<void>('set_setting', {
-        key: 'prefetch_next_chapter_enabled',
-        value: enabled ? 'true' : 'false',
-      }))
-      .catch((error) => {
-        console.error('Failed to save settings:', error);
-      });
-  };
 
   const handleResetPrompt = async () => {
     const confirmed = await ask(translationMessages.confirmResetPrompt, {
@@ -168,8 +153,9 @@ export const TranslationSettings: React.FC = () => {
           <div className="space-y-2">
             <Toggle
               label={translationMessages.prefetchNextChapterToggleLabel}
-              checked={prefetchNextChapterEnabled}
-              onChange={handlePrefetchNextChapterChange}
+              checked={prefetchChoice ?? storedPrefetchEnabled}
+              // Saved at once, not with the debounced fields: a prefetch costs money.
+              onChange={choosePrefetch}
               disabled={!isLoaded}
             />
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>

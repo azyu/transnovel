@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { invoke } from '../platform/client';
 import type {
   CharacterDictionaryReview,
   Paragraph,
@@ -6,6 +7,9 @@ import type {
 
 const isParagraphComplete = (paragraph?: Paragraph): boolean =>
   Boolean(paragraph?.isSpacer || paragraph?.translated);
+
+// One queue for every mount of the settings screen, so that writes keep the click order.
+let prefetchSave: Promise<void> = Promise.resolve();
 
 interface ChapterMeta {
   site: string;
@@ -37,6 +41,15 @@ interface TranslationState {
   isTranslating: boolean;
   setIsTranslating: (v: boolean) => void;
 
+  // An interactive translation is being prepared and its request is not sent yet.
+  // The backend has no job to stop then, so a Stop is recorded here.
+  translationUnsent: boolean;
+  stopBeforeSend: boolean;
+  beginUnsentTranslation: () => void;
+  cancelUnsentTranslation: () => boolean;
+  // Ends the unsent state and returns whether Stop was pressed in it.
+  takeUnsentStop: () => boolean;
+
   failedParagraphIndices: number[];
   setFailedParagraphIndices: (indices: number[]) => void;
   clearFailedParagraphIndices: () => void;
@@ -47,9 +60,10 @@ interface TranslationState {
   // The last load that asked for a next chapter prefetch.
   prefetchRequestedLoadId: number;
 
-  // Blocks new prefetches while the opt-out is not yet stored.
-  prefetchSwitchedOff: boolean;
-  setPrefetchSwitchedOff: (v: boolean) => void;
+  // The last prefetch setting selected in this session. It wins over the stored value,
+  // which can be old while a write is pending.
+  prefetchChoice: boolean | null;
+  choosePrefetch: (enabled: boolean) => Promise<void>;
 
   pendingCharacterDictionaryReview: CharacterDictionaryReview | null;
   setPendingCharacterDictionaryReview: (review: CharacterDictionaryReview | null) => void;
@@ -105,7 +119,24 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
   translatedCount: 0,
 
   isTranslating: false,
-  setIsTranslating: (v) => set({ isTranslating: v }),
+  setIsTranslating: (v) => set(v
+    ? { isTranslating: true }
+    : { isTranslating: false, translationUnsent: false, stopBeforeSend: false }),
+
+  translationUnsent: false,
+  stopBeforeSend: false,
+  beginUnsentTranslation: () =>
+    set({ isTranslating: true, translationUnsent: true, stopBeforeSend: false }),
+  cancelUnsentTranslation: () => {
+    if (!get().translationUnsent) return false;
+    set({ stopBeforeSend: true });
+    return true;
+  },
+  takeUnsentStop: () => {
+    const { stopBeforeSend } = get();
+    set({ translationUnsent: false, stopBeforeSend: false });
+    return stopBeforeSend;
+  },
 
   failedParagraphIndices: [],
   setFailedParagraphIndices: (indices) => set({ failedParagraphIndices: indices }),
@@ -119,8 +150,19 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
   },
   prefetchRequestedLoadId: 0,
 
-  prefetchSwitchedOff: false,
-  setPrefetchSwitchedOff: (v) => set({ prefetchSwitchedOff: v }),
+  prefetchChoice: null,
+  choosePrefetch: (enabled) => {
+    set({ prefetchChoice: enabled });
+    prefetchSave = prefetchSave
+      .then(() => invoke<void>('set_setting', {
+        key: 'prefetch_next_chapter_enabled',
+        value: enabled ? 'true' : 'false',
+      }))
+      .catch((error) => {
+        console.error('Failed to save settings:', error);
+      });
+    return prefetchSave;
+  },
 
   pendingCharacterDictionaryReview: null,
   setPendingCharacterDictionaryReview: (review) => set({ pendingCharacterDictionaryReview: review }),
@@ -134,6 +176,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         paragraphIds: [],
         paragraphById: {},
         translatedCount: 0,
+        failedParagraphIndices: [],
         pendingCharacterDictionaryReview: null,
       });
       return;
@@ -168,6 +211,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
       paragraphIds: ids,
       paragraphById: byId,
       translatedCount: count,
+      failedParagraphIndices: [],
       pendingCharacterDictionaryReview: null,
     });
   },

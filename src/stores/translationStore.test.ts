@@ -193,6 +193,27 @@ describe('useTranslationStore', () => {
   });
 
   describe('failedParagraphIndices', () => {
+    it.each([
+      ['another chapter', {
+        site: 'syosetu',
+        novel_id: 'n1234',
+        content_hash: 'hash-2',
+        title: '2',
+        subtitle: '',
+        paragraphs: [],
+        prev_url: null,
+        next_url: null,
+        source_url: 'https://example.com/2',
+      }],
+      ['no chapter', null],
+    ])('is cleared when the chapter is replaced by %s', (_, content) => {
+      useTranslationStore.getState().setFailedParagraphIndices([1]);
+
+      useTranslationStore.getState().setChapterContent(content);
+
+      expect(useTranslationStore.getState().failedParagraphIndices).toEqual([]);
+    });
+
     it('should set and clear failed indices', () => {
       const { setFailedParagraphIndices, clearFailedParagraphIndices } = useTranslationStore.getState();
       
