@@ -17,7 +17,8 @@ use crate::services::translator::TranslatorService;
 
 static IS_PAUSED: AtomicBool = AtomicBool::new(false);
 static SHOULD_STOP: AtomicBool = AtomicBool::new(false);
-/// How often Stop was requested. `SHOULD_STOP` is cleared when the next interactive
+/// How often background work was told to end: once for each Stop, and once for each
+/// deletion of stored translations. `SHOULD_STOP` is cleared when the next interactive
 /// translation starts. Background work can outlive that, so it compares this count
 /// with the count it read when it was requested.
 static STOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +34,13 @@ pub(crate) fn should_stop_translation() -> bool {
 
 pub(crate) fn stop_request_count() -> u64 {
     STOP_REQUESTS.load(Ordering::SeqCst)
+}
+
+/// Ends the background translations that were requested before this call. A command
+/// that deletes stored translations calls this before it deletes, so that work that
+/// started earlier cannot write them again.
+pub(crate) fn end_background_translations() {
+    STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -316,7 +324,7 @@ pub async fn resume_translation() -> Result<(), String> {
 #[tauri::command]
 pub async fn stop_translation() -> Result<(), String> {
     SHOULD_STOP.store(true, Ordering::SeqCst);
-    STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
+    end_background_translations();
     IS_PAUSED.store(false, Ordering::SeqCst);
     Ok(())
 }

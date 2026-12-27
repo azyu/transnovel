@@ -11,15 +11,20 @@ use std::task::Poll;
 use std::time::Duration;
 
 use regex::Regex;
+use sqlx::{Pool, Sqlite};
 
-use crate::commands::parser::fetch_and_persist_chapter;
+use crate::commands::parser::fetch_chapter;
 use crate::commands::series::stop_request_count;
 use crate::db::get_pool;
+use crate::parsers::ParsedUrl;
+use crate::services::cache::cache_translations_unless_stopped_with_pool;
 use crate::services::chapter_persistence::{
-    chapter_translation_texts, extract_chapter_paragraphs, persist_translations,
-    TranslationCompletion, TranslationPersistenceContext,
+    chapter_translation_texts, extract_chapter_paragraphs,
+    persist_translations_unless_stopped_with_pool, stored_chapter_revisions,
+    upsert_chapter_unless_stopped, SourceGuard, TranslationCompletion,
+    TranslationPersistenceContext,
 };
-use crate::services::translator::{build_translation_writes, TranslatorService};
+use crate::services::translator::{build_translation_writes, CacheWrite, TranslatorService};
 
 pub const PREFETCH_SETTING_KEY: &str = "prefetch_next_chapter_enabled";
 
@@ -28,6 +33,7 @@ const IN_FLIGHT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// a stalled connection would hold its chapter claim until the app is restarted.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(600);
+const WRITE_ATTEMPTS: u32 = 3;
 
 type InFlightRegistry = Mutex<HashSet<String>>;
 
@@ -79,8 +85,10 @@ async fn claim_unless_stopped<'a>(
     }
 }
 
-/// The Stop requests counted when a background request arrived. A Stop after that ends
-/// the request, also while the request waits for something before it translates.
+/// The count of `series::STOP_REQUESTS` when a background request arrived. A Stop after
+/// that ends the request, also while the request waits for something before it
+/// translates. So does a deletion of stored translations: a cache clear, a reset, or a
+/// dictionary change that drops the cache of a work.
 #[derive(Debug, Clone, Copy)]
 pub struct StopMark(u64);
 
@@ -185,16 +193,25 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
 /// are in the translation cache are not sent to the provider. Concurrent calls for the
 /// same chapter run one after another, so the later call reads the cache.
 ///
+/// Returns whether the chapter is now stored as a completed chapter. That is false for
+/// a chapter with a body paragraph that the substitution rules reduce to nothing: its
+/// translations are cached and stored, but the chapter does not count as completed.
+///
 /// A Stop ends every call that was made before it. A call that translates is dropped
 /// with its provider request. A call that waits for its chapter, or still fetches, ends
-/// before it translates; a running fetch is not interrupted. Otherwise a chapter that
-/// the reader stopped would be translated, and paid for, as soon as its claim is free.
+/// before it translates; a running fetch is not interrupted, but what it returns is not
+/// stored. Otherwise a chapter that the reader stopped would be translated, and paid
+/// for, as soon as its claim is free. A deletion of stored translations ends the call
+/// in the same way, so that the call cannot write again what was deleted.
 ///
 /// `requested` is the mark of the request. A caller that waits before this call takes
 /// the mark before the wait, so that a Stop during the wait counts.
 ///
 /// The error text is safe to show and to log: credentials are removed from it.
-pub async fn translate_chapter_in_background(url: &str, requested: StopMark) -> Result<(), String> {
+pub async fn translate_chapter_in_background(
+    url: &str,
+    requested: StopMark,
+) -> Result<bool, String> {
     translate_chapter(url, requested)
         .await
         .map_err(|error| redact_credentials(&error))
@@ -221,7 +238,7 @@ pub(crate) fn redact_credentials(text: &str) -> String {
     redacted
 }
 
-async fn translate_chapter(url: &str, requested: StopMark) -> Result<(), String> {
+async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, String> {
     let stopped = || requested.stopped();
     let cancelled = || "번역이 취소되었습니다.".to_string();
 
@@ -229,18 +246,40 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<(), String>
     let _url_claim = claim_unless_stopped(registry, &url_key(url), stopped)
         .await
         .ok_or_else(cancelled)?;
-    let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_and_persist_chapter(url))
+    // Read before the fetch. A source that another task stores while this fetch runs is
+    // newer than the one this fetch returns, and must not be replaced by it.
+    let requested_chapter = ParsedUrl::from_url(url).ok_or("지원하지 않는 URL 형식입니다.")?;
+    let before_fetch =
+        stored_chapter_revisions(&requested_chapter.site, &requested_chapter.novel_id).await?;
+    let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_chapter(url))
         .await
         .map_err(|_| "원문을 제한 시간 안에 가져오지 못했습니다.".to_string())??;
-    let site = fetched.parsed.site.as_str();
-    let novel_id = fetched.parsed.novel_id.as_str();
     let _chapter_claim = claim_unless_stopped(
         registry,
-        &chapter_key(site, novel_id, fetched.chapter_number),
+        &chapter_key(
+            &fetched.parsed.site,
+            &fetched.parsed.novel_id,
+            fetched.chapter_number,
+        ),
         stopped,
     )
     .await
     .ok_or_else(cancelled)?;
+    // The source is stored only now, with the chapter reserved, and not after a Stop:
+    // storing a changed source deletes the translations of the chapter.
+    fetched.persist_novel_metadata().await?;
+    let persisted = upsert_chapter_unless_stopped(
+        fetched.as_upsert(),
+        SourceGuard {
+            before_fetch: &before_fetch,
+            should_stop: stopped,
+        },
+    )
+    .await?
+    .ok_or_else(cancelled)?;
+    let fetched = fetched.into_persisted(persisted.content_hash);
+    let site = fetched.parsed.site.as_str();
+    let novel_id = fetched.parsed.novel_id.as_str();
 
     let title = fetched.content.title.clone().unwrap_or_default();
     let subtitle = fetched.content.subtitle.clone().unwrap_or_default();
@@ -253,11 +292,17 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<(), String>
     // Nobody reads this translation while it arrives. An answer that the provider cut
     // off must fail here instead of being stored as a finished chapter.
     translator.reject_unterminated_paragraphs();
-    let translated = run_unless_stopped(
+    let (translated, cache_write) = run_unless_stopped(
         stopped,
         tokio::time::timeout(
             TRANSLATION_TIMEOUT,
-            translator.translate_paragraphs(site, novel_id, &texts, has_subtitle, None),
+            translator.translate_paragraphs_without_caching(
+                site,
+                novel_id,
+                &texts,
+                has_subtitle,
+                None,
+            ),
         ),
     )
     .await
@@ -267,22 +312,95 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<(), String>
         .iter()
         .map(|text| translator.has_translatable_text(text))
         .collect();
-    ensure_complete_translation(&translatable, &translated)?;
 
-    let (mode, writes) = build_translation_writes(&texts, &translated, has_subtitle, None);
-    persist_translations(
-        TranslationPersistenceContext {
-            site,
-            novel_id,
-            chapter_number: fetched.chapter_number,
-            expected_content_hash: &fetched.content_hash,
-            model_used: translator.model_name(),
-            completion: TranslationCompletion::MarkIfComplete,
+    store_translation(
+        get_pool()?,
+        stopped,
+        FinishedTranslation {
+            context: TranslationPersistenceContext {
+                site,
+                novel_id,
+                chapter_number: fetched.chapter_number,
+                expected_content_hash: &fetched.content_hash,
+                model_used: translator.model_name(),
+                completion: TranslationCompletion::MarkIfComplete,
+            },
+            texts: &texts,
+            translated: &translated,
+            translatable: &translatable,
+            has_subtitle,
+            cache_write: cache_write.as_ref(),
         },
-        mode,
-        &writes,
     )
-    .await
+    .await?
+    .ok_or_else(cancelled)
+}
+
+struct FinishedTranslation<'a> {
+    context: TranslationPersistenceContext<'a>,
+    texts: &'a [String],
+    translated: &'a [String],
+    translatable: &'a [bool],
+    has_subtitle: bool,
+    cache_write: Option<&'a CacheWrite>,
+}
+
+/// Writes a finished translation: first the translation cache, which is what the
+/// interactive flow reads, then the translations of the chapter and its completion
+/// marker. Returns `None` when `stopped` is true at one of the two writes; that write
+/// and what follows it are not made. Otherwise returns whether the chapter is now
+/// marked as completed.
+///
+/// A cache write that fails is an error, so a chapter is never marked as completed
+/// while its translations cannot be read back.
+async fn store_translation(
+    pool: &Pool<Sqlite>,
+    stopped: impl Fn() -> bool,
+    finished: FinishedTranslation<'_>,
+) -> Result<Option<bool>, String> {
+    if let Some(cache_write) = finished.cache_write {
+        let cached = with_write_retries(|| {
+            cache_translations_unless_stopped_with_pool(
+                pool,
+                &cache_write.context,
+                &cache_write.pairs,
+                &stopped,
+            )
+        })
+        .await
+        .map_err(|error| format!("번역 결과를 캐시에 저장하지 못했습니다: {error}"))?;
+        if cached.is_none() {
+            return Ok(None);
+        }
+    }
+    ensure_complete_translation(finished.translatable, finished.translated)?;
+
+    let (mode, writes) = build_translation_writes(
+        finished.texts,
+        finished.translated,
+        finished.has_subtitle,
+        None,
+    );
+    persist_translations_unless_stopped_with_pool(pool, finished.context, mode, &writes, &stopped)
+        .await
+}
+
+/// Runs `write` again when it fails, `WRITE_ATTEMPTS` times at most. What it stores is
+/// paid for already, and another write costs nothing.
+async fn with_write_retries<T, F>(mut write: impl FnMut() -> F) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let mut attempt = 1;
+    loop {
+        match write().await {
+            Err(_) if attempt < WRITE_ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Reads the prefetch toggle. A missing row means the user never turned it on.
@@ -303,6 +421,224 @@ mod tests {
 
     fn texts(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    use crate::services::cache::TranslationCacheContext;
+    use crate::services::chapter_persistence::{
+        upsert_chapter_with_pool, ChapterUpsert, PersistedChapter,
+    };
+    use std::sync::atomic::AtomicU32;
+
+    /// A database with one stored chapter: the title `題` and the body paragraphs of
+    /// `original_content`.
+    async fn pool_with_chapter(original_content: &str) -> (Pool<Sqlite>, PersistedChapter) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("create sqlite memory pool");
+        sqlx::query(include_str!("../db/migrations/001_initial.sql"))
+            .execute(&pool)
+            .await
+            .expect("apply initial migration");
+        sqlx::query(
+            "INSERT INTO novels (site, novel_id, title) VALUES ('syosetu', 'n1234', '작품')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert novel");
+        let chapter = upsert_chapter_with_pool(
+            &pool,
+            ChapterUpsert {
+                site: "syosetu",
+                novel_id: "n1234",
+                chapter_number: 1,
+                chapter_url: "https://example.invalid/1",
+                title: Some("題"),
+                subtitle: None,
+                original_content,
+            },
+        )
+        .await
+        .expect("insert chapter");
+        (pool, chapter)
+    }
+
+    /// The translation of a chapter with the title `題`, as the background flow holds it
+    /// after the provider answered. `body` pairs each body paragraph with its
+    /// translation; an empty translation is a paragraph that was never sent.
+    struct Translated {
+        texts: Vec<String>,
+        translated: Vec<String>,
+        translatable: Vec<bool>,
+        cache_write: CacheWrite,
+    }
+
+    fn translated(body: &[(&str, &str)]) -> Translated {
+        let mut entries = vec![("題", "제목")];
+        entries.extend_from_slice(body);
+        Translated {
+            texts: entries.iter().map(|(text, _)| text.to_string()).collect(),
+            translated: entries.iter().map(|(_, text)| text.to_string()).collect(),
+            translatable: entries.iter().map(|(_, text)| !text.is_empty()).collect(),
+            cache_write: CacheWrite {
+                context: TranslationCacheContext::new("syosetu", "n1234", "fingerprint"),
+                pairs: entries
+                    .iter()
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(original, text)| (original.to_string(), text.to_string()))
+                    .collect(),
+            },
+        }
+    }
+
+    async fn store(
+        pool: &Pool<Sqlite>,
+        chapter: &PersistedChapter,
+        translation: &Translated,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<bool>, String> {
+        store_translation(
+            pool,
+            stopped,
+            FinishedTranslation {
+                context: TranslationPersistenceContext {
+                    site: &chapter.site,
+                    novel_id: &chapter.novel_id,
+                    chapter_number: chapter.chapter_number,
+                    expected_content_hash: &chapter.content_hash,
+                    model_used: "model",
+                    completion: TranslationCompletion::MarkIfComplete,
+                },
+                texts: &translation.texts,
+                translated: &translation.translated,
+                translatable: &translation.translatable,
+                has_subtitle: false,
+                cache_write: Some(&translation.cache_write),
+            },
+        )
+        .await
+    }
+
+    async fn row_count(pool: &Pool<Sqlite>, table: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(pool)
+            .await
+            .expect("count rows")
+    }
+
+    #[tokio::test]
+    async fn a_finished_translation_is_cached_and_marks_its_chapter_as_completed() {
+        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
+
+        let stored = store(&pool, &chapter, &translated(&[("本文", "본문")]), || false).await;
+
+        assert_eq!(stored, Ok(Some(true)));
+        assert_eq!(row_count(&pool, "translation_cache").await, 2);
+        assert_eq!(row_count(&pool, "translations").await, 1);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_chapter_with_a_paragraph_that_is_never_sent_is_not_reported_as_completed() {
+        // The substitution rules reduce the paragraph `広告` to nothing. The chapter
+        // store counts a chapter as completed only when every body paragraph has a
+        // translation, so the result must say the same.
+        let (pool, chapter) = pool_with_chapter("<p>広告</p><p>本文</p>").await;
+
+        let stored = store(
+            &pool,
+            &chapter,
+            &translated(&[("広告", ""), ("本文", "본문")]),
+            || false,
+        )
+        .await;
+
+        assert_eq!(stored, Ok(Some(false)));
+        assert_eq!(row_count(&pool, "translation_cache").await, 2);
+        assert_eq!(row_count(&pool, "translations").await, 1);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_stored_once_the_work_was_ended() {
+        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
+
+        let stored = store(&pool, &chapter, &translated(&[("本文", "본문")]), || true).await;
+
+        assert_eq!(stored, Ok(None));
+        assert_eq!(row_count(&pool, "translation_cache").await, 0);
+        assert_eq!(row_count(&pool, "translations").await, 0);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+    }
+
+    #[tokio::test]
+    async fn work_that_is_ended_after_its_cache_write_does_not_mark_the_chapter() {
+        // A cache clear between the two writes: the clear deletes the cache rows that
+        // are committed, and the second write must not follow.
+        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
+        let checks = AtomicU32::new(0);
+        let ended_after_first_write = || checks.fetch_add(1, Ordering::SeqCst) > 0;
+
+        let stored = store(
+            &pool,
+            &chapter,
+            &translated(&[("本文", "본문")]),
+            ended_after_first_write,
+        )
+        .await;
+
+        assert_eq!(stored, Ok(None));
+        assert_eq!(row_count(&pool, "translations").await, 0);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_cache_write_fails_the_translation_and_leaves_the_chapter_unmarked() {
+        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
+        sqlx::query(
+            "CREATE TRIGGER fail_cache_write BEFORE INSERT ON translation_cache
+             BEGIN SELECT RAISE(ABORT, 'forced cache failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create failing trigger");
+
+        let error = store(&pool, &chapter, &translated(&[("本文", "본문")]), || false)
+            .await
+            .expect_err("a translation that cannot be read back is not a success");
+
+        assert!(error.contains("캐시"), "{error}");
+        assert_eq!(row_count(&pool, "translation_cache").await, 0);
+        assert_eq!(row_count(&pool, "translations").await, 0);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_made_again() {
+        let attempts = AtomicU32::new(0);
+        let result = with_write_retries(|| async {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err("database is locked".to_string())
+            } else {
+                Ok("written")
+            }
+        })
+        .await;
+        assert_eq!(result, Ok("written"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_keeps_failing_ends_with_its_error() {
+        let attempts = AtomicU32::new(0);
+        let result: Result<(), String> = with_write_retries(|| async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err("disk full".to_string())
+        })
+        .await;
+        assert_eq!(result, Err("disk full".to_string()));
+        assert_eq!(attempts.load(Ordering::SeqCst), WRITE_ATTEMPTS);
     }
 
     #[test]

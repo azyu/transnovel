@@ -35,6 +35,48 @@ pub(crate) struct PersistedParsedChapter {
     pub(crate) content_hash: String,
 }
 
+/// A chapter as its site returned it. Nothing of it is stored yet.
+pub(crate) struct FetchedChapter {
+    pub(crate) parsed: ParsedUrl,
+    pub(crate) content: ChapterContent,
+    pub(crate) chapter_number: u32,
+    pub(crate) chapter_url: String,
+}
+
+impl FetchedChapter {
+    pub(crate) async fn persist_novel_metadata(&self) -> Result<(), String> {
+        upsert_novel_metadata(
+            &self.parsed.site,
+            &self.parsed.novel_id,
+            self.content.novel_title.as_deref(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) fn as_upsert(&self) -> ChapterUpsert<'_> {
+        ChapterUpsert {
+            site: &self.parsed.site,
+            novel_id: &self.parsed.novel_id,
+            chapter_number: self.chapter_number,
+            chapter_url: &self.chapter_url,
+            title: self.content.title.as_deref(),
+            subtitle: self.content.subtitle.as_deref(),
+            original_content: &self.content.content,
+        }
+    }
+
+    pub(crate) fn into_persisted(self, content_hash: String) -> PersistedParsedChapter {
+        PersistedParsedChapter {
+            parsed: self.parsed,
+            content: self.content,
+            chapter_number: self.chapter_number,
+            content_hash,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChapterListResult {
     pub chapters: Vec<ChapterInfo>,
@@ -83,6 +125,14 @@ pub async fn get_series_info(url: String) -> Result<SeriesInfo, String> {
 pub(crate) async fn fetch_and_persist_chapter(
     url: &str,
 ) -> Result<PersistedParsedChapter, String> {
+    let fetched = fetch_chapter(url).await?;
+    fetched.persist_novel_metadata().await?;
+    let persisted = upsert_chapter(fetched.as_upsert()).await?;
+    Ok(fetched.into_persisted(persisted.content_hash))
+}
+
+/// Fetches the chapter at `url` from its site. Writes nothing.
+pub(crate) async fn fetch_chapter(url: &str) -> Result<FetchedChapter, String> {
     let parsed = ParsedUrl::from_url(url).ok_or("지원하지 않는 URL 형식입니다.")?;
     let parser = get_parser_for_url(url).ok_or("지원하지 않는 사이트입니다.")?;
     let (actual_url, chapter_number) = if has_explicit_chapter_url(&parsed, url) {
@@ -116,30 +166,12 @@ pub(crate) async fn fetch_and_persist_chapter(
         content.chapter_number.unwrap_or(chapter_number)
     };
     content.chapter_number = Some(resolved_chapter_number);
-    upsert_novel_metadata(
-        &actual_parsed.site,
-        &actual_parsed.novel_id,
-        content.novel_title.as_deref(),
-        None,
-        None,
-    )
-    .await?;
-    let persisted = upsert_chapter(ChapterUpsert {
-        site: &actual_parsed.site,
-        novel_id: &actual_parsed.novel_id,
-        chapter_number: resolved_chapter_number,
-        chapter_url: &actual_url,
-        title: content.title.as_deref(),
-        subtitle: content.subtitle.as_deref(),
-        original_content: &content.content,
-    })
-    .await?;
 
-    Ok(PersistedParsedChapter {
+    Ok(FetchedChapter {
         parsed: actual_parsed,
         content,
         chapter_number: resolved_chapter_number,
-        content_hash: persisted.content_hash,
+        chapter_url: actual_url,
     })
 }
 

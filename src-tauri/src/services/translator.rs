@@ -232,6 +232,13 @@ pub(crate) fn build_translation_writes(
     )
 }
 
+/// The translations that the provider returned for one request and that are not in the
+/// translation cache yet.
+pub(crate) struct CacheWrite {
+    pub(crate) context: TranslationCacheContext,
+    pub(crate) pairs: Vec<(String, String)>,
+}
+
 pub struct StreamingTranslationRequest<'a> {
     pub site: &'a str,
     pub novel_id: &'a str,
@@ -644,8 +651,29 @@ impl TranslatorService {
         has_subtitle: bool,
         note: Option<&str>,
     ) -> Result<Vec<String>, String> {
+        let (results, cache_write) = self
+            .translate_paragraphs_without_caching(site, novel_id, paragraphs, has_subtitle, note)
+            .await?;
+        if let Some(cache_write) = cache_write {
+            cache_translations(&cache_write.context, &cache_write.pairs)
+                .await
+                .ok();
+        }
+        Ok(results)
+    }
+
+    /// `translate_paragraphs` without its cache write. The caller writes the returned
+    /// `CacheWrite`, so it can see a failed write and decide when the write is allowed.
+    pub(crate) async fn translate_paragraphs_without_caching(
+        &mut self,
+        site: &str,
+        novel_id: &str,
+        paragraphs: &[String],
+        has_subtitle: bool,
+        note: Option<&str>,
+    ) -> Result<(Vec<String>, Option<CacheWrite>), String> {
         if paragraphs.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         }
 
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
@@ -668,6 +696,7 @@ impl TranslatorService {
         }
 
         let mut results: Vec<String> = cached.into_iter().map(|c| c.unwrap_or_default()).collect();
+        let mut cache_write = None;
 
         if !uncached_paragraphs.is_empty() {
             let translated = match &mut self.client {
@@ -718,10 +747,13 @@ impl TranslatorService {
                 ));
             }
 
-            cache_translations(&cache_context, &pairs).await.ok();
+            cache_write = Some(CacheWrite {
+                context: cache_context,
+                pairs,
+            });
         }
 
-        Ok(results)
+        Ok((results, cache_write))
     }
 
     pub async fn translate_text(

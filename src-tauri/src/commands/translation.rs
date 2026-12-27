@@ -150,7 +150,6 @@ pub async fn translate_paragraphs_streaming(
         // A prefetch may be translating this chapter right now. Its result lands in
         // the cache, so wait for it instead of paying for the same paragraphs twice.
         // A retry of failed paragraphs skips the cache and only waits for its turn.
-        // After a Stop the translator returns at once anyway.
         chapter_claim = claim_chapter(
             &request.site,
             &request.novel_id,
@@ -202,7 +201,8 @@ pub async fn translate_paragraphs_streaming(
 }
 
 /// Translates the chapter at `url` in the background so that opening it later is served
-/// from the cache. Returns `false` without doing anything when the prefetch toggle is off.
+/// from the cache. Returns `true` when the chapter is now stored as a completed chapter.
+/// Returns `false` without doing anything when the prefetch toggle is off.
 #[tauri::command]
 pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
     // Taken first: a Stop while the setting is read must end this prefetch too.
@@ -210,8 +210,7 @@ pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
     if !is_prefetch_enabled().await? {
         return Ok(false);
     }
-    translate_chapter_in_background(&url, requested).await?;
-    Ok(true)
+    translate_chapter_in_background(&url, requested).await
 }
 
 #[cfg(test)]

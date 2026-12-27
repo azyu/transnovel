@@ -64,7 +64,7 @@ pub enum ApiClient {
 
 `background_translation::IN_FLIGHT` (`OnceLock<Mutex<HashSet>>`) is global mutable state beyond the DB pool and the pause and stop flags. It holds the per-chapter claims. It is a static because the interactive command and the background work have no common owner to hold it, and both must see the same set.
 
-`series::STOP_REQUESTS` (`AtomicU64`) counts the Stop requests next to the stop flag. Background work cannot use the flag, which is cleared when the next interactive translation starts; it ends when the count differs from the count at its request. End background provider work through `run_unless_stopped`, so that a Stop reaches it.
+`series::STOP_REQUESTS` (`AtomicU64`) counts the Stop requests next to the stop flag, and the deletions of stored translations. Background work cannot use the flag, which is cleared when the next interactive translation starts; it ends when the count differs from the count at its request. End background provider work through `run_unless_stopped`, so that a Stop reaches it. Make background writes through the `_unless_stopped` functions, which read the count inside the write transaction. A command that deletes stored translations calls `series::end_background_translations()` before it deletes and after.
 
 Do not add another static for this area without the same kind of justification.
 

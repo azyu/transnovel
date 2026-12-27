@@ -2,6 +2,7 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqliteConnection, Connection, Pool, Row, Sqlite, Transaction};
+use std::collections::HashMap;
 
 use crate::db::get_pool;
 
@@ -183,6 +184,79 @@ pub async fn upsert_chapter_with_pool(
     pool: &Pool<Sqlite>,
     input: ChapterUpsert<'_>,
 ) -> Result<PersistedChapter, String> {
+    write_chapter(pool, input, None::<SourceGuard<'_, fn() -> bool>>)
+        .await?
+        .ok_or_else(|| "챕터를 저장하지 못했습니다.".to_string())
+}
+
+/// The `content_hash` column of every stored chapter of a work, by chapter number.
+pub type StoredRevisions = HashMap<u32, Option<String>>;
+
+pub async fn stored_chapter_revisions(
+    site: &str,
+    novel_id: &str,
+) -> Result<StoredRevisions, String> {
+    stored_chapter_revisions_with_pool(get_pool()?, site, novel_id).await
+}
+
+pub async fn stored_chapter_revisions_with_pool(
+    pool: &Pool<Sqlite>,
+    site: &str,
+    novel_id: &str,
+) -> Result<StoredRevisions, String> {
+    let rows = sqlx::query(
+        "SELECT chapters.chapter_number, chapters.content_hash
+         FROM chapters
+         INNER JOIN novels ON novels.id = chapters.novel_id
+         WHERE novels.site = ? AND novels.novel_id = ?",
+    )
+    .bind(site)
+    .bind(novel_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<i64, _>("chapter_number") as u32,
+                row.get::<Option<String>, _>("content_hash"),
+            )
+        })
+        .collect())
+}
+
+/// The conditions under which a source that was fetched in the background is stored.
+pub struct SourceGuard<'a, F> {
+    /// The revisions that were stored when the fetch began.
+    pub before_fetch: &'a StoredRevisions,
+    pub should_stop: F,
+}
+
+/// Stores a chapter source that was fetched while nothing reserved the chapter. Returns
+/// `None`, with nothing written, when `guard.should_stop` is true. Fails, with nothing
+/// written, when the fetch began before the stored revision was written and would
+/// replace it: that revision is the newer one, and its translations must stay.
+pub async fn upsert_chapter_unless_stopped(
+    input: ChapterUpsert<'_>,
+    guard: SourceGuard<'_, impl Fn() -> bool>,
+) -> Result<Option<PersistedChapter>, String> {
+    upsert_chapter_unless_stopped_with_pool(get_pool()?, input, guard).await
+}
+
+pub async fn upsert_chapter_unless_stopped_with_pool(
+    pool: &Pool<Sqlite>,
+    input: ChapterUpsert<'_>,
+    guard: SourceGuard<'_, impl Fn() -> bool>,
+) -> Result<Option<PersistedChapter>, String> {
+    write_chapter(pool, input, Some(guard)).await
+}
+
+async fn write_chapter(
+    pool: &Pool<Sqlite>,
+    input: ChapterUpsert<'_>,
+    guard: Option<SourceGuard<'_, impl Fn() -> bool>>,
+) -> Result<Option<PersistedChapter>, String> {
     let chapter_number = i64::from(input.chapter_number);
     let content_hash = chapter_content_hash(input.title, input.subtitle, input.original_content);
     let mut connection = pool.acquire().await.map_err(|error| error.to_string())?;
@@ -214,6 +288,21 @@ pub async fn upsert_chapter_with_pool(
             });
         existing_hash != content_hash
     });
+    // The transaction holds the write lock of the database from its start, so nothing
+    // is written between these checks and the commit.
+    if let Some(guard) = guard {
+        if (guard.should_stop)() {
+            return Ok(None);
+        }
+        let stored_now = existing
+            .as_ref()
+            .map(|row| row.get::<Option<String>, _>("content_hash"));
+        if content_changed && stored_now.as_ref() != guard.before_fetch.get(&input.chapter_number) {
+            return Err(
+                "원문을 가져오는 동안 저장된 원문이 바뀌어 덮어쓰지 않았습니다.".to_string(),
+            );
+        }
+    }
 
     let result = sqlx::query(
         "INSERT INTO chapters
@@ -309,7 +398,7 @@ pub async fn upsert_chapter_with_pool(
         .commit()
         .await
         .map_err(|error| error.to_string())?;
-    Ok(persisted)
+    Ok(Some(persisted))
 }
 
 pub async fn get_persisted_chapter(
@@ -413,6 +502,25 @@ pub async fn persist_translations_with_pool(
     mode: TranslationWriteMode,
     writes: &[TranslationWrite],
 ) -> Result<(), String> {
+    persist_translations_unless_stopped_with_pool(pool, context, mode, writes, || false)
+        .await
+        .map(|_| ())
+}
+
+/// Like `persist_translations`, but writes nothing and returns `None` when `should_stop`
+/// is true at the commit. Otherwise returns whether the chapter is now marked as
+/// completed.
+///
+/// `should_stop` is read while this transaction holds the write lock of the database.
+/// A deletion that raises the stop signal before it deletes is therefore either seen
+/// here, or it deletes what this transaction wrote.
+pub async fn persist_translations_unless_stopped_with_pool(
+    pool: &Pool<Sqlite>,
+    context: TranslationPersistenceContext<'_>,
+    mode: TranslationWriteMode,
+    writes: &[TranslationWrite],
+    should_stop: impl Fn() -> bool,
+) -> Result<Option<bool>, String> {
     let mut connection = pool.acquire().await.map_err(|error| error.to_string())?;
     let mut transaction = begin_write_transaction(&mut connection).await?;
     let chapter = sqlx::query(
@@ -513,6 +621,7 @@ pub async fn persist_translations_with_pool(
         .map_err(|error| error.to_string())?;
     }
 
+    let mut completed = false;
     match context.completion {
         TranslationCompletion::Clear => {
             delete_completion_marker(&mut transaction, context).await?;
@@ -554,16 +663,21 @@ pub async fn persist_translations_with_pool(
                 .execute(&mut *transaction)
                 .await
                 .map_err(|error| error.to_string())?;
+                completed = true;
             } else {
                 delete_completion_marker(&mut transaction, context).await?;
             }
         }
     }
 
+    if should_stop() {
+        return Ok(None);
+    }
     transaction
         .commit()
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(Some(completed))
 }
 
 async fn delete_completion_marker(
@@ -1226,5 +1340,248 @@ mod tests {
         drop(competing_connection);
         pool.close().await;
         let _ = std::fs::remove_file(database_path);
+    }
+
+    /// The chapter of `insert_chapter`, complete: one translation and its marker.
+    async fn insert_completed_chapter(pool: &Pool<Sqlite>) -> PersistedChapter {
+        let chapter = insert_chapter(pool).await;
+        persist_translations_with_pool(
+            pool,
+            TranslationPersistenceContext {
+                completion: TranslationCompletion::MarkIfComplete,
+                ..translation_context(&chapter, "model")
+            },
+            TranslationWriteMode::Full { body_length: 1 },
+            &[TranslationWrite::success(0, "본문", "번역")],
+        )
+        .await
+        .expect("persist the translation of the stored revision");
+        chapter
+    }
+
+    fn fetched_source(original_content: &str) -> ChapterUpsert<'_> {
+        ChapterUpsert {
+            site: "syosetu",
+            novel_id: "n1234",
+            chapter_number: 1,
+            chapter_url: "https://example.invalid/1",
+            title: Some("제목"),
+            subtitle: None,
+            original_content,
+        }
+    }
+
+    async fn completion_marker_count(pool: &Pool<Sqlite>) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM completed_chapters")
+            .fetch_one(pool)
+            .await
+            .expect("count completion markers")
+    }
+
+    async fn stored_chapter(pool: &Pool<Sqlite>) -> PersistedChapter {
+        get_persisted_chapter_with_pool(pool, "syosetu", "n1234", 1)
+            .await
+            .expect("read chapter")
+            .expect("chapter exists")
+    }
+
+    #[tokio::test]
+    async fn a_stopped_writer_does_not_store_the_source_that_it_fetched() {
+        let pool = setup_test_pool().await;
+        let stored = insert_completed_chapter(&pool).await;
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "syosetu", "n1234")
+            .await
+            .expect("read stored revisions");
+
+        let written = upsert_chapter_unless_stopped_with_pool(
+            &pool,
+            fetched_source("<p>다른 본문</p>"),
+            SourceGuard {
+                before_fetch: &before_fetch,
+                should_stop: || true,
+            },
+        )
+        .await
+        .expect("a stopped write is not an error");
+
+        assert!(written.is_none());
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.content_hash, stored.content_hash);
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(completion_marker_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_source_fetched_before_a_newer_revision_was_stored_does_not_replace_it() {
+        let pool = setup_test_pool().await;
+        insert_novel(&pool, "syosetu", "n1234").await;
+        // The fetch began when the chapter was not stored yet.
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "syosetu", "n1234")
+            .await
+            .expect("read stored revisions");
+        // While the fetch ran, the reader opened the chapter and translated it.
+        let newer = upsert_chapter_with_pool(&pool, fetched_source("<p>본문</p>"))
+            .await
+            .expect("store the newer revision");
+        persist_translations_with_pool(
+            &pool,
+            TranslationPersistenceContext {
+                completion: TranslationCompletion::MarkIfComplete,
+                ..translation_context(&newer, "model")
+            },
+            TranslationWriteMode::Full { body_length: 1 },
+            &[TranslationWrite::success(0, "본문", "번역")],
+        )
+        .await
+        .expect("persist the translation of the newer revision");
+
+        let error = upsert_chapter_unless_stopped_with_pool(
+            &pool,
+            fetched_source("<p>오래된 본문</p>"),
+            SourceGuard {
+                before_fetch: &before_fetch,
+                should_stop: || false,
+            },
+        )
+        .await
+        .expect_err("the older source must not replace the newer revision");
+
+        assert!(error.contains("덮어쓰지"), "{error}");
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.content_hash, newer.content_hash);
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(completion_marker_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_fetched_source_replaces_the_revision_that_was_stored_when_its_fetch_began() {
+        let pool = setup_test_pool().await;
+        let stored = insert_completed_chapter(&pool).await;
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "syosetu", "n1234")
+            .await
+            .expect("read stored revisions");
+
+        let written = upsert_chapter_unless_stopped_with_pool(
+            &pool,
+            fetched_source("<p>고친 본문</p>"),
+            SourceGuard {
+                before_fetch: &before_fetch,
+                should_stop: || false,
+            },
+        )
+        .await
+        .expect("store the changed source")
+        .expect("the write was not stopped");
+
+        assert_ne!(written.content_hash, stored.content_hash);
+        // The same invalidation as an interactive reload of a changed chapter.
+        assert!(stored_chapter(&pool).await.translations.is_empty());
+        assert_eq!(completion_marker_count(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_fetched_source_equal_to_the_stored_one_keeps_its_translations() {
+        let pool = setup_test_pool().await;
+        insert_novel(&pool, "syosetu", "n1234").await;
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "syosetu", "n1234")
+            .await
+            .expect("read stored revisions");
+        // Stored while the fetch ran, with the same content that the fetch returns.
+        let stored = insert_completed_chapter_without_novel(&pool).await;
+
+        let written = upsert_chapter_unless_stopped_with_pool(
+            &pool,
+            fetched_source("<p>본문</p>"),
+            SourceGuard {
+                before_fetch: &before_fetch,
+                should_stop: || false,
+            },
+        )
+        .await
+        .expect("an equal source is accepted")
+        .expect("the write was not stopped");
+
+        assert_eq!(written.content_hash, stored.content_hash);
+        assert_eq!(stored_chapter(&pool).await.translations.len(), 1);
+        assert_eq!(completion_marker_count(&pool).await, 1);
+    }
+
+    async fn insert_completed_chapter_without_novel(pool: &Pool<Sqlite>) -> PersistedChapter {
+        let chapter = upsert_chapter_with_pool(pool, fetched_source("<p>본문</p>"))
+            .await
+            .expect("insert chapter");
+        persist_translations_with_pool(
+            pool,
+            TranslationPersistenceContext {
+                completion: TranslationCompletion::MarkIfComplete,
+                ..translation_context(&chapter, "model")
+            },
+            TranslationWriteMode::Full { body_length: 1 },
+            &[TranslationWrite::success(0, "본문", "번역")],
+        )
+        .await
+        .expect("persist translation");
+        chapter
+    }
+
+    #[tokio::test]
+    async fn translations_are_not_persisted_once_the_writer_was_stopped() {
+        let pool = setup_test_pool().await;
+        let chapter = insert_chapter(&pool).await;
+
+        let written = persist_translations_unless_stopped_with_pool(
+            &pool,
+            TranslationPersistenceContext {
+                completion: TranslationCompletion::MarkIfComplete,
+                ..translation_context(&chapter, "model")
+            },
+            TranslationWriteMode::Full { body_length: 1 },
+            &[TranslationWrite::success(0, "본문", "번역")],
+            || true,
+        )
+        .await
+        .expect("a stopped write is not an error");
+
+        assert!(written.is_none());
+        assert!(stored_chapter(&pool).await.translations.is_empty());
+        assert_eq!(completion_marker_count(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn persistence_reports_whether_it_marked_the_chapter_as_completed() {
+        let pool = setup_test_pool().await;
+        let chapter = insert_chapter_with_content(&pool, "<p>광고</p><p>본문</p>").await;
+        let context = TranslationPersistenceContext {
+            completion: TranslationCompletion::MarkIfComplete,
+            ..translation_context(&chapter, "model")
+        };
+
+        // One body paragraph has no translation: stored, but not completed.
+        let incomplete = persist_translations_unless_stopped_with_pool(
+            &pool,
+            context,
+            TranslationWriteMode::Full { body_length: 2 },
+            &[
+                TranslationWrite::failed(0, "광고"),
+                TranslationWrite::success(1, "본문", "번역"),
+            ],
+            || false,
+        )
+        .await
+        .expect("persist incomplete chapter");
+        assert_eq!(incomplete, Some(false));
+        assert_eq!(completion_marker_count(&pool).await, 0);
+
+        let complete = persist_translations_unless_stopped_with_pool(
+            &pool,
+            context,
+            TranslationWriteMode::Retry,
+            &[TranslationWrite::success(0, "광고", "광고 번역")],
+            || false,
+        )
+        .await
+        .expect("persist the missing paragraph");
+        assert_eq!(complete, Some(true));
+        assert_eq!(completion_marker_count(&pool).await, 1);
     }
 }
