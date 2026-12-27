@@ -618,6 +618,28 @@ describe('next chapter prefetch', () => {
     expect(prefetchCalls()).toHaveLength(0);
   });
 
+  it('sends a paragraph again that a retry reported as failed, and finishes the chapter then', async () => {
+    // The backend reports a paragraph that it did not send, because a substitution rule
+    // removed its text, in the same way.
+    await startRetry();
+    await emit('translation-failed-paragraphs', { failed_indices: [1], total: 2 });
+    await complete(false);
+    expect(useTranslationStore.getState().failedParagraphIndices).toEqual([1]);
+
+    await act(async () => {
+      await retryFailedParagraphs?.();
+    });
+
+    expect(translateCalls()).toEqual([
+      [
+        'translate_paragraphs_streaming',
+        expect.objectContaining({ request: expect.objectContaining({ originalIndices: [1] }) }),
+      ],
+    ]);
+    await complete(true);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+  });
+
   it('does not prefetch after a stopped retry', async () => {
     await startRetry();
 

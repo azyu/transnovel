@@ -178,16 +178,31 @@ fn cached_translation_chunks(
         .collect()
 }
 
-/// The paragraphs that a retry sends, with their indices in the chapter. A paragraph
-/// that the substitution rules reduce to nothing is not sent: an answer to it would be
-/// stored as the translation of a text that has none.
-fn retry_requests(indices: Vec<usize>, preprocessed: &[String]) -> (Vec<usize>, Vec<String>) {
-    indices
+/// The paragraphs that a retry sends, with their indices in the chapter, and the indices
+/// of the body paragraphs that it leaves out. A paragraph that the substitution rules
+/// reduce to nothing is not sent: an answer to it would be stored as the translation of
+/// a text that has none. A body paragraph is reported as failed, so that the reader can
+/// retry it again. A title or a subtitle is not: a chapter is complete without them.
+fn retry_requests(
+    indices: Vec<usize>,
+    preprocessed: &[String],
+    has_subtitle: bool,
+) -> (Vec<usize>, Vec<String>, Vec<usize>) {
+    let body_offset = if has_subtitle { 2 } else { 1 };
+    let (sent, left_out): (Vec<_>, Vec<_>) = indices
         .into_iter()
         .zip(preprocessed)
-        .filter(|(_, paragraph)| !paragraph.trim().is_empty())
+        .partition(|(_, paragraph)| !paragraph.trim().is_empty());
+    let (indices, paragraphs) = sent
+        .into_iter()
         .map(|(index, paragraph)| (index, paragraph.clone()))
-        .unzip()
+        .unzip();
+    let left_out = left_out
+        .into_iter()
+        .map(|(index, _)| index)
+        .filter(|index| *index >= body_offset)
+        .collect();
+    (indices, paragraphs, left_out)
 }
 
 pub(crate) fn build_translation_writes(
@@ -861,7 +876,7 @@ impl TranslatorService {
 
         let persistence_indices = original_indices.clone();
         // If original_indices provided (retry mode), skip cache and use provided indices
-        let (uncached_indices, uncached_paragraphs, mut results) =
+        let (uncached_indices, uncached_paragraphs, mut results, left_out) =
             if let Some(indices) = original_indices {
                 if indices.len() != preprocessed.len() {
                     return Err("재시도 문단과 원본 색인의 개수가 일치하지 않습니다.".to_string());
@@ -875,9 +890,10 @@ impl TranslatorService {
                 {
                     return Err("재시도 원본 색인이 유효하지 않습니다.".to_string());
                 }
-                let (indices, uncached) = retry_requests(indices, &preprocessed);
+                let (indices, uncached, left_out) =
+                    retry_requests(indices, &preprocessed, has_subtitle);
                 let results = vec![String::new(); result_len];
-                (indices, uncached, results)
+                (indices, uncached, results, left_out)
             } else {
                 // Normal mode: check cache
                 let cached = read_cached_translations(&cache_context, &preprocessed).await?;
@@ -911,7 +927,7 @@ impl TranslatorService {
                     let _ = events.emit("translation-chunk", chunk);
                 }
 
-                (uncached_indices, uncached_paragraphs, results)
+                (uncached_indices, uncached_paragraphs, results, Vec::new())
             };
 
         if !uncached_paragraphs.is_empty() {
@@ -926,7 +942,7 @@ impl TranslatorService {
                 FALLBACK_CHUNK_SIZE
             };
             let chunk_count = uncached_paragraphs.len().div_ceil(chunk_size);
-            let mut failed_indices: Vec<usize> = Vec::new();
+            let mut failed_indices: Vec<usize> = left_out;
             let mut stopped = false;
             let mut total_usage = TokenUsage::default();
 
@@ -1299,6 +1315,16 @@ impl TranslatorService {
             );
         } else {
             let stopped = gate.stopped();
+            // A retry that sends nothing, because the rules removed all of its paragraphs.
+            if !left_out.is_empty() {
+                let _ = events.emit(
+                    "translation-failed-paragraphs",
+                    serde_json::json!({
+                        "failed_indices": left_out,
+                        "total": paragraphs.len()
+                    }),
+                );
+            }
             let model_used = self.provider_identity().1.to_string();
             persist_streaming_results(StreamingPersistenceContext {
                 site,
@@ -1311,7 +1337,7 @@ impl TranslatorService {
                 original_indices: persistence_indices.as_deref(),
                 translatable: &translatable,
                 model_used: &model_used,
-                completion: if stopped {
+                completion: if stopped || !left_out.is_empty() {
                     TranslationCompletion::Clear
                 } else {
                     TranslationCompletion::MarkIfComplete
@@ -1322,7 +1348,7 @@ impl TranslatorService {
                 "translation-complete",
                 completion_payload(
                     paragraphs.len(),
-                    0,
+                    left_out.len(),
                     &TokenUsage::default(),
                     // Also a Stop that arrived while the result was saved.
                     stopped || gate.stopped(),
@@ -2101,13 +2127,52 @@ mod tests {
     fn a_retry_does_not_send_a_paragraph_that_the_rules_reduce_to_nothing() {
         // The retried paragraphs after the substitution rules, with their indices in the
         // chapter. A rule that was added since the first run removes the second one.
-        let (indices, paragraphs) = retry_requests(
-            vec![4, 1, 7],
+        let (indices, paragraphs, left_out) = retry_requests(
+            vec![4, 9, 7],
             &["本文".to_string(), " ".to_string(), "続き".to_string()],
+            false,
         );
 
         assert_eq!(indices, vec![4, 7]);
         assert_eq!(paragraphs, vec!["本文".to_string(), "続き".to_string()]);
+        // It is reported as not translated, so that the reader can retry it again.
+        assert_eq!(left_out, vec![9]);
+    }
+
+    #[test]
+    fn a_retry_reports_every_paragraph_when_the_rules_leave_nothing_to_send() {
+        let (indices, paragraphs, left_out) =
+            retry_requests(vec![3, 5], &[String::new(), "\u{3000}".to_string()], true);
+
+        assert!(indices.is_empty());
+        assert!(paragraphs.is_empty());
+        assert_eq!(left_out, vec![3, 5]);
+    }
+
+    #[test]
+    fn a_retry_without_a_removed_paragraph_reports_none() {
+        let (indices, paragraphs, left_out) =
+            retry_requests(vec![2, 6], &["本文".to_string(), "続き".to_string()], true);
+
+        assert_eq!(indices, vec![2, 6]);
+        assert_eq!(paragraphs, vec!["本文".to_string(), "続き".to_string()]);
+        assert!(left_out.is_empty());
+    }
+
+    #[test]
+    fn a_retry_does_not_report_a_title_or_a_subtitle_that_the_rules_remove() {
+        // The first run does not report them either, and they have no body row: a
+        // chapter is complete without them.
+        let removed = [String::new(), String::new(), "本文".to_string()];
+
+        let (indices, _, left_out) = retry_requests(vec![0, 1, 5], &removed, true);
+        assert_eq!(indices, vec![5]);
+        assert!(left_out.is_empty());
+
+        // Without a subtitle, index 1 is the first body paragraph.
+        let (indices, _, left_out) = retry_requests(vec![0, 1, 5], &removed, false);
+        assert_eq!(indices, vec![5]);
+        assert_eq!(left_out, vec![1]);
     }
 
     #[test]
