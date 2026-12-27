@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProviderModal } from './ProviderModal';
 import { messages } from '../../../i18n';
 import { useUIStore } from '../../../stores/uiStore';
+import { resumeAfterResetAll, suspendForResetAll } from '../../../utils/resetAllGate';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -366,5 +367,87 @@ describe('ProviderModal', () => {
     expect(invokeMock).toHaveBeenCalledWith('start_openai_oauth', { providerId: 'provider-oauth' });
     expect(JSON.stringify(consoleError.mock.calls.map((call) => call.map(String)))).not.toContain('fake-endpoint-echo-154');
     consoleError.mockRestore();
+  });
+
+  it('does not save the provider or start a sign-in while a reset runs', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'check_openai_oauth_status') return { authenticated: false, email: null };
+      if (command === 'get_settings') return [];
+      return undefined;
+    });
+    await act(async () => {
+      root.render(
+        <ProviderModal
+          isOpen
+          onClose={() => {}}
+          onSave={() => {}}
+          editingProvider={{ id: 'provider-oauth', type: 'openai-oauth', name: 'ChatGPT', apiKey: '', baseUrl: '' }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await suspendForResetAll();
+    const loginButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('로그인'),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      loginButton?.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    resumeAfterResetAll();
+
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('set_setting');
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('start_openai_oauth');
+    expect(container.textContent).toContain(messages.settings.advanced.resetAllRunning);
+  });
+
+  it('does not start the sign-in when a reset begins while the provider is being saved', async () => {
+    let finishProviderSave!: () => void;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'check_openai_oauth_status') return { authenticated: false, email: null };
+      if (command === 'get_settings') return [];
+      if (command === 'set_setting') {
+        await new Promise<void>((resolve) => {
+          finishProviderSave = resolve;
+        });
+      }
+      return undefined;
+    });
+    await act(async () => {
+      root.render(
+        <ProviderModal
+          isOpen
+          onClose={() => {}}
+          onSave={() => {}}
+          editingProvider={{ id: 'provider-oauth', type: 'openai-oauth', name: 'ChatGPT', apiKey: '', baseUrl: '' }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const loginButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('로그인'),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      loginButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(invokeMock.mock.calls.map(([command]) => command)).toContain('set_setting');
+
+    const suspended = suspendForResetAll();
+    await act(async () => {
+      finishProviderSave();
+      await suspended;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    resumeAfterResetAll();
+
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('start_openai_oauth');
+    expect(container.textContent).toContain(messages.settings.advanced.resetAllRunning);
   });
 });

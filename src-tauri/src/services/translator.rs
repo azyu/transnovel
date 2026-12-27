@@ -15,6 +15,7 @@ pub struct TokenUsage {
 }
 
 type TranslateAttemptResult = (Vec<String>, Option<TokenUsage>);
+use crate::db::get_pool;
 use crate::models::translation::TranslationResult;
 use crate::services::cache::{
     cache_translations, get_cached_translations, normalize_source, translation_context_fingerprint,
@@ -32,6 +33,7 @@ use crate::services::gemini::GeminiClient;
 use crate::services::openai_compatible::OpenAICompatibleClient;
 use crate::services::paragraph::{decode_paragraph_id, encode_paragraph_id, TranslationChunk};
 use crate::services::substitution::SubstitutionService;
+use crate::services::work_lease::{begin_work, WorkLease};
 
 pub struct StreamingCacheWriter {
     cache_context: TranslationCacheContext,
@@ -446,6 +448,8 @@ pub struct TranslatorService {
     substitutions: String,
     substitution: SubstitutionService,
     use_streaming: bool,
+    /// Makes Reset All report busy while this translation can still write to the database.
+    _work: WorkLease,
 }
 
 struct TranslationChunkAttemptContext<'a, R: tauri::Runtime> {
@@ -498,6 +502,7 @@ struct CharacterDictionaryResponse {
 
 impl TranslatorService {
     pub async fn new() -> Result<Self, String> {
+        let work = begin_work(get_pool()?).await?;
         let settings = Self::load_settings().await?;
 
         let provider_identity = [
@@ -558,6 +563,7 @@ impl TranslatorService {
             substitutions: settings.substitutions.clone(),
             substitution: SubstitutionService::from_config(&settings.substitutions),
             use_streaming: settings.use_streaming,
+            _work: work,
         })
     }
     async fn load_settings() -> Result<TranslatorSettings, String> {
@@ -2327,6 +2333,7 @@ mod tests {
                 substitutions: String::new(),
                 substitution: SubstitutionService::from_config(""),
                 use_streaming: false,
+                _work: WorkLease::none(),
             };
 
             let error = service

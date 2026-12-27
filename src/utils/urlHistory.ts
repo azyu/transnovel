@@ -1,3 +1,5 @@
+import { isResetAllRunning } from './resetAllGate';
+
 const MAX_HISTORY = 5;
 
 export interface UrlHistoryItem {
@@ -23,6 +25,8 @@ export const getUrlHistory = (key: string): UrlHistoryItem[] => {
 };
 
 export const saveUrlHistory = (key: string, url: string, meta?: { novelTitle?: string; chapterNumber?: number; title?: string }) => {
+  // Reset All clears the history; a screen that re-renders before the reload must not add it back.
+  if (isResetAllRunning()) return;
   const history = getUrlHistory(key).filter(item => item.url !== url);
   history.unshift({ url, ...meta });
   localStorage.setItem(key, JSON.stringify(history.slice(0, MAX_HISTORY)));

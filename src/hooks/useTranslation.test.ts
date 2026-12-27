@@ -7,6 +7,7 @@ import { useSeriesStore } from '../stores/seriesStore';
 import { useTranslationStore } from '../stores/translationStore';
 import { useUpdateStore } from '../stores/updateStore';
 import type { TranslationProgress } from '../types';
+import { resumeAfterResetAll, suspendForResetAll } from '../utils/resetAllGate';
 import {
   applyTranslationChunkToReviewContent,
   buildCharacterDictionaryReviewTexts,
@@ -62,6 +63,7 @@ type ParseAndTranslate = (url: string) => Promise<void>;
 type RetryFailedParagraphs = () => Promise<void>;
 
 let parseAndTranslate: ParseAndTranslate | null = null;
+let dictionary: Pick<ReturnType<typeof useTranslation>, 'getCharacterDictionary' | 'saveCharacterDictionary'> | null = null;
 let retryFailedParagraphs: RetryFailedParagraphs | null = null;
 let batchProgressWhenInteractive: TranslationProgress | null | 'not-observed';
 let unsubscribeTranslationState: (() => void) | null = null;
@@ -70,12 +72,15 @@ function TranslationHarness() {
   const {
     parseAndTranslate: runParseAndTranslate,
     retryFailedParagraphs: runRetryFailedParagraphs,
+    getCharacterDictionary,
+    saveCharacterDictionary,
   } = useTranslation();
 
   useEffect(() => {
     parseAndTranslate = runParseAndTranslate;
     retryFailedParagraphs = runRetryFailedParagraphs;
-  }, [runParseAndTranslate, runRetryFailedParagraphs]);
+    dictionary = { getCharacterDictionary, saveCharacterDictionary };
+  }, [runParseAndTranslate, runRetryFailedParagraphs, getCharacterDictionary, saveCharacterDictionary]);
 
   return null;
 }
@@ -116,6 +121,127 @@ describe('useTranslation interactive flow', () => {
     });
     container.remove();
     vi.clearAllMocks();
+  });
+
+  it('saves a dictionary when no reset runs', async () => {
+    await act(async () => {
+      root.render(createElement(TranslationHarness));
+    });
+
+    await dictionary!.saveCharacterDictionary('syosetu', 'n1234', []);
+
+    expect(invokeMock.mock.calls.map(([command]) => command)).toContain('save_novel_character_dictionary');
+  });
+
+  it('refuses a review save whose dictionary read finished after a reset started', async () => {
+    const defaultInvoke = invokeMock.getMockImplementation()!;
+    let finishRead!: () => void;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_novel_character_dictionary') {
+        await new Promise<void>((resolve) => {
+          finishRead = resolve;
+        });
+        return [] as never;
+      }
+      return defaultInvoke(command);
+    });
+    await act(async () => {
+      root.render(createElement(TranslationHarness));
+    });
+
+    // TranslationView reads the stored entries before a review save.
+    const reviewSave = (async () => {
+      const stored = await dictionary!.getCharacterDictionary('syosetu', 'n1234');
+      await dictionary!.saveCharacterDictionary('syosetu', 'n1234', stored);
+    })();
+    await Promise.resolve();
+    await suspendForResetAll();
+    finishRead();
+    await expect(reviewSave).rejects.toThrow();
+    resumeAfterResetAll();
+    invokeMock.mockImplementation(defaultInvoke);
+
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('save_novel_character_dictionary');
+  });
+
+  it('waits for a dictionary save that was already sent before the reset deletes data', async () => {
+    const defaultInvoke = invokeMock.getMockImplementation()!;
+    let finishSave!: () => void;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'save_novel_character_dictionary') {
+        await new Promise<void>((resolve) => {
+          finishSave = resolve;
+        });
+        return { cleared_cache: true } as never;
+      }
+      return defaultInvoke(command);
+    });
+    await act(async () => {
+      root.render(createElement(TranslationHarness));
+    });
+
+    const save = dictionary!.saveCharacterDictionary('syosetu', 'n1234', []);
+    let drained = false;
+    const suspended = suspendForResetAll().then(() => {
+      drained = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(drained).toBe(false);
+
+    finishSave();
+    await save;
+    await suspended;
+    expect(drained).toBe(true);
+    resumeAfterResetAll();
+    invokeMock.mockImplementation(defaultInvoke);
+  });
+
+  it('does not fetch a chapter while a reset runs', async () => {
+    await act(async () => {
+      root.render(createElement(TranslationHarness));
+    });
+    await suspendForResetAll();
+
+    await act(async () => {
+      await parseAndTranslate?.('https://example.com/2');
+    });
+    resumeAfterResetAll();
+
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('parse_chapter');
+  });
+
+  it('skips the chapter-list follow-up when a reset starts during the chapter fetch', async () => {
+    const defaultInvoke = invokeMock.getMockImplementation()!;
+    let finishParse!: () => void;
+    invokeMock.mockImplementation(async (command: string) => {
+      const result = await defaultInvoke(command);
+      if (command === 'parse_chapter') {
+        await new Promise<void>((resolve) => {
+          finishParse = resolve;
+        });
+      }
+      return result;
+    });
+    await act(async () => {
+      root.render(createElement(TranslationHarness));
+    });
+
+    let parsing!: Promise<void>;
+    await act(async () => {
+      parsing = parseAndTranslate!('https://example.com/2');
+      await Promise.resolve();
+    });
+    const suspended = suspendForResetAll();
+    await act(async () => {
+      finishParse();
+      await parsing;
+      await suspended;
+    });
+    resumeAfterResetAll();
+    invokeMock.mockImplementation(defaultInvoke);
+
+    expect(invokeMock.mock.calls.map(([command]) => command)).toContain('parse_chapter');
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain('get_chapter_list');
   });
 
   it('clears completed batch state before interactive translation becomes active', async () => {

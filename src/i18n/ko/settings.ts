@@ -126,15 +126,21 @@ export const settingsMessages = {
     clearNovelCacheFailed: (target: string, count: number, detail: string) =>
       `${target} (삭제 요청 전 번역 캐시 ${count}개)\n\n캐시 삭제 실패: ${detail}`,
     confirmResetAll:
-      '정말로 모든 데이터를 초기화하시겠습니까?\n\n다음 항목이 삭제됩니다:\n- 번역 캐시\n- 작품별 고유명사 사전\n- 모든 설정\n- API 키\n\n이 작업은 되돌릴 수 없습니다.',
+      '정말로 모든 데이터를 초기화하시겠습니까?\n\n다음 항목이 삭제됩니다:\n- 작품, 회차, 저장된 번역\n- 번역 캐시와 회차 번역 완료 기록\n- 작품별 고유명사 사전\n- 관심작품과 본 화 기록\n- API 로그\n- 모든 설정, AI 제공자, API 키\n- 운영체제 보안 저장소의 ChatGPT 로그인 정보\n- 최근 입력한 URL 기록\n\n내보낸 파일, config.yaml, 앱 로그 파일은 삭제되지 않습니다. config.yaml이 있으면 그 파일의 AI 제공자, 모델, API 키는 초기화 후에도 계속 적용됩니다.\n이 작업은 되돌릴 수 없습니다.',
     confirmResetAllTitle: '전체 초기화',
     confirmResetAllFinal:
-      '다시 한번 확인합니다. 모든 데이터가 삭제됩니다. 계속하시겠습니까?',
+      '다시 한번 확인합니다. 이전 단계에 나열된 모든 데이터가 삭제됩니다. 계속하시겠습니까?',
     confirmResetAllFinalTitle: '최종 확인',
-    resetAllSuccess: '초기화가 완료되었습니다. 앱을 다시 시작해주세요.',
+    resetAllSuccess: '초기화가 완료되었습니다. 앱을 다시 불러옵니다.',
+    resetAllSuccessHistoryKept:
+      '초기화가 완료되었지만 최근 입력한 URL 기록은 삭제하지 못했습니다. 앱을 다시 불러옵니다.',
     resetAllSuccessTitle: '완료',
-    resetAllFailed: (detail: string) => `초기화 실패: ${detail}`,
+    resetAllFailed: (detail: string) =>
+      `초기화 실패: ${detail}\n\n나열된 데이터는 삭제되지 않았습니다. ChatGPT 로그인 정보는 이미 삭제되었을 수 있으므로 다시 로그인해야 할 수 있습니다. 초기화를 다시 시도해주세요.`,
     resetAllFailedTitle: '오류',
+    resetAllBusy:
+      '번역, 챕터 불러오기 또는 관심작품 추가가 진행 중이어서 초기화를 시작하지 않았습니다. 아무것도 삭제되지 않았습니다. 작업이 끝난 뒤 다시 시도해주세요.',
+    resetAllRunning: '전체 초기화가 진행 중입니다. 초기화가 끝난 뒤 다시 시도해주세요.',
     title: '고급 설정',
     description: '캐시 및 데이터 관리',
     cache: {
@@ -160,7 +166,7 @@ export const settingsMessages = {
       title: '위험 구역',
       resetAllTitle: '전체 초기화',
       resetAllDescription:
-        '모든 설정, API 키, 번역 캐시, 작품별 고유명사 사전을 삭제하고 앱을 초기 상태로 되돌립니다. 이 작업은 되돌릴 수 없습니다.',
+        '작품, 번역, 캐시, 사전, 관심작품, API 로그, 설정, API 키, ChatGPT 로그인 정보를 삭제하고 앱을 초기 상태로 되돌립니다. config.yaml이 있으면 그 파일의 AI 제공자, 모델, API 키는 계속 적용됩니다. 이 작업은 되돌릴 수 없습니다.',
       resetAction: '초기화',
     },
   },

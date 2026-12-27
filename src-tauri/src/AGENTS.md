@@ -68,6 +68,8 @@ pub enum ApiClient {
 - Load migrations through `include_str!()` in `db/mod.rs`.
 - Guard additive SQLite schema changes with an idempotency check such as `pragma_table_info(...)`.
 - Keep the current manual migration pattern instead of introducing a second migration system.
+- Add every new table to `RESET_STATEMENTS` in `commands/settings.rs`. Reset All deletes the OAuth credentials first, then empties those tables in one `BEGIN IMMEDIATE` transaction. The reset tests seed every table of the migrated schema, so a missing table fails them.
+- Take a `work_lease::begin_work` lease before network work that then writes app data: `TranslatorService::new`, chapter fetches and watchlist add do. Each lease has a `settings` row. For file-backed databases the lease also holds a shared lock on `<database>.work-lock`. Startup and Reset All remove stale rows only under an exclusive lock, so another app instance cannot erase active leases. Reset All returns `Busy` while a lease exists and checks again inside its data transaction. Detached API log writes have no lease; the reset's `api_logs_reset_at_ms` fence drops logs of requests that started before it. `read_settings_rows` leaves out lease rows and the fence, so a reset database still reads the default settings. Settings IPC exposes the reset time as `reset_revision`. Pass it back as `resetRevision` on saves. The write transaction rejects a snapshot that predates a reset in another instance.
 
 ## Parser Rules
 

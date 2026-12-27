@@ -7,9 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::commands::settings::{
-    get_settings, set_setting, set_setting_with_pool, upsert_setting, Setting,
-};
+use crate::commands::settings::{get_settings, upsert_setting, Setting};
 use crate::db::get_pool;
 use crate::services::credential_store::{
     delete_chunked, read_chunked, write_chunked, CredentialStore, CredentialStoreError,
@@ -459,6 +457,27 @@ pub async fn fetch_userinfo_email(access_token: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Caches the identity shown for a signed-in provider. A status check reads the token before it
+/// fetches the identity; a sign-out or reset in between leaves no expiry row or a deletion marker,
+/// and the late identity is not written.
+pub(crate) async fn cache_identity_with(
+    pool: &Pool<Sqlite>,
+    provider_id: &str,
+    identity: &str,
+) -> Result<(), String> {
+    let mut tx = begin_write(pool).await?;
+    let signed_in = select_setting(&mut tx, &settings_key_expires(provider_id))
+        .await?
+        .is_some()
+        && select_setting(&mut tx, &settings_key_deleting(provider_id))
+            .await?
+            .is_none();
+    if signed_in {
+        upsert_setting(&mut *tx, &settings_key_email(provider_id), identity).await?;
+    }
+    commit(tx).await
+}
+
 /// Get the stored email for a provider, fetching from userinfo if not cached.
 pub async fn get_or_fetch_email(
     provider_id: &str,
@@ -470,21 +489,21 @@ pub async fn get_or_fetch_email(
             return Ok(Some(email));
         }
         // Clear bad cached value
-        let _ = set_setting(settings_key_email(provider_id), String::new()).await;
+        let _ = cache_identity_with(get_pool()?, provider_id, "").await;
     }
     // Try decoding the access_token itself as JWT for concrete user identity
     if let Some(identity) = extract_identity_from_jwt(access_token) {
-        let _ = set_setting(settings_key_email(provider_id), identity.clone()).await;
+        let _ = cache_identity_with(get_pool()?, provider_id, &identity).await;
         return Ok(Some(identity));
     }
     // Fetch from userinfo endpoint and cache
     if let Some(identity) = fetch_userinfo_email(access_token).await {
-        let _ = set_setting(settings_key_email(provider_id), identity.clone()).await;
+        let _ = cache_identity_with(get_pool()?, provider_id, &identity).await;
         return Ok(Some(identity));
     }
     // Last resort: show the login provider instead of an opaque subject id.
     if let Some(identity) = extract_friendly_label_from_jwt(access_token) {
-        let _ = set_setting(settings_key_email(provider_id), identity.clone()).await;
+        let _ = cache_identity_with(get_pool()?, provider_id, &identity).await;
         return Ok(Some(identity));
     }
     eprintln!("[openai_oauth] identity fetch failed for provider {}", provider_id);
@@ -520,6 +539,7 @@ impl From<&OAuthTokens> for StoredCredentials {
 const NO_REFRESH_TOKEN: &str = "리프레시 토큰이 없습니다. 다시 로그인해주세요.";
 const SIGNED_OUT_DURING_REFRESH: &str =
     "토큰을 갱신하는 동안 로그아웃되었습니다. 다시 로그인해주세요.";
+const INVALID_PROVIDER: &str = "로그인할 프로바이더를 찾을 수 없습니다.";
 const LOGIN_SUPERSEDED: &str =
     "로그인이 취소되었거나 더 최근 로그인으로 대체되었습니다. 다시 로그인해주세요.";
 
@@ -533,8 +553,30 @@ pub(crate) async fn begin_login_with(
     pool: &Pool<Sqlite>,
     provider_id: &str,
 ) -> Result<String, String> {
+    // Reset All finds sign-ins through their ticket rows, so the ticket key must name the provider.
+    if provider_id_from_settings_key(&settings_key_login(provider_id)).as_deref()
+        != Some(provider_id)
+    {
+        return Err(INVALID_PROVIDER.to_string());
+    }
+    let mut tx = begin_write(pool).await?;
+    // The provider must still be a saved OAuth provider: a reset that committed after the provider
+    // was saved deleted it, and a sign-in for it would store credentials nothing refers to.
+    let saved = select_setting(&mut tx, "llm_providers")
+        .await?
+        .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(&json).ok())
+        .is_some_and(|providers| {
+            providers.iter().any(|p| {
+                p.get("id").and_then(|v| v.as_str()) == Some(provider_id)
+                    && p.get("type").and_then(|v| v.as_str()) == Some(OAUTH_PROVIDER_TYPE)
+            })
+        });
+    if !saved {
+        return Err(INVALID_PROVIDER.to_string());
+    }
     let ticket = generate_state();
-    set_setting_with_pool(pool, &settings_key_login(provider_id), &ticket).await?;
+    upsert_setting(&mut *tx, &settings_key_login(provider_id), &ticket).await?;
+    commit(tx).await?;
     Ok(ticket)
 }
 
@@ -706,13 +748,40 @@ pub(crate) async fn sign_out_with(
 /// `openai_oauth_<id>_*` rows behind, the same way as [`sign_out_with`]: the first transaction
 /// marks every provider and removes every settings copy of a secret, so nothing is left to migrate
 /// before `reset_all` deletes the settings table.
+///
+/// The second transaction finds the providers again while it holds the write lock, so a provider
+/// that signed in between the two transactions also loses its store entry and rows.
 pub(crate) async fn delete_all_credentials_with(
     store: &dyn CredentialStore,
     pool: &Pool<Sqlite>,
 ) -> Result<(), String> {
     let mut tx = begin_write(pool).await?;
+    let provider_ids = oauth_provider_ids(&mut tx).await?;
+    for provider_id in &provider_ids {
+        mark_deleting(&mut tx, provider_id).await?;
+    }
+    commit(tx).await?;
+
+    let mut tx = begin_write(pool).await?;
+    for provider_id in oauth_provider_ids(&mut tx).await? {
+        if !provider_ids.contains(&provider_id) {
+            mark_deleting(&mut tx, &provider_id).await?;
+        }
+        delete_chunked(store, &credential_account(&provider_id))
+            .map_err(|error| error.to_string())?;
+    }
+    let keys = oauth_setting_keys(&mut tx).await?;
+    delete_settings(&mut tx, &keys).await?;
+    commit(tx).await
+}
+
+/// Every OAuth provider in `llm_providers`, plus providers that left only `openai_oauth_<id>_*`
+/// rows behind.
+async fn oauth_provider_ids(
+    conn: &mut SqliteConnection,
+) -> Result<std::collections::BTreeSet<String>, String> {
     let mut provider_ids = std::collections::BTreeSet::new();
-    if let Some(json) = select_setting(&mut tx, "llm_providers").await? {
+    if let Some(json) = select_setting(&mut *conn, "llm_providers").await? {
         let providers: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
         provider_ids.extend(
             providers
@@ -723,24 +792,12 @@ pub(crate) async fn delete_all_credentials_with(
         );
     }
     provider_ids.extend(
-        oauth_setting_keys(&mut tx)
+        oauth_setting_keys(conn)
             .await?
             .iter()
             .filter_map(|key| provider_id_from_settings_key(key)),
     );
-    for provider_id in &provider_ids {
-        mark_deleting(&mut tx, provider_id).await?;
-    }
-    commit(tx).await?;
-
-    let mut tx = begin_write(pool).await?;
-    for provider_id in &provider_ids {
-        delete_chunked(store, &credential_account(provider_id))
-            .map_err(|error| error.to_string())?;
-    }
-    let keys = oauth_setting_keys(&mut tx).await?;
-    delete_settings(&mut tx, &keys).await?;
-    commit(tx).await
+    Ok(provider_ids)
 }
 
 /// Records that the provider's credentials are being deleted and removes every settings copy of
@@ -1591,6 +1648,13 @@ mod credential_tests {
         sign_in(&store, &pool, PROVIDER, &new_tokens())
             .await
             .expect("sign in");
+        // The orphan signed in while it was a saved provider, then left `llm_providers`.
+        let with_orphan = serde_json::json!([
+            {"id": PROVIDER, "type": "openai-oauth", "apiKey": ""},
+            {"id": "provider-orphan", "type": "openai-oauth", "apiKey": ""}
+        ])
+        .to_string();
+        put(&pool, "llm_providers", &with_orphan).await;
         sign_in(
             &store,
             &pool,
@@ -1599,6 +1663,7 @@ mod credential_tests {
         )
         .await
         .expect("orphan sign in");
+        put(&pool, "llm_providers", &providers_json("")).await;
 
         FakeStore::matching(&store.fail_delete_matching, Some("provider-orphan"));
         delete_all_credentials_with(&store, &pool)

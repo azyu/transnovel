@@ -5,6 +5,7 @@ import { useUIStore } from '../stores/uiStore';
 import type { WatchlistEpisode, WatchlistItem, WatchlistMoveDirection } from '../types';
 import { getMessages } from '../i18n';
 import { getWatchlistItemKey } from '../utils/watchlist';
+import { resetSensitiveInvoke } from '../utils/resetAllGate';
 
 let watchlistMutationQueue: Promise<void> = Promise.resolve();
 
@@ -162,7 +163,7 @@ export const useWatchlist = () => {
 
   const addWatchlistItem = useCallback(async (url: string) =>
     enqueueWatchlistMutation(async () => {
-      const item = await invoke<WatchlistItem>('add_watchlist_item', { url });
+      const item = await resetSensitiveInvoke<WatchlistItem>('add_watchlist_item', { url });
       const items = await invoke<WatchlistItem[]>('list_watchlist_items');
       setWatchlistItems(items);
       setSelectedWatchlistNovelId(getWatchlistItemKey(item));

@@ -8,14 +8,24 @@ pub async fn save_api_log(entry: &ApiLogEntry) -> Result<(), String> {
     save_api_log_with_pool(get_pool()?, entry).await
 }
 
-async fn save_api_log_with_pool(pool: &Pool<Sqlite>, entry: &ApiLogEntry) -> Result<(), String> {
+pub(crate) async fn save_api_log_with_pool(
+    pool: &Pool<Sqlite>,
+    entry: &ApiLogEntry,
+) -> Result<(), String> {
+    // Logs are written by detached tasks. A request that started before the last Reset All would
+    // otherwise bring its log back after the deletion (`?15` is the fence key).
     sqlx::query(
         r#"
         INSERT INTO api_logs (
             id, timestamp, method, path, status, duration_ms,
             model, provider, protocol, input_tokens, output_tokens,
             request_body, response_body, error
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        )
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+        WHERE ?2 > COALESCE(
+            (SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?15),
+            -1
+        )
         "#,
     )
     .bind(&entry.id)
@@ -32,6 +42,7 @@ async fn save_api_log_with_pool(pool: &Pool<Sqlite>, entry: &ApiLogEntry) -> Res
     .bind(&entry.request_body)
     .bind(&entry.response_body)
     .bind(&entry.error)
+    .bind(crate::commands::settings::API_LOG_FENCE_KEY)
     .execute(pool)
     .await
     .map_err(|e| format!("Failed to save API log: {}", e))?;
@@ -317,6 +328,7 @@ mod tests {
             .await
             .expect("create sqlite memory pool");
         for migration in [
+            include_str!("../db/migrations/001_initial.sql"),
             include_str!("../db/migrations/002_api_logs.sql"),
             include_str!("../db/migrations/003_api_logs_provider.sql"),
         ] {

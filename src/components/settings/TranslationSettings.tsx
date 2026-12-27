@@ -4,10 +4,12 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { Toggle } from '../common/Toggle';
 import { useUIStore } from '../../stores/uiStore';
+import { getResetRevision, runSettingsSave } from '../../utils/resetAllGate';
 import { useSettingsMessages } from './useSettingsMessages';
 
 export const TranslationSettings: React.FC = () => {
   const [isLoaded, setIsLoaded] = useState(false);
+  const [resetRevision, setResetRevision] = useState<string>();
   const [systemPrompt, setSystemPrompt] = useState('');
   const [translationNote, setTranslationNote] = useState('');
   const [substitutions, setSubstitutions] = useState('');
@@ -24,6 +26,7 @@ export const TranslationSettings: React.FC = () => {
     const loadSettings = async () => {
       try {
         const settings = await invoke<{ key: string; value: string }[]>('get_settings');
+        setResetRevision(getResetRevision(settings));
         const promptSetting = settings.find(s => s.key === 'system_prompt');
         const noteSetting = settings.find(s => s.key === 'translation_note');
         const subSetting = settings.find(s => s.key === 'substitutions');
@@ -49,34 +52,39 @@ export const TranslationSettings: React.FC = () => {
     loadSettings();
   }, []);
 
-  const pendingSaveRef = useRef<(() => void) | null>(null);
+  const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     if (!isLoaded) return;
     const save = async () => {
-      try {
-        await Promise.all([
-          invoke('set_setting', { key: 'system_prompt', value: systemPrompt }),
-          invoke('set_setting', { key: 'translation_note', value: translationNote }),
-          invoke('set_setting', { key: 'substitutions', value: substitutions }),
-          invoke('set_setting', {
-            key: 'auto_proper_noun_dictionary_enabled',
-            value: autoProperNounDictionaryEnabled ? 'true' : 'false',
-          }),
-        ]);
-      } catch (error) {
-        console.error('Failed to save settings:', error);
+      // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
+      const results = await Promise.allSettled([
+        invoke('set_setting', { resetRevision, key: 'system_prompt', value: systemPrompt }),
+        invoke('set_setting', { resetRevision, key: 'translation_note', value: translationNote }),
+        invoke('set_setting', { resetRevision, key: 'substitutions', value: substitutions }),
+        invoke('set_setting', {
+          resetRevision,
+          key: 'auto_proper_noun_dictionary_enabled',
+          value: autoProperNounDictionaryEnabled ? 'true' : 'false',
+        }),
+      ]);
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) {
+        console.error('Failed to save settings:', failure.reason);
       }
     };
     pendingSaveRef.current = save;
     const t = setTimeout(() => {
-      save();
+      void runSettingsSave('translation', save);
       pendingSaveRef.current = null;
     }, 500);
     return () => clearTimeout(t);
-  }, [systemPrompt, translationNote, substitutions, autoProperNounDictionaryEnabled, isLoaded]);
+  }, [systemPrompt, translationNote, substitutions, autoProperNounDictionaryEnabled, isLoaded, resetRevision]);
   useEffect(() => {
-    return () => { pendingSaveRef.current?.(); };
+    return () => {
+      const save = pendingSaveRef.current;
+      if (save) void runSettingsSave('translation', save);
+    };
   }, []);
 
   const handleResetPrompt = async () => {

@@ -15,6 +15,7 @@ pub mod paragraph;
 pub mod sse;
 pub mod substitution;
 pub mod translator;
+pub(crate) mod work_lease;
 pub mod updater;
 pub mod watchlist;
 

@@ -4,6 +4,7 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { useUIStore } from '../../stores/uiStore';
 import { useTranslationStore } from '../../stores/translationStore';
+import { getResetRevision, runSettingsSave } from '../../utils/resetAllGate';
 import { ModelModal } from './llm/ModelModal';
 import { ModelList } from './llm/ModelList';
 import { ProviderModal } from './llm/ProviderModal';
@@ -70,6 +71,7 @@ export const LLMSettings: React.FC = () => {
   const llmMessages = settingsMessages.llm;
 
   const [isLoaded, setIsLoaded] = useState(false);
+  const [resetRevision, setResetRevision] = useState<string>();
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
@@ -87,24 +89,27 @@ export const LLMSettings: React.FC = () => {
   const isLocked = !isLoaded || llmConfigManaged;
 
   const handleSaveAll = useCallback(async () => {
-    try {
-      await Promise.all([
-        invoke('set_setting', { key: 'llm_providers', value: JSON.stringify(providers) }),
-        invoke('set_setting', { key: 'llm_models', value: JSON.stringify(models) }),
-        invoke('set_setting', { key: 'active_model_id', value: activeModelId || '' }),
-        invoke('set_setting', { key: 'use_streaming', value: useStreaming ? 'true' : 'false' }),
-      ]);
-      window.dispatchEvent(new Event('settings-changed'));
-    } catch (error) {
-      console.error('Failed to save settings:', error);
+    // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
+    const results = await Promise.allSettled([
+      invoke('set_setting', { resetRevision, key: 'llm_providers', value: JSON.stringify(providers) }),
+      invoke('set_setting', { resetRevision, key: 'llm_models', value: JSON.stringify(models) }),
+      invoke('set_setting', { resetRevision, key: 'active_model_id', value: activeModelId || '' }),
+      invoke('set_setting', { resetRevision, key: 'use_streaming', value: useStreaming ? 'true' : 'false' }),
+    ]);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) {
+      console.error('Failed to save settings:', failure.reason);
+      return;
     }
-  }, [providers, models, activeModelId, useStreaming]);
+    window.dispatchEvent(new Event('settings-changed'));
+  }, [providers, models, activeModelId, useStreaming, resetRevision]);
 
 
   useEffect(() => {
     const loadSettings = async () => {
       try {
         const settings = await invoke<{ key: string; value: string }[]>('get_settings');
+        setResetRevision(getResetRevision(settings));
         setLoadError(null);
 
         const providersJson = settings.find(s => s.key === 'llm_providers')?.value;
@@ -115,6 +120,7 @@ export const LLMSettings: React.FC = () => {
         setLlmConfigManaged(managed);
         setLlmConfigPath(configPath);
 
+        if (!providersJson) setProviders([]);
         if (providersJson) {
           try {
             setProviders(JSON.parse(providersJson));
@@ -123,6 +129,7 @@ export const LLMSettings: React.FC = () => {
           }
         }
 
+        if (!modelsJson) setModels([]);
         if (modelsJson) {
           try {
             const parsedModels = JSON.parse(modelsJson);
@@ -139,10 +146,10 @@ export const LLMSettings: React.FC = () => {
         }
 
         const activeId = settings.find(s => s.key === 'active_model_id')?.value;
-        if (activeId) setActiveModelId(activeId);
+        setActiveModelId(activeId || null);
 
         const streaming = settings.find(s => s.key === 'use_streaming')?.value;
-        if (streaming) setUseStreaming(streaming === 'true');
+        setUseStreaming(streaming !== 'false');
 
         setIsLoaded(true);
       } catch (error) {
@@ -154,7 +161,7 @@ export const LLMSettings: React.FC = () => {
     loadSettings();
   }, [llmMessages]);
 
-  const pendingSaveRef = useRef<(() => void) | null>(null);
+  const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     if (isLocked) {
@@ -163,13 +170,16 @@ export const LLMSettings: React.FC = () => {
     }
     pendingSaveRef.current = handleSaveAll;
     const t = setTimeout(() => {
-      handleSaveAll();
+      void runSettingsSave('llm', handleSaveAll);
       pendingSaveRef.current = null;
     }, 300);
     return () => clearTimeout(t);
   }, [providers, models, activeModelId, useStreaming, isLocked, handleSaveAll]);
   useEffect(() => {
-    return () => { pendingSaveRef.current?.(); };
+    return () => {
+      const save = pendingSaveRef.current;
+      if (save) void runSettingsSave('llm', save);
+    };
   }, []);
 
   const handleAddProvider = () => {

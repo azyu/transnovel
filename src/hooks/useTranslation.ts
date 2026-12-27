@@ -17,6 +17,7 @@ import type {
   TranslationChunk,
   WatchlistViewedUpdate,
 } from '../types';
+import { resetSensitiveInvoke } from '../utils/resetAllGate';
 
 export const isUpdateInstallationActive = (status: AppUpdateStatus): boolean =>
   status === 'downloading' || status === 'installing';
@@ -243,7 +244,7 @@ export const useTranslation = () => {
     novelId: string,
     entries: CharacterDictionaryEntry[],
   ) => {
-    return invoke<{ cleared_cache: boolean }>('save_novel_character_dictionary', {
+    return resetSensitiveInvoke<{ cleared_cache: boolean }>('save_novel_character_dictionary', {
       site,
       novelId,
       entries,
@@ -294,7 +295,7 @@ export const useTranslation = () => {
     setLoading(true);
     setError(null);
     try {
-      const content = await invoke<ChapterContent>('parse_chapter', { url });
+      const content = await resetSensitiveInvoke<ChapterContent>('parse_chapter', { url });
       setChapterContent({
         site: content.site,
         novel_id: content.novel_id,
@@ -314,7 +315,7 @@ export const useTranslation = () => {
       });
 
       const viewedUpdate = await markViewedChapter(
-        invoke,
+        resetSensitiveInvoke,
         content.site,
         content.novel_id,
         content.chapter_number,
@@ -329,7 +330,7 @@ export const useTranslation = () => {
       }
 
       try {
-         const list = await invoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+         const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
          const completedChapters = await invoke<number[]>('get_completed_chapters', { site: content.site, novelId: content.novel_id });
          const chaptersWithStatus = list.chapters.map(ch => ({
            ...ch,
@@ -367,7 +368,7 @@ export const useTranslation = () => {
     setError(null);
     
     try {
-      const content = await invoke<ChapterContent>('parse_chapter', { url });
+      const content = await resetSensitiveInvoke<ChapterContent>('parse_chapter', { url });
       const paragraphs = content.paragraphs.map((p, index) => ({
         id: `p-${index + 1}`,
         original: p,
@@ -389,7 +390,7 @@ export const useTranslation = () => {
       });
 
       const viewedUpdate = await markViewedChapter(
-        invoke,
+        resetSensitiveInvoke,
         content.site,
         content.novel_id,
         content.chapter_number,
@@ -404,7 +405,7 @@ export const useTranslation = () => {
       }
 
       try {
-        const list = await invoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+        const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
         setChapterList(list.chapters);
       } catch (e) {
         console.log("Could not fetch chapter list", e);

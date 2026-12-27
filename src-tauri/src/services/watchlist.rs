@@ -5,6 +5,7 @@ use crate::models::novel::{
     SeriesInfo, WatchlistEpisode, WatchlistItem, WatchlistMoveDirection, WatchlistViewedUpdate,
 };
 use crate::parsers::{get_parser_for_url, ParsedUrl};
+use crate::services::work_lease::begin_work;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ pub async fn add_watchlist_item(url: &str) -> Result<WatchlistItem, String> {
     }
 
     let parser = get_parser_for_url(url).ok_or("지원하지 않는 사이트입니다.")?;
+    let pool = get_pool()?;
+    let _work = begin_work(pool).await?;
     let series = parser.get_series_info(url).await?;
     if !is_watchlist_supported_site(&series.site) {
         return Err(
@@ -44,7 +47,6 @@ pub async fn add_watchlist_item(url: &str) -> Result<WatchlistItem, String> {
         );
     }
 
-    let pool = get_pool()?;
     add_watchlist_item_from_series(pool, url, &series).await?;
 
     let items = list_watchlist_items_with_pool(pool).await?;

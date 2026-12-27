@@ -7,6 +7,7 @@ import { useUIStore } from '../../../stores/uiStore';
 import type { ProviderConfig, ProviderType } from './types';
 import { PROVIDER_PRESETS } from './types';
 import { useSettingsMessages } from '../useSettingsMessages';
+import { getResetRevision, isResetAllRunning, resetSensitiveInvoke } from '../../../utils/resetAllGate';
 
 interface ProviderModalProps {
   isOpen: boolean;
@@ -147,13 +148,19 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
       providers.push(provider);
     }
 
-    await invoke('set_setting', {
+    await resetSensitiveInvoke('set_setting', {
+      resetRevision: getResetRevision(settings),
       key: 'llm_providers',
       value: JSON.stringify(providers),
     });
   };
 
   const handleOAuthLogin = async () => {
+    // A sign-in started during Reset All would store credentials the reset is deleting.
+    if (isResetAllRunning()) {
+      setOauthStatusError(settingsMessages.advanced.resetAllRunning);
+      return;
+    }
     setOauthLoading(true);
     try {
       const providerId = providerIdRef.current;
@@ -166,6 +173,11 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
       };
 
       await upsertProviderInSettings(provider);
+      // A reset can start while the provider is being saved; it then deletes the provider.
+      if (isResetAllRunning()) {
+        setOauthStatusError(settingsMessages.advanced.resetAllRunning);
+        return;
+      }
 
       const oauthResult = await invoke<{ authenticated: boolean; email: string | null }>('start_openai_oauth', {
         providerId,

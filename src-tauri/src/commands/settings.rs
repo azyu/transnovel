@@ -6,6 +6,7 @@ use crate::services::codex::{CodexClient, CODEX_MODELS_CLIENT_VERSION};
 use crate::services::credential_store::{CredentialStore, KeyringStore};
 use crate::services::llm_config;
 use crate::services::openai_oauth;
+use crate::services::work_lease;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiKey {
@@ -24,17 +25,36 @@ pub struct Setting {
 
 #[tauri::command]
 pub async fn get_settings() -> Result<Vec<Setting>, String> {
-    let mut settings = read_settings_rows(get_pool()?).await?;
+    let (settings, revision) = settings_snapshot(get_pool()?).await?;
+    let mut view = llm_config::load_effective_settings(settings)?;
+    add_reset_revision(&mut view, revision);
+    Ok(view)
+}
 
+fn add_reset_revision(view: &mut Vec<Setting>, revision: Option<String>) {
+    if let Some(value) = revision {
+        view.push(Setting {
+            key: "reset_revision".into(),
+            value,
+        });
+    }
+}
+
+#[cfg(test)]
+async fn settings_or_defaults(pool: &Pool<Sqlite>) -> Result<Vec<Setting>, String> {
+    Ok(settings_snapshot(pool).await?.0)
+}
+
+async fn settings_snapshot(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<String>), String> {
+    let (mut settings, revision) = read_settings_rows(pool).await?;
     if settings.is_empty() {
         settings = get_default_settings();
     }
-
-    llm_config::load_effective_settings(settings)
+    Ok((settings, revision))
 }
 
-/// Reads the settings rows for `get_settings`.
-async fn read_settings_rows(pool: &Pool<Sqlite>) -> Result<Vec<Setting>, String> {
+/// Read the revision and the values in one SQLite snapshot so a reset cannot split them.
+async fn read_settings_rows(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<String>), String> {
     let rows = sqlx::query("SELECT key, value FROM settings")
         .fetch_all(pool)
         .await
@@ -47,8 +67,17 @@ async fn read_settings_rows(pool: &Pool<Sqlite>) -> Result<Vec<Setting>, String>
             value: row.get("value"),
         })
         .collect();
+    // Internal rows are not settings; without them a reset database reads the defaults.
+    let revision = settings
+        .iter()
+        .find(|s| s.key == API_LOG_FENCE_KEY)
+        .and_then(|s| s.value.parse::<i64>().ok())
+        .map(|value| value.to_string());
+    settings.retain(|s| {
+        s.key != API_LOG_FENCE_KEY && s.key != "reset_revision" && !work_lease::is_lease_key(&s.key)
+    });
     openai_oauth::hide_legacy_oauth_secrets(&mut settings);
-    Ok(settings)
+    Ok((settings, revision))
 }
 
 fn get_default_settings() -> Vec<Setting> {
@@ -69,24 +98,56 @@ fn get_default_settings() -> Vec<Setting> {
 }
 
 #[tauri::command]
-pub async fn set_setting(key: String, value: String) -> Result<(), String> {
-    set_setting_with_pool(get_pool()?, &key, &value).await
+pub async fn set_setting(
+    key: String,
+    value: String,
+    reset_revision: Option<String>,
+) -> Result<(), String> {
+    save_setting(get_pool()?, &key, &value, reset_revision.as_deref()).await
 }
 
+#[cfg(test)]
 pub(crate) async fn set_setting_with_pool(
     pool: &Pool<Sqlite>,
     key: &str,
     value: &str,
 ) -> Result<(), String> {
-    if key != "llm_providers" {
-        return upsert_setting(pool, key, value).await;
-    }
+    let revision =
+        current_reset_revision(&mut *pool.acquire().await.map_err(|e| e.to_string())?).await?;
+    save_setting(pool, key, value, revision.as_deref()).await
+}
 
-    // Read and write in one write transaction so a concurrent OAuth migration cannot interleave.
+async fn current_reset_revision(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<Option<String>, String> {
+    sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(API_LOG_FENCE_KEY)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn save_setting(
+    pool: &Pool<Sqlite>,
+    key: &str,
+    value: &str,
+    reset_revision: Option<&str>,
+) -> Result<(), String> {
+    if key == API_LOG_FENCE_KEY || key == "reset_revision" || work_lease::is_lease_key(key) {
+        return Err("내부 설정은 변경할 수 없습니다.".into());
+    }
+    // Another instance can finish Reset All while a settings tab has a debounced save pending.
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| e.to_string())?;
+    if current_reset_revision(&mut tx).await?.as_deref() != reset_revision {
+        return Err("다른 창에서 초기화했습니다. 설정을 다시 열어주세요.".into());
+    }
+    if key != "llm_providers" {
+        upsert_setting(&mut *tx, key, value).await?;
+        return tx.commit().await.map_err(|e| e.to_string());
+    }
     let current: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)
         .fetch_optional(&mut *tx)
@@ -688,42 +749,112 @@ pub(crate) async fn clear_translation_cache_by_novel_internal(
     let pool = get_pool()?;
     clear_translation_cache_by_novel_with_pool(pool, site, novel_id).await
 }
+
+/// Empties every table, children before parents. The reset tests seed every table of the migrated
+/// schema, so a migration that adds a table missing here fails them.
+const RESET_STATEMENTS: &[&str] = &[
+    "DELETE FROM translations",
+    "DELETE FROM chapters",
+    "DELETE FROM novels",
+    "DELETE FROM translation_cache",
+    "DELETE FROM completed_chapters",
+    "DELETE FROM novel_character_dictionary",
+    "DELETE FROM watchlist_episodes",
+    "DELETE FROM viewed_episodes",
+    "DELETE FROM watchlist_items",
+    "DELETE FROM api_logs",
+    "DELETE FROM api_keys",
+    "DELETE FROM settings",
+    "DELETE FROM sqlite_sequence",
+];
+
+const SIGN_IN_DURING_RESET: &str =
+    "초기화 중에 ChatGPT 로그인이 진행되어 초기화를 중단했습니다. 다시 시도해주세요.";
+
+const WORK_DURING_RESET: &str =
+    "초기화 중에 번역 또는 다른 작업이 시작되어 데이터를 삭제하지 않았습니다. 작업이 끝난 뒤 다시 시도해주세요.";
+
+/// Settings row with the time of the last reset in Unix milliseconds. API logs of requests that
+/// started earlier are not written, because their detached write can land after the deletion.
+pub(crate) const API_LOG_FENCE_KEY: &str = "api_logs_reset_at_ms";
+
+/// Whether Reset All ran. `Busy` means it changed nothing because work held a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResetAllOutcome {
+    Completed,
+    Busy,
+}
+
+/// Deletes the OAuth credentials, then every table in one transaction.
+///
+/// Running work (a translation, a chapter fetch or a watchlist add) makes the reset return `Busy`
+/// before any change. A credential failure stops before the data transaction; its deletion
+/// markers keep the providers signed out until a retry. The data transaction checks the leases and
+/// the OAuth rows again, so work or a sign-in that started meanwhile stops it, and any failure
+/// rolls back every table.
 async fn reset_all_with_pool(
     store: &dyn CredentialStore,
     pool: &Pool<Sqlite>,
-) -> Result<(), String> {
+) -> Result<ResetAllOutcome, String> {
+    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+    let busy = work_lease::has_active_work(&mut conn).await?;
+    drop(conn);
+    if busy {
+        work_lease::clear_stale_leases(pool).await?;
+        let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+        if work_lease::has_active_work(&mut conn).await? {
+            return Ok(ResetAllOutcome::Busy);
+        }
+    }
+
     openai_oauth::delete_all_credentials_with(store, pool).await?;
 
-    sqlx::query("DELETE FROM translation_cache")
-        .execute(pool)
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| e.to_string())?;
-
-    sqlx::query("DELETE FROM completed_chapters")
-        .execute(pool)
+    if work_lease::has_active_work(&mut tx).await? {
+        return Err(WORK_DURING_RESET.to_string());
+    }
+    // OAuth rows here come from a sign-in that started after the credential cleanup. Deleting a
+    // finished sign-in's rows would leave its credential store entry without a reference, so the
+    // reset stops and a retry deletes the entry first.
+    let oauth_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key LIKE 'openai_oauth_%'")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    if oauth_rows > 0 {
+        return Err(SIGN_IN_DURING_RESET.to_string());
+    }
+    let previous = current_reset_revision(&mut tx)
+        .await?
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or_default();
+    for statement in RESET_STATEMENTS {
+        sqlx::query(*statement)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
+        .bind(API_LOG_FENCE_KEY)
+        .bind(
+            chrono::Utc::now()
+                .timestamp_millis()
+                .max(previous.saturating_add(1))
+                .to_string(),
+        )
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-
-    sqlx::query("DELETE FROM novel_character_dictionary")
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    sqlx::query("DELETE FROM settings")
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    sqlx::query("DELETE FROM api_keys")
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(())
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(ResetAllOutcome::Completed)
 }
 
 #[tauri::command]
-pub async fn reset_all() -> Result<(), String> {
+pub async fn reset_all() -> Result<ResetAllOutcome, String> {
     let pool = get_pool()?;
     reset_all_with_pool(&KeyringStore, pool).await
 }
@@ -919,14 +1050,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_all_with_pool_clears_character_dictionaries() {
-        let pool = setup_test_pool().await;
-
-        sqlx::query(include_str!(
-            "../db/migrations/004_novel_character_dictionary.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply dictionary migration");
+        let pool = full_test_pool().await;
 
         sqlx::query(
             "INSERT INTO translation_cache
@@ -989,20 +1113,14 @@ mod tests {
 
         assert_eq!(count_all_rows(&pool, "translation_cache").await, 0);
         assert_eq!(count_all_rows(&pool, "completed_chapters").await, 0);
-        assert_eq!(count_all_rows(&pool, "settings").await, 0);
+        assert_eq!(setting_keys(&pool).await, [API_LOG_FENCE_KEY]);
         assert_eq!(count_all_rows(&pool, "api_keys").await, 0);
         assert_eq!(count_all_rows(&pool, "novel_character_dictionary").await, 0);
     }
 
     #[tokio::test]
     async fn reset_all_with_pool_deletes_oauth_credentials_before_settings() {
-        let pool = setup_test_pool().await;
-        sqlx::query(include_str!(
-            "../db/migrations/004_novel_character_dictionary.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply dictionary migration");
+        let pool = full_test_pool().await;
         let providers = r#"[{"id":"provider-oauth","type":"openai-oauth","apiKey":""}]"#;
         set_setting_with_pool(&pool, "llm_providers", providers)
             .await
@@ -1022,7 +1140,777 @@ mod tests {
         FakeStore::switch(&store.fail_delete, false);
         reset_all_with_pool(&store, &pool).await.expect("reset");
         assert!(store.is_empty());
-        assert_eq!(count_all_rows(&pool, "settings").await, 0);
+        assert_eq!(setting_keys(&pool).await, [API_LOG_FENCE_KEY]);
+    }
+
+    const RESET_OAUTH_PROVIDER: &str = "provider-oauth";
+    const RESET_OAUTH_ACCOUNT: &str = "openai-oauth:provider-oauth";
+
+    async fn full_test_pool() -> Pool<Sqlite> {
+        crate::db::open_test_database("sqlite::memory:").await
+    }
+
+    async fn user_tables(pool: &Pool<Sqlite>) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("list tables")
+    }
+
+    async fn table_counts(pool: &Pool<Sqlite>) -> Vec<(String, i64)> {
+        let mut counts = Vec::new();
+        for table in user_tables(pool).await {
+            let count = count_all_rows(pool, &table).await;
+            counts.push((table, count));
+        }
+        counts
+    }
+
+    /// Seeds one row into every table of the migrated schema, plus an OpenAI OAuth provider whose
+    /// secrets sit both in the fake credential store and in legacy settings rows.
+    async fn seed_every_table(pool: &Pool<Sqlite>, store: &FakeStore) {
+        let statements = [
+            "INSERT INTO novels (id, site, novel_id, title) VALUES (1, 'syosetu', 'n0155', 'Work')",
+            "INSERT INTO chapters (id, novel_id, chapter_number, chapter_url)
+             VALUES (1, 1, 1, 'https://ncode.syosetu.com/n0155/1/')",
+            "INSERT INTO translations (chapter_id, paragraph_index, original_text, translated_text)
+             VALUES (1, 0, 'source', 'translated')",
+            "INSERT INTO translation_cache
+                (text_hash, site, novel_id, context_fingerprint, normalized_source,
+                 original_text, translated_text)
+             VALUES ('hash-155', 'syosetu', 'n0155', 'context', 'source', 'source', 'translated')",
+            "INSERT INTO completed_chapters (site, novel_id, chapter_number, paragraph_count)
+             VALUES ('syosetu', 'n0155', 1, 1)",
+            "INSERT INTO novel_character_dictionary (site, novel_id, entries_json)
+             VALUES ('syosetu', 'n0155', '[]')",
+            "INSERT INTO watchlist_items (site, work_url, novel_id, title)
+             VALUES ('syosetu', 'https://ncode.syosetu.com/n0155/', 'n0155', 'Work')",
+            "INSERT INTO watchlist_episodes (site, novel_id, chapter_number, chapter_url)
+             VALUES ('syosetu', 'n0155', 1, 'https://ncode.syosetu.com/n0155/1/')",
+            "INSERT INTO viewed_episodes (site, novel_id, chapter_number)
+             VALUES ('syosetu', 'n0155', 1)",
+            "INSERT INTO api_logs
+                (id, timestamp, method, path, status, duration_ms, protocol, provider)
+             VALUES ('log-155', 0, 'POST', '/v1/chat/completions', 200, 1, 'openai', 'openai')",
+            "INSERT INTO api_keys (key_type, api_key) VALUES ('gemini', 'fake-gemini-key-155')",
+            "INSERT INTO settings (key, value) VALUES ('language', 'en')",
+            r#"INSERT INTO settings (key, value) VALUES ('llm_providers',
+                '[{"id":"provider-oauth","type":"openai-oauth","apiKey":"fake-legacy-access-155"}]')"#,
+            "INSERT INTO settings (key, value)
+             VALUES ('openai_oauth_provider-oauth_refresh_token', 'fake-legacy-refresh-155')",
+        ];
+        for statement in statements {
+            sqlx::query(statement).execute(pool).await.expect(statement);
+        }
+        store.insert(RESET_OAUTH_ACCOUNT, "fake-secret-155");
+
+        for (table, count) in table_counts(pool).await {
+            assert!(count > 0, "seed a row into {table}");
+        }
+        assert!(count_all_rows(pool, "sqlite_sequence").await > 0);
+    }
+
+    async fn assert_reset_state(pool: &Pool<Sqlite>) {
+        for (table, count) in table_counts(pool).await {
+            if table != "settings" {
+                assert_eq!(count, 0, "{table} must be empty after reset");
+            }
+        }
+        // AUTOINCREMENT counters restart like in a new database.
+        assert_eq!(count_all_rows(pool, "sqlite_sequence").await, 0);
+        // Only the internal API log fence remains: every setting reads as its built-in default.
+        assert_eq!(setting_keys(pool).await, [API_LOG_FENCE_KEY]);
+        assert!(read_settings_rows(pool)
+            .await
+            .expect("read settings")
+            .0
+            .is_empty());
+    }
+
+    fn assert_counts_kept_except_settings(before: &[(String, i64)], after: &[(String, i64)]) {
+        assert_eq!(before.len(), after.len());
+        for ((table, before), (_, after)) in before.iter().zip(after) {
+            if table != "settings" {
+                assert_eq!(after, before, "{table} must keep its rows");
+            }
+        }
+    }
+
+    async fn setting_keys(pool: &Pool<Sqlite>) -> Vec<String> {
+        sqlx::query_scalar("SELECT key FROM settings ORDER BY key")
+            .fetch_all(pool)
+            .await
+            .expect("setting keys")
+    }
+
+    /// Reads the provider's token without refreshing; an `Auth` error means signed out.
+    async fn read_oauth_token(
+        store: &FakeStore,
+        pool: &Pool<Sqlite>,
+    ) -> Result<String, openai_oauth::OAuthError> {
+        openai_oauth::ensure_valid_token_with(store, pool, RESET_OAUTH_PROVIDER, |_| async {
+            Err::<openai_oauth::OAuthTokens, String>("refresh must not run".to_string())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn reset_all_empties_every_table_and_stays_empty_after_reopen() {
+        let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let pool = crate::db::open_test_database(&url).await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+
+        reset_all_with_pool(&store, &pool).await.expect("reset");
+        assert_reset_state(&pool).await;
+        assert!(store.is_empty());
+
+        // Reopening runs the startup migrations again, like an app restart.
+        pool.close().await;
+        let pool = crate::db::open_test_database(&url).await;
+        assert_reset_state(&pool).await;
+        let store = store.reopen();
+        assert!(store.is_empty());
+
+        reset_all_with_pool(&store, &pool)
+            .await
+            .expect("a second reset succeeds");
+        assert_reset_state(&pool).await;
+        assert!(matches!(
+            read_oauth_token(&store, &pool).await,
+            Err(openai_oauth::OAuthError::Auth(_))
+        ));
+
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[tokio::test]
+    async fn reset_all_rolls_back_every_table_when_a_delete_fails_midway() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_reset BEFORE DELETE ON api_keys
+             BEGIN SELECT RAISE(ABORT, 'injected reset failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create failing trigger");
+        let before = table_counts(&pool).await;
+
+        let error = reset_all_with_pool(&store, &pool)
+            .await
+            .expect_err("the injected failure must surface");
+        assert!(error.contains("injected reset failure"), "{error}");
+
+        assert_counts_kept_except_settings(&before, &table_counts(&pool).await);
+        // The credential cleanup committed before the data transaction: the store entry and every
+        // settings copy of the secrets are gone, so no later read can migrate them back.
+        assert!(store.is_empty());
+        assert_eq!(setting_keys(&pool).await, ["language", "llm_providers"]);
+        let providers: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_providers'")
+                .fetch_one(&pool)
+                .await
+                .expect("providers");
+        assert!(!providers.contains("fake-legacy-access-155"), "{providers}");
+        assert!(matches!(
+            read_oauth_token(&store, &pool).await,
+            Err(openai_oauth::OAuthError::Auth(_))
+        ));
+        assert!(store.is_empty());
+
+        sqlx::query("DROP TRIGGER fail_reset")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+        reset_all_with_pool(&store, &pool).await.expect("retry");
+        assert_reset_state(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn reset_all_keeps_app_data_when_credential_cleanup_fails() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        let before = table_counts(&pool).await;
+        FakeStore::switch(&store.fail_delete, true);
+
+        let error = reset_all_with_pool(&store, &pool)
+            .await
+            .expect_err("a credential store failure must surface");
+        assert!(!error.contains("fake-"), "{error}");
+
+        assert_counts_kept_except_settings(&before, &table_counts(&pool).await);
+        assert!(store.entry(RESET_OAUTH_ACCOUNT).is_some());
+        // The deletion marker keeps the provider signed out, also after a restart.
+        let restarted = store.reopen();
+        assert!(matches!(
+            read_oauth_token(&restarted, &pool).await,
+            Err(openai_oauth::OAuthError::Auth(_))
+        ));
+        assert!(!setting_keys(&pool)
+            .await
+            .contains(&"openai_oauth_provider-oauth_refresh_token".to_string()));
+
+        reset_all_with_pool(&restarted, &pool)
+            .await
+            .expect("retry after the store recovers");
+        assert_reset_state(&pool).await;
+        assert!(restarted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_all_stops_when_a_sign_in_lands_after_credential_cleanup() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        // Stands in for a sign-in that completes after the credential cleanup removed the
+        // deletion marker and before the data transaction starts.
+        sqlx::query(
+            "CREATE TRIGGER late_sign_in AFTER DELETE ON settings
+             WHEN OLD.key = 'openai_oauth_provider-oauth_deleting'
+             BEGIN
+                 INSERT INTO settings (key, value)
+                 VALUES ('openai_oauth_provider-oauth_expires_at', '4102444800');
+             END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create sign-in trigger");
+        let before = table_counts(&pool).await;
+
+        let error = reset_all_with_pool(&store, &pool)
+            .await
+            .expect_err("a sign-in during the reset must stop it");
+        assert!(!error.is_empty());
+
+        assert_counts_kept_except_settings(&before, &table_counts(&pool).await);
+        assert!(setting_keys(&pool)
+            .await
+            .contains(&"openai_oauth_provider-oauth_expires_at".to_string()));
+
+        sqlx::query("DROP TRIGGER late_sign_in")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+        // The late sign-in also wrote its credential store entry.
+        store.insert(RESET_OAUTH_ACCOUNT, "fake-late-secret-155");
+        reset_all_with_pool(&store, &pool).await.expect("retry");
+        assert_reset_state(&pool).await;
+        assert!(store.is_empty());
+    }
+
+    const NEW_PROVIDER: &str = "provider-new";
+    const NEW_ACCOUNT: &str = "openai-oauth:provider-new";
+
+    fn fake_tokens(label: &str) -> openai_oauth::OAuthTokens {
+        openai_oauth::OAuthTokens {
+            access_token: format!("fake-{label}-access-155"),
+            refresh_token: format!("fake-{label}-refresh-155"),
+            expires_in: 3600,
+            email: None,
+        }
+    }
+
+    /// Adds the new OAuth provider to `llm_providers`, as ProviderModal does before a sign-in.
+    async fn persist_new_provider(pool: &Pool<Sqlite>) {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_providers'")
+                .fetch_optional(pool)
+                .await
+                .expect("read providers");
+        let mut providers: Vec<serde_json::Value> = current
+            .map(|json| serde_json::from_str(&json).expect("providers json"))
+            .unwrap_or_default();
+        if !providers.iter().any(|p| p["id"] == NEW_PROVIDER) {
+            providers.push(
+                serde_json::json!({"id": NEW_PROVIDER, "type": "openai-oauth", "apiKey": ""}),
+            );
+        }
+        set_setting_with_pool(
+            pool,
+            "llm_providers",
+            &serde_json::to_string(&providers).unwrap(),
+        )
+        .await
+        .expect("persist provider");
+    }
+
+    async fn sign_in_new_provider(store: &FakeStore, pool: &Pool<Sqlite>, label: &str) {
+        persist_new_provider(pool).await;
+        let ticket = openai_oauth::begin_login_with(pool, NEW_PROVIDER)
+            .await
+            .expect("begin sign-in");
+        openai_oauth::complete_login_with(store, pool, NEW_PROVIDER, &ticket, &fake_tokens(label))
+            .await
+            .expect("complete sign-in");
+        let token = openai_oauth::ensure_valid_token_with(store, pool, NEW_PROVIDER, |_| async {
+            Err::<openai_oauth::OAuthTokens, String>("refresh must not run".to_string())
+        })
+        .await
+        .expect("signed in");
+        assert_eq!(token, format!("fake-{label}-access-155"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_reset_recovers_on_reopen_without_rerunning_it() {
+        let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let pool = crate::db::open_test_database(&url).await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        // The credential store stays locked and every cleanup of the run's own rows fails, so
+        // the reset stops the way an interrupted process leaves it.
+        sqlx::query(
+            "CREATE TRIGGER keep_reset_rows BEFORE DELETE ON settings
+             WHEN OLD.key NOT LIKE 'openai_oauth_%'
+             BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("cleanup failure trigger");
+        FakeStore::switch(&store.fail_delete, true);
+        reset_all_with_pool(&store, &pool)
+            .await
+            .expect_err("credential failure");
+        let before = table_counts(&pool).await;
+        pool.close().await;
+
+        let pool = crate::db::open_test_database(&url).await;
+        assert_counts_kept_except_settings(&before, &table_counts(&pool).await);
+        let keys = setting_keys(&pool).await;
+        assert!(
+            keys.contains(&"openai_oauth_provider-oauth_deleting".to_string()),
+            "the provider stays signed out: {keys:?}"
+        );
+        assert!(matches!(
+            read_oauth_token(&store.reopen(), &pool).await,
+            Err(openai_oauth::OAuthError::Auth(_))
+        ));
+        sqlx::query("DROP TRIGGER keep_reset_rows")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+        sign_in_new_provider(&store.reopen(), &pool, "after-reopen").await;
+
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[tokio::test]
+    async fn sign_in_ticket_needs_a_provider_id_the_reset_can_find() {
+        let pool = full_test_pool().await;
+        openai_oauth::begin_login_with(&pool, "")
+            .await
+            .expect_err("an empty provider id hides the ticket from the reset");
+        assert!(setting_keys(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_all_removes_credentials_of_a_provider_that_appears_after_discovery() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        // Stands in for a new provider whose sign-in completes after the discovery: its rows land
+        // while the known provider is marked, and its secret is already in the store.
+        sqlx::query(
+            "CREATE TRIGGER late_new_sign_in AFTER INSERT ON settings
+             WHEN NEW.key = 'openai_oauth_provider-oauth_deleting'
+             BEGIN
+                 INSERT INTO settings (key, value) VALUES
+                     ('openai_oauth_provider-new_expires_at', '4102444800'),
+                     ('openai_oauth_provider-new_email', 'new@example.com');
+             END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create sign-in trigger");
+        store.insert(NEW_ACCOUNT, "fake-new-secret-155");
+
+        let outcome = reset_all_with_pool(&store, &pool)
+            .await
+            .expect("the final credential transaction finds the new provider");
+        assert_eq!(outcome, ResetAllOutcome::Completed);
+        assert_reset_state(&pool).await;
+        assert!(store.is_empty(), "{:?}", store.values());
+
+        sign_in_new_provider(&store, &pool, "after-reset").await;
+    }
+
+    #[tokio::test]
+    async fn sign_ins_started_before_reset_are_discarded() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        let known = openai_oauth::begin_login_with(&pool, RESET_OAUTH_PROVIDER)
+            .await
+            .expect("begin known");
+        persist_new_provider(&pool).await;
+        let new = openai_oauth::begin_login_with(&pool, NEW_PROVIDER)
+            .await
+            .expect("begin new");
+
+        reset_all_with_pool(&store, &pool).await.expect("reset");
+
+        for (provider, ticket) in [(RESET_OAUTH_PROVIDER, known), (NEW_PROVIDER, new)] {
+            openai_oauth::complete_login_with(
+                &store,
+                &pool,
+                provider,
+                &ticket,
+                &fake_tokens("queued"),
+            )
+            .await
+            .expect_err("a sign-in started before the reset must not survive it");
+        }
+        assert!(store.is_empty(), "{:?}", store.values());
+        assert_reset_state(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn sign_in_works_after_a_failed_reset_and_the_retry_removes_it() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        FakeStore::switch(&store.fail_delete, true);
+        reset_all_with_pool(&store, &pool)
+            .await
+            .expect_err("credential failure");
+
+        let store = store.reopen();
+        sign_in_new_provider(&store, &pool, "after-failure").await;
+
+        reset_all_with_pool(&store, &pool).await.expect("retry");
+        assert_reset_state(&pool).await;
+        assert!(store.is_empty(), "{:?}", store.values());
+    }
+
+    #[tokio::test]
+    async fn reset_all_reports_busy_and_changes_nothing_while_work_runs() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        let counts = table_counts(&pool).await;
+        let keys = setting_keys(&pool).await;
+        let work = crate::services::work_lease::begin_work(&pool)
+            .await
+            .expect("start work");
+
+        let outcome = reset_all_with_pool(&store, &pool)
+            .await
+            .expect("a busy reset is not a failure");
+        assert_eq!(outcome, ResetAllOutcome::Busy);
+        assert_counts_kept_except_settings(&counts, &table_counts(&pool).await);
+        assert_eq!(
+            setting_keys(&pool)
+                .await
+                .into_iter()
+                .filter(|key| !key.starts_with("work_lease:"))
+                .collect::<Vec<_>>(),
+            keys
+        );
+        assert!(store.entry(RESET_OAUTH_ACCOUNT).is_some());
+
+        work.end().await.expect("end work");
+        let outcome = reset_all_with_pool(&store, &pool)
+            .await
+            .expect("reset after the work ended");
+        assert_eq!(outcome, ResetAllOutcome::Completed);
+        assert_reset_state(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn work_started_during_the_reset_stops_the_data_deletion() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        // Stands in for a translation or watchlist add that starts after the busy check: its lease
+        // lands while the credential cleanup marks the known provider.
+        sqlx::query(
+            "CREATE TRIGGER late_work AFTER INSERT ON settings
+             WHEN NEW.key = 'openai_oauth_provider-oauth_deleting'
+             BEGIN
+                 INSERT INTO settings (key, value) VALUES ('work_lease:late', '1');
+             END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create work trigger");
+        let before = table_counts(&pool).await;
+
+        reset_all_with_pool(&store, &pool)
+            .await
+            .expect_err("the data transaction must not delete under running work");
+        assert_counts_kept_except_settings(&before, &table_counts(&pool).await);
+
+        sqlx::query("DROP TRIGGER late_work")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+        sqlx::query("DELETE FROM settings WHERE key = 'work_lease:late'")
+            .execute(&pool)
+            .await
+            .expect("end work");
+        reset_all_with_pool(&store, &pool).await.expect("retry");
+        assert_reset_state(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn reset_blocks_settings_saves_from_another_instances_old_snapshot() {
+        let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let first = crate::db::open_test_database(&url).await;
+        let second = crate::db::open_test_database(&url).await;
+        let store = FakeStore::default();
+        let providers = r#"[{"id":"a","type":"gemini","apiKey":"fake-before-reset"}]"#;
+        set_setting_with_pool(&first, "llm_providers", providers)
+            .await
+            .unwrap();
+        let (snapshot, revision) = settings_snapshot(&second).await.unwrap();
+        let pending = &snapshot
+            .iter()
+            .find(|s| s.key == "llm_providers")
+            .unwrap()
+            .value;
+        assert_eq!(
+            reset_all_with_pool(&store, &first).await.unwrap(),
+            ResetAllOutcome::Completed
+        );
+        let stale = save_setting(&second, "llm_providers", pending, revision.as_deref()).await;
+        let stale_prompt = save_setting(&second, "system_prompt", "old", revision.as_deref()).await;
+        let (remaining, latest) = read_settings_rows(&first).await.unwrap();
+        assert!(latest.is_some());
+        save_setting(&second, "system_prompt", "fresh", latest.as_deref())
+            .await
+            .unwrap();
+        let (fresh, _) = read_settings_rows(&first).await.unwrap();
+        assert_eq!(fresh[0].value, "fresh");
+        reset_all_with_pool(&store, &first).await.unwrap();
+        assert!(
+            save_setting(&second, "system_prompt", "stale", latest.as_deref())
+                .await
+                .is_err()
+        );
+        assert_reset_state(&first).await;
+        first.close().await;
+        second.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            stale.is_err() && stale_prompt.is_err(),
+            "old settings saves must fail"
+        );
+        assert!(remaining.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_can_recover_an_abandoned_lease_without_reopening_the_database() {
+        let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let pool = crate::db::open_test_database(&url).await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('work_lease:orphan', '1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let outcome = reset_all_with_pool(&FakeStore::default(), &pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(outcome, ResetAllOutcome::Completed);
+    }
+
+    #[tokio::test]
+    async fn another_instance_cannot_erase_a_running_translations_lease() {
+        let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let first = crate::db::open_test_database(&url).await;
+        let store = FakeStore::default();
+        seed_every_table(&first, &store).await;
+        let work = work_lease::begin_work(&first).await.unwrap();
+        let second = crate::db::open_test_database(&url).await;
+        let outcome = reset_all_with_pool(&store, &second).await.unwrap();
+        work.end().await.unwrap();
+        let retry = reset_all_with_pool(&store, &second).await.unwrap();
+        first.close().await;
+        second.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(outcome, ResetAllOutcome::Busy);
+        assert_eq!(retry, ResetAllOutcome::Completed);
+    }
+
+    #[tokio::test]
+    async fn reopening_clears_work_leases_left_by_an_interrupted_process() {
+        let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let pool = crate::db::open_test_database(&url).await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        // A process exit leaves its database row but releases its file lock.
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('work_lease:orphan', '1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let pool = crate::db::open_test_database(&url).await;
+        let outcome = reset_all_with_pool(&store, &pool)
+            .await
+            .expect("reset after reopen");
+        assert_eq!(outcome, ResetAllOutcome::Completed);
+        assert_reset_state(&pool).await;
+
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[tokio::test]
+    async fn api_logs_of_requests_started_before_a_reset_stay_deleted() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        let before_reset =
+            crate::models::api_log::ApiLogEntry::new("POST", "/v1", "p", "openai", None);
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        reset_all_with_pool(&store, &pool).await.expect("reset");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let after_reset =
+            crate::models::api_log::ApiLogEntry::new("POST", "/v1", "p", "openai", None);
+        for entry in [&before_reset, &after_reset] {
+            crate::services::api_logger::save_api_log_with_pool(&pool, entry)
+                .await
+                .expect("save log");
+        }
+
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM api_logs")
+            .fetch_all(&pool)
+            .await
+            .expect("log ids");
+        assert_eq!(ids, vec![after_reset.id.clone()]);
+    }
+
+    #[tokio::test]
+    async fn identity_is_not_cached_for_a_provider_that_was_signed_out() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        sign_in_new_provider(&store, &pool, "email").await;
+        openai_oauth::sign_out_with(&store, &pool, NEW_PROVIDER)
+            .await
+            .expect("sign out");
+
+        openai_oauth::cache_identity_with(&pool, NEW_PROVIDER, "late@example.com")
+            .await
+            .expect("a skipped cache write is not an error");
+        assert_eq!(setting_keys(&pool).await, ["llm_providers"]);
+
+        sign_in_new_provider(&store, &pool, "email-again").await;
+        openai_oauth::cache_identity_with(&pool, NEW_PROVIDER, "now@example.com")
+            .await
+            .expect("cache identity");
+        assert!(setting_keys(&pool)
+            .await
+            .contains(&"openai_oauth_provider-new_email".to_string()));
+    }
+
+    #[tokio::test]
+    async fn sign_in_registered_after_the_reset_commit_is_refused_without_leftovers() {
+        let pool = full_test_pool().await;
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        // ProviderModal saved the provider before the reset; its sign-in registers afterwards.
+        persist_new_provider(&pool).await;
+
+        reset_all_with_pool(&store, &pool).await.expect("reset");
+        openai_oauth::begin_login_with(&pool, NEW_PROVIDER)
+            .await
+            .expect_err("the reset deleted the provider the sign-in belongs to");
+
+        assert_reset_state(&pool).await;
+        assert!(store.is_empty(), "{:?}", store.values());
+    }
+
+    #[tokio::test]
+    async fn sign_in_ticket_needs_a_persisted_oauth_provider() {
+        let pool = full_test_pool().await;
+        openai_oauth::begin_login_with(&pool, NEW_PROVIDER)
+            .await
+            .expect_err("a provider that is not saved");
+        set_setting_with_pool(
+            &pool,
+            "llm_providers",
+            r#"[{"id":"provider-new","type":"gemini","apiKey":"fake-gemini-key-155"}]"#,
+        )
+        .await
+        .expect("save a non-OAuth provider");
+        openai_oauth::begin_login_with(&pool, NEW_PROVIDER)
+            .await
+            .expect_err("a provider that is not an OAuth provider");
+        assert_eq!(setting_keys(&pool).await, ["llm_providers"]);
+
+        // A first sign-in of a saved OAuth provider on a fresh database works.
+        let pool = full_test_pool().await;
+        sign_in_new_provider(&FakeStore::default(), &pool, "first").await;
+    }
+
+    #[tokio::test]
+    async fn settings_fall_back_to_defaults_after_reset_and_reopen() {
+        let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let keys = |settings: Vec<Setting>| settings.into_iter().map(|s| s.key).collect::<Vec<_>>();
+        let pool = crate::db::open_test_database(&url).await;
+        let defaults = keys(settings_or_defaults(&pool).await.expect("fresh"));
+        assert!(!defaults.is_empty());
+
+        let store = FakeStore::default();
+        seed_every_table(&pool, &store).await;
+        let work = crate::services::work_lease::begin_work(&pool)
+            .await
+            .expect("start work");
+        let seeded = keys(settings_or_defaults(&pool).await.expect("seeded"));
+        assert!(seeded.contains(&"language".to_string()), "{seeded:?}");
+        assert!(
+            !seeded.iter().any(|key| key.starts_with("work_lease:")),
+            "{seeded:?}"
+        );
+        work.end().await.expect("end work");
+
+        reset_all_with_pool(&store, &pool).await.expect("reset");
+        assert_eq!(
+            keys(settings_or_defaults(&pool).await.expect("after reset")),
+            defaults
+        );
+        pool.close().await;
+        let pool = crate::db::open_test_database(&url).await;
+        assert_eq!(
+            keys(settings_or_defaults(&pool).await.expect("after reopen")),
+            defaults
+        );
+
+        // One stored setting replaces the defaults, as before the reset existed.
+        set_setting_with_pool(&pool, "language", "en")
+            .await
+            .expect("save setting");
+        assert_eq!(
+            keys(settings_or_defaults(&pool).await.expect("saved")),
+            ["language"]
+        );
+
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[tokio::test]
@@ -1045,7 +1933,7 @@ mod tests {
                 .expect("seed setting");
         }
 
-        let settings = read_settings_rows(&pool).await.expect("read settings");
+        let (settings, _) = read_settings_rows(&pool).await.expect("read settings");
         let response = serde_json::to_string(&settings).expect("serialize");
 
         assert!(!response.contains("fake-legacy-access-154"), "{response}");

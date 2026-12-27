@@ -82,6 +82,8 @@ async fn initialize_database(pool: &Pool<Sqlite>) -> Result<(), String> {
 
     run_migrations(pool).await?;
 
+    crate::services::work_lease::clear_stale_leases(pool).await?;
+
     Ok(())
 }
 
@@ -307,6 +309,20 @@ pub(crate) async fn shared_test_pool() -> &'static Pool<Sqlite> {
         })
         .await;
     get_pool().expect("shared test pool")
+}
+
+/// Opens a private database at `database_url` with every migration applied, like app startup.
+#[cfg(test)]
+pub(crate) async fn open_test_database(database_url: &str) -> Pool<Sqlite> {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlite_connect_options(database_url).expect("SQLite options"))
+        .await
+        .expect("open test database");
+    initialize_database(&pool)
+        .await
+        .expect("initialize test database");
+    pool
 }
 
 #[cfg(test)]

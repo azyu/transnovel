@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+use crate::db::get_pool;
 use crate::models::novel::{ChapterContent, ChapterInfo, SeriesInfo};
 use crate::parsers::{get_parser_for_url, ParsedUrl};
 use crate::services::chapter_persistence::{
     extract_chapter_paragraphs as extract_paragraphs, upsert_chapter, ChapterUpsert,
 };
 use crate::services::novel_metadata::upsert_novel_metadata;
+use crate::services::work_lease::begin_work;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ParseUrlResult {
@@ -59,6 +61,7 @@ pub async fn get_chapter_content(url: String) -> Result<ChapterContent, String> 
 #[tauri::command]
 pub async fn get_series_info(url: String) -> Result<SeriesInfo, String> {
     let parser = get_parser_for_url(&url).ok_or("지원하지 않는 사이트입니다.")?;
+    let _work = begin_work(get_pool()?).await?;
     let series_info = parser.get_series_info(&url).await?;
 
     if let Err(error) = upsert_novel_metadata(
@@ -83,6 +86,7 @@ pub async fn get_series_info(url: String) -> Result<SeriesInfo, String> {
 async fn fetch_and_persist_chapter(url: &str) -> Result<PersistedParsedChapter, String> {
     let parsed = ParsedUrl::from_url(url).ok_or("지원하지 않는 URL 형식입니다.")?;
     let parser = get_parser_for_url(url).ok_or("지원하지 않는 사이트입니다.")?;
+    let _work = begin_work(get_pool()?).await?;
     let (actual_url, chapter_number) = if has_explicit_chapter_url(&parsed, url) {
         let series_info = if parsed.site == "kakuyomu" {
             Some(parser.get_series_info(url).await?)
@@ -168,6 +172,7 @@ pub async fn parse_chapter(url: String) -> Result<ParseChapterResult, String> {
 #[tauri::command]
 pub async fn get_chapter_list(url: String) -> Result<ChapterListResult, String> {
     let parser = get_parser_for_url(&url).ok_or("지원하지 않는 사이트입니다.")?;
+    let _work = begin_work(get_pool()?).await?;
     let series_info = parser.get_series_info(&url).await?;
 
     if let Err(error) = upsert_novel_metadata(
