@@ -45,6 +45,14 @@ describe('ParagraphList', () => {
     vi.clearAllMocks();
   });
 
+  it('renders parsed novel text literally, including HTML-like text', async () => {
+    const original = '<img src="x" onerror="throw 1">原文';
+    useTranslationStore.setState({ paragraphById: { 'p-1': { id: 'p-1', original, translated: '' } } });
+    await act(async () => root.render(<ParagraphList />));
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.textContent).toContain(original);
+  });
+
   it('renders pending text from i18n messages', async () => {
     (messages.translation as { paragraphList?: unknown }).paragraphList = {
       pending: 'Paragraph pending sentinel',

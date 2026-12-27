@@ -1,4 +1,7 @@
 import '@testing-library/jest-dom';
+import { vi } from 'vitest';
+
+vi.mock('../platform/runtime', () => ({ isWeb: false }));
 
 (
   globalThis as typeof globalThis & {

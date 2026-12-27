@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ask } from '@tauri-apps/plugin-dialog';
+import { useConfirmation } from '../../hooks/useConfirmation';
 import { useUIStore } from '../../stores/uiStore';
 import { useSeriesStore } from '../../stores/seriesStore';
 import { useTranslationStore } from '../../stores/translationStore';
@@ -84,6 +84,7 @@ const EpisodeDates: React.FC<{
 };
 
 export const SeriesManager: React.FC = () => {
+  const { ask, confirmation } = useConfirmation();
   const theme = useUIStore((s) => s.theme);
   const language = useUIStore((s) => s.language);
   const showError = useUIStore((s) => s.showError);
@@ -389,6 +390,7 @@ export const SeriesManager: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto p-6 space-y-6 pb-20">
+      {confirmation}
       <div
         className={`rounded-2xl border p-6 shadow-lg ${
           isDark ? 'border-slate-700 bg-slate-800' : 'border-slate-200 bg-white'

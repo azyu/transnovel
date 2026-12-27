@@ -1,11 +1,15 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { useSeriesStore } from '../stores/seriesStore';
 import { useTranslationStore } from '../stores/translationStore';
 import { useUIStore } from '../stores/uiStore';
 import type { TranslationProgress } from '../types';
 import { useTauriEvents } from './useTauriEvents';
+import { useTranslation } from './useTranslation';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => null) }));
 
 const eventMocks = vi.hoisted(() => ({
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
@@ -27,7 +31,8 @@ const activeProgress: TranslationProgress = {
 
 const EventHarness = () => {
   useTauriEvents();
-  return null;
+  const { stopBatchTranslation } = useTranslation();
+  return <button onClick={() => void stopBatchTranslation()}>Stop</button>;
 };
 
 describe('useTauriEvents batch outcomes', () => {
@@ -80,6 +85,21 @@ describe('useTauriEvents batch outcomes', () => {
     expect(useTranslationStore.getState().isTranslating).toBe(false);
     expect(useSeriesStore.getState().batchProgress?.status).toBe(status);
     expect(useSeriesStore.getState().batchProgress?.error_message).toBe(message);
+  });
+
+  it('keeps the batch active after a stop request until the backend confirms completion', async () => {
+    await act(async () => root.render(<EventHarness />));
+    await act(async () => container.querySelector('button')!.click());
+    expect(invoke).toHaveBeenCalledWith('stop_translation');
+    expect(useTranslationStore.getState().isTranslating).toBe(true);
+    expect(useSeriesStore.getState().batchProgress).toEqual(activeProgress);
+    act(() => {
+      eventMocks.listeners.get('batch-translation-complete')?.({
+        payload: { novel_id: 'n123', success: false, failed_count: 0, stopped: true },
+      });
+    });
+    expect(useTranslationStore.getState().isTranslating).toBe(false);
+    expect(useSeriesStore.getState().batchProgress?.status).toBe('stopped');
   });
 
   it('preserves backend batch error detail for the header announcement', async () => {

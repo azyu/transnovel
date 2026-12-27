@@ -74,7 +74,7 @@ export const Header: React.FC = () => {
   };
 
   return (
-    <header className={`${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-gray-200'} border-b min-h-16 pt-[env(safe-area-inset-top)] flex items-center justify-between gap-2 px-3 lg:px-6 shrink-0 z-50 relative transition-colors duration-200`}>
+    <header className={`${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-gray-200'} border-b min-h-16 pt-[env(safe-area-inset-top)] flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:flex-nowrap sm:py-0 lg:px-6 shrink-0 z-50 relative transition-colors duration-200`}>
       <div className="flex shrink-0 items-center gap-2">
         <img
           src={appIcon}
@@ -89,7 +89,7 @@ export const Header: React.FC = () => {
       <nav
         role="tablist"
         aria-label={messages.common.tabs.main}
-        className={`flex shrink-0 items-center p-1 rounded-xl ${isDark ? 'bg-slate-900/50' : 'bg-slate-100'}`}
+        className={`order-last w-full justify-center sm:order-none sm:w-auto flex shrink-0 items-center p-1 rounded-xl ${isDark ? 'bg-slate-900/50' : 'bg-slate-100'}`}
       >
         {tabs.map((tab, index) => (
           <button
@@ -122,7 +122,7 @@ export const Header: React.FC = () => {
             {hoveredTab === tab.id && (
               <span
                 role="tooltip"
-                className={`pointer-events-none absolute left-1/2 top-full z-20 mt-2 -translate-x-1/2 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium shadow-lg ${
+                className={`hidden sm:block pointer-events-none absolute left-1/2 top-full z-20 mt-2 -translate-x-1/2 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium shadow-lg ${
                   isDark ? 'bg-slate-950 text-slate-100' : 'bg-slate-900 text-white'
                 }`}
               >

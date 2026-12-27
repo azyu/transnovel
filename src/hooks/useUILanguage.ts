@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '../platform/client';
 import { getMessages, isUILanguage, type UILanguage } from '../i18n';
 import { useUIStore } from '../stores/uiStore';
 

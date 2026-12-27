@@ -3,11 +3,14 @@ use rand::Rng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::{Pool, Sqlite};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::commands::settings::{get_settings, set_setting};
+use crate::commands::settings::{get_settings, set_setting, write_setting};
+use crate::db::get_pool;
 
 const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OPENAI_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
@@ -465,31 +468,87 @@ pub async fn get_stored_email(provider_id: &str) -> Result<Option<String>, Strin
         .filter(|v| !v.is_empty()))
 }
 
-/// Store OAuth tokens in the settings table and update the provider's apiKey.
-pub async fn store_tokens(provider_id: &str, tokens: &OAuthTokens) -> Result<(), String> {
-    let expires_at = now_epoch_secs() + tokens.expires_in;
+// Providers share a single JSON setting. A second refresh must see the first one's rotated token.
+pub(crate) async fn lock_token_updates() -> tokio::sync::MutexGuard<'static, ()> {
+    static UPDATES: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    UPDATES.get_or_init(Default::default).lock().await
+}
 
-    set_setting(
-        settings_key_refresh(provider_id),
-        tokens.refresh_token.clone(),
+pub async fn store_tokens(provider_id: &str, tokens: &OAuthTokens) -> Result<(), String> {
+    let _updates = lock_token_updates().await;
+    store_tokens_with_pool(get_pool()?, provider_id, tokens).await
+}
+
+async fn begin_provider_update(
+    pool: &Pool<Sqlite>,
+) -> Result<(sqlx::Transaction<'static, Sqlite>, Vec<serde_json::Value>), String> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    let providers_json: String =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_providers'")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| "[]".to_string());
+    let providers = serde_json::from_str(&providers_json).map_err(|e| e.to_string())?;
+    Ok((tx, providers))
+}
+
+pub(crate) async fn save_provider_settings(pool: &Pool<Sqlite>, value: &str) -> Result<(), String> {
+    let mut edits: Vec<serde_json::Value> =
+        serde_json::from_str(value).map_err(|e| e.to_string())?;
+    let (mut tx, current) = begin_provider_update(pool).await?;
+    // Desktop autosave may still hold a snapshot from before a browser-triggered refresh.
+    for edit in &mut edits {
+        if edit["type"] != "openai-oauth" {
+            continue;
+        }
+        if let Some(stored) = current
+            .iter()
+            .find(|p| p["type"] == "openai-oauth" && p["id"] == edit["id"])
+        {
+            edit["apiKey"] = stored["apiKey"].clone();
+        }
+    }
+    let updated = serde_json::to_string(&edits).map_err(|e| e.to_string())?;
+    write_setting(&mut tx, "llm_providers", &updated).await?;
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+async fn store_tokens_with_pool(
+    pool: &Pool<Sqlite>,
+    provider_id: &str,
+    tokens: &OAuthTokens,
+) -> Result<(), String> {
+    let (mut tx, mut providers) = begin_provider_update(pool).await?;
+    let provider = providers
+        .iter_mut()
+        .find(|p| p["id"] == provider_id && p["type"] == "openai-oauth")
+        .ok_or_else(|| format!("프로바이더 '{}'를 찾을 수 없습니다.", provider_id))?;
+    provider["apiKey"] = serde_json::Value::String(tokens.access_token.clone());
+    let updated_json = serde_json::to_string(&providers).map_err(|e| e.to_string())?;
+
+    let expires_at = (now_epoch_secs() + tokens.expires_in).to_string();
+    write_setting(
+        &mut tx,
+        &settings_key_refresh(provider_id),
+        &tokens.refresh_token,
     )
     .await?;
-    set_setting(settings_key_expires(provider_id), expires_at.to_string()).await?;
-
-    // Store email if present (from initial auth, not refresh)
+    write_setting(&mut tx, &settings_key_expires(provider_id), &expires_at).await?;
     if let Some(email) = &tokens.email {
-        set_setting(settings_key_email(provider_id), email.clone()).await?;
+        write_setting(&mut tx, &settings_key_email(provider_id), email).await?;
     }
-
-    // Update the provider's apiKey field with the access_token
-    update_provider_api_key(provider_id, &tokens.access_token).await?;
-
-    Ok(())
+    write_setting(&mut tx, "llm_providers", &updated_json).await?;
+    tx.commit().await.map_err(|e| e.to_string())
 }
 
 /// Ensure the token for a provider is valid. Refreshes if expired.
 /// Returns a valid access_token.
 pub async fn ensure_valid_token(provider_id: &str) -> Result<String, String> {
+    let updates = lock_token_updates().await;
     let settings = get_settings().await?;
     let get_val = |key: &str| -> Option<String> {
         settings
@@ -520,10 +579,16 @@ pub async fn ensure_valid_token(provider_id: &str) -> Result<String, String> {
     let refresh_token = get_val(&settings_key_refresh(provider_id))
         .ok_or("리프레시 토큰이 없습니다. 다시 로그인해주세요.")?;
 
-    let tokens = refresh_access_token(&refresh_token).await?;
-    store_tokens(provider_id, &tokens).await?;
-
-    Ok(tokens.access_token)
+    // Stopping a translation must not abandon a refresh that may have rotated the token.
+    let provider_id = provider_id.to_owned();
+    tokio::spawn(async move {
+        let _updates = updates;
+        let tokens = refresh_access_token(&refresh_token).await?;
+        store_tokens_with_pool(get_pool()?, &provider_id, &tokens).await?;
+        Ok(tokens.access_token)
+    })
+    .await
+    .map_err(|_| "OAuth 토큰 갱신 작업이 중단되었습니다.".to_string())?
 }
 
 /// Read the provider's apiKey from settings JSON.
@@ -547,40 +612,95 @@ fn get_provider_api_key(
         .map(|s| s.to_string())
 }
 
-/// Update a specific provider's apiKey in the llm_providers JSON setting.
-async fn update_provider_api_key(provider_id: &str, new_api_key: &str) -> Result<(), String> {
-    let settings = get_settings().await?;
-    let providers_json = settings
-        .iter()
-        .find(|s| s.key == "llm_providers")
-        .map(|s| s.value.clone())
-        .unwrap_or_else(|| "[]".to_string());
-
-    let mut providers: Vec<serde_json::Value> =
-        serde_json::from_str(&providers_json).map_err(|e| e.to_string())?;
-
-    let mut found = false;
-    for provider in &mut providers {
-        if provider.get("id").and_then(|v| v.as_str()) == Some(provider_id) {
-            provider["apiKey"] = serde_json::Value::String(new_api_key.to_string());
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        return Err(format!("프로바이더 '{}'를 찾을 수 없습니다.", provider_id));
-    }
-
-    let updated_json = serde_json::to_string(&providers).map_err(|e| e.to_string())?;
-    set_setting("llm_providers".to_string(), updated_json).await?;
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn test_pool() -> Pool<Sqlite> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(include_str!("../db/migrations/001_initial.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn settings_edits_preserve_only_the_current_oauth_credentials() {
+        let pool = test_pool().await;
+        let initial = serde_json::json!([
+            {"id":"p", "type":"openai-oauth", "apiKey":"current"},
+            {"id":"other", "type":"custom", "apiKey":"original"},
+            {"id":"deleted", "type":"openai-oauth", "apiKey":"removed"}
+        ]);
+        save_provider_settings(&pool, &initial.to_string())
+            .await
+            .unwrap();
+        let edits = serde_json::json!([
+            {"id":"other", "type":"custom", "apiKey":"edited"},
+            {"id":"p", "type":"openai-oauth", "apiKey":"stale", "name":"renamed"},
+            {"id":"added", "type":"openai-oauth", "apiKey":""}
+        ]);
+        save_provider_settings(&pool, &edits.to_string())
+            .await
+            .unwrap();
+        let (_tx, saved) = begin_provider_update(&pool).await.unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0], edits[0]);
+        assert_eq!(saved[1]["apiKey"], "current");
+        assert_eq!(saved[1]["name"], "renamed");
+        assert_eq!(saved[2], edits[2]);
+    }
+
+    #[tokio::test]
+    async fn failed_provider_write_rolls_back_the_entire_token_rotation() {
+        let pool = test_pool().await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('llm_providers', ?)")
+            .bind(r#"[{"id":"p","type":"openai-oauth","apiKey":"old"}]"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_provider BEFORE UPDATE ON settings
+             WHEN NEW.key = 'llm_providers' BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let tokens = OAuthTokens {
+            access_token: "new".into(),
+            refresh_token: "rotated".into(),
+            expires_in: 3600,
+            email: Some("reader@example.com".into()),
+        };
+        assert!(store_tokens_with_pool(&pool, "p", &tokens).await.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        sqlx::query("DROP TRIGGER reject_provider")
+            .execute(&pool)
+            .await
+            .unwrap();
+        store_tokens_with_pool(&pool, "p", &tokens).await.unwrap();
+        let saved: std::collections::HashMap<String, String> =
+            sqlx::query_as::<_, (String, String)>("SELECT key, value FROM settings")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        let providers: serde_json::Value = serde_json::from_str(&saved["llm_providers"]).unwrap();
+        assert_eq!(providers[0]["apiKey"], "new");
+        assert_eq!(saved[&settings_key_refresh("p")], "rotated");
+        assert_eq!(saved[&settings_key_email("p")], "reader@example.com");
+        assert!(saved[&settings_key_expires("p")].parse::<u64>().unwrap() > now_epoch_secs());
+    }
 
     #[test]
     fn test_generate_pkce() {

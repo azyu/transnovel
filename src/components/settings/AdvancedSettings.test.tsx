@@ -168,7 +168,8 @@ describe('AdvancedSettings', () => {
       invokeMock.mock.calls.filter(([command]) => command === 'clear_cache_by_novel');
 
     const mutatingCalls = () =>
-      invokeMock.mock.calls.filter(([command]) => command !== 'get_cache_stats_detailed');
+      invokeMock.mock.calls.filter(([command]) =>
+        command !== 'get_cache_stats_detailed' && command !== 'web_server_status');
 
     const advanced = () => messages.settings.advanced;
     const targetLabel = 'Target Work | ncode.syosetu.com | n1111';

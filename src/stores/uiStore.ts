@@ -1,6 +1,8 @@
 import { create } from 'zustand';
-import type { UILanguage } from '../i18n';
+import { isUILanguage, type UILanguage } from '../i18n';
 import type { TabType } from '../types';
+import { isWeb } from '../platform/runtime';
+import { readLocal } from '../utils/storage';
 
 interface ToastData {
   message: string;
@@ -28,15 +30,22 @@ interface UIState {
   bumpViewConfigVersion: () => void;
 }
 
+function initialLanguage(): UILanguage {
+  if (!isWeb) return 'ko';
+  const saved = readLocal('transnovel.ui_language');
+  if (saved && isUILanguage(saved)) return saved;
+  return navigator.language.startsWith('ko') ? 'ko' : 'en';
+}
+
 export const useUIStore = create<UIState>((set) => ({
   currentTab: 'translation',
   setTab: (tab) => set({ currentTab: tab }),
 
-  theme: 'dark',
+  theme: isWeb && readLocal('transnovel.theme') === 'light' ? 'light' : 'dark',
   setTheme: (theme) => set({ theme }),
   toggleTheme: () => set((s) => ({ theme: s.theme === 'dark' ? 'light' : 'dark' })),
 
-  language: 'ko',
+  language: initialLanguage(),
   setLanguage: (language) => set({ language }),
 
   toast: null,

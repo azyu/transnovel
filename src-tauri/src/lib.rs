@@ -10,12 +10,15 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .manage(services::translation_control::TranslationGate::default())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_log::Builder::default().build());
 
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
+        .manage(services::web::WebServer::default())
+        .plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
         .invoke_handler(tauri::generate_handler![
@@ -72,12 +75,29 @@ pub fn run() {
             commands::api_logs::get_api_log_detail,
             commands::api_logs::get_api_logs_count,
             commands::api_logs::clear_api_logs,
+            #[cfg(desktop)]
+            commands::web::web_server_status,
+            #[cfg(desktop)]
+            commands::web::start_web_server,
+            #[cfg(desktop)]
+            commands::web::stop_web_server,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
             tauri::async_runtime::block_on(async move {
                 if let Err(e) = db::init_db(&handle).await {
                     log::error!("Failed to initialize database: {}", e);
+                    return;
+                }
+                #[cfg(desktop)]
+                if let Err(error) = services::web::start_from_args(&handle).await {
+                    use tauri_plugin_dialog::DialogExt;
+                    log::error!("Web server startup failed: {error}");
+                    handle
+                        .dialog()
+                        .message(error)
+                        .title("TransNovel")
+                        .show(|_| {});
                 }
             });
 

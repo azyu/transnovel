@@ -3,9 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 
-use crate::commands::series::should_stop_translation;
+use super::translation_control::{TranslationEvents, TranslationGate};
 use crate::commands::settings::get_settings;
 
 #[derive(Debug, Clone, Default)]
@@ -414,14 +413,17 @@ where
     unreachable!("retry executor exhausted without an outcome")
 }
 
-async fn run_until_stop<F, T>(future: F) -> Result<Option<T>, String>
+pub(crate) async fn run_until_stop<F, T>(
+    gate: &TranslationGate,
+    future: F,
+) -> Result<Option<T>, String>
 where
     F: Future<Output = Result<T, String>>,
 {
     tokio::pin!(future);
 
     loop {
-        if should_stop_translation() {
+        if gate.stopped() {
             return Ok(None);
         }
 
@@ -430,6 +432,24 @@ where
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     }
+}
+
+pub(crate) fn emit_translation_stopped(
+    events: &impl TranslationEvents,
+    total: usize,
+    usage: &TokenUsage,
+) {
+    let _ = events.emit(
+        "translation-complete",
+        serde_json::json!({
+            "success": false,
+            "total": total,
+            "failed_count": 0,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "stopped": true
+        }),
+    );
 }
 
 pub enum ApiClient {
@@ -448,14 +468,15 @@ pub struct TranslatorService {
     use_streaming: bool,
 }
 
-struct TranslationChunkAttemptContext<'a, R: tauri::Runtime> {
+struct TranslationChunkAttemptContext<'a, E: TranslationEvents> {
     service: &'a mut TranslatorService,
     streaming_cache_writer: &'a mut StreamingCacheWriter,
     chunk_paragraphs: &'a [String],
     chunk_indices: &'a [usize],
     has_subtitle: bool,
     prompt: &'a str,
-    app_handle: &'a AppHandle<R>,
+    events: &'a E,
+    gate: &'a TranslationGate,
 }
 
 #[derive(Debug, Deserialize)]
@@ -719,10 +740,11 @@ impl TranslatorService {
         Ok(translated.join("\n"))
     }
 
-    pub async fn translate_paragraphs_streaming<R: tauri::Runtime>(
+    pub async fn translate_paragraphs_streaming<E: TranslationEvents>(
         &mut self,
         request: StreamingTranslationRequest<'_>,
-        app_handle: &AppHandle<R>,
+        events: &E,
+        gate: &TranslationGate,
     ) -> Result<Vec<String>, String> {
         let StreamingTranslationRequest {
             site,
@@ -774,7 +796,7 @@ impl TranslatorService {
 
                 for (i, (p, c)) in preprocessed.iter().zip(cached.iter()).enumerate() {
                     let original_preview: String = p.chars().take(30).collect();
-                    let _ = app_handle.emit(
+                    let _ = events.emit(
                         "debug-cache",
                         DebugCacheEvent {
                             paragraph_id: encode_paragraph_id(i, has_subtitle),
@@ -795,7 +817,7 @@ impl TranslatorService {
                     .collect();
 
                 for chunk in cached_translation_chunks(&cached, has_subtitle) {
-                    let _ = app_handle.emit("translation-chunk", chunk);
+                    let _ = events.emit("translation-chunk", chunk);
                 }
 
                 (uncached_indices, uncached_paragraphs, results)
@@ -821,7 +843,7 @@ impl TranslatorService {
                 let start = chunk_idx * chunk_size;
                 let end = std::cmp::min(start + chunk_size, uncached_paragraphs.len());
 
-                if should_stop_translation() {
+                if gate.stopped() {
                     stopped = true;
                     break;
                 }
@@ -851,7 +873,8 @@ impl TranslatorService {
                         chunk_indices,
                         has_subtitle,
                         prompt: &prompt,
-                        app_handle,
+                        events,
+                        gate,
                     };
 
                     execute_with_retries(
@@ -864,36 +887,45 @@ impl TranslatorService {
                                 > = if context.service.use_streaming {
                                     match &mut context.service.client {
                                         ApiClient::Gemini(client) => {
-                                            run_until_stop(client.translate_streaming(
-                                                context.chunk_paragraphs,
-                                                context.chunk_indices,
-                                                context.has_subtitle,
-                                                context.prompt,
-                                                context.streaming_cache_writer,
-                                                context.app_handle,
-                                            ))
+                                            run_until_stop(
+                                                context.gate,
+                                                client.translate_streaming(
+                                                    context.chunk_paragraphs,
+                                                    context.chunk_indices,
+                                                    context.has_subtitle,
+                                                    context.prompt,
+                                                    context.streaming_cache_writer,
+                                                    context.events,
+                                                ),
+                                            )
                                             .await
                                         }
                                         ApiClient::OpenAICompatible(client) => {
-                                            run_until_stop(client.translate_streaming(
-                                                context.chunk_paragraphs,
-                                                context.chunk_indices,
-                                                context.has_subtitle,
-                                                context.prompt,
-                                                context.streaming_cache_writer,
-                                                context.app_handle,
-                                            ))
+                                            run_until_stop(
+                                                context.gate,
+                                                client.translate_streaming(
+                                                    context.chunk_paragraphs,
+                                                    context.chunk_indices,
+                                                    context.has_subtitle,
+                                                    context.prompt,
+                                                    context.streaming_cache_writer,
+                                                    context.events,
+                                                ),
+                                            )
                                             .await
                                         }
                                         ApiClient::Codex(client) => {
-                                            run_until_stop(client.translate_streaming(
-                                                context.chunk_paragraphs,
-                                                context.chunk_indices,
-                                                context.has_subtitle,
-                                                context.prompt,
-                                                context.streaming_cache_writer,
-                                                context.app_handle,
-                                            ))
+                                            run_until_stop(
+                                                context.gate,
+                                                client.translate_streaming(
+                                                    context.chunk_paragraphs,
+                                                    context.chunk_indices,
+                                                    context.has_subtitle,
+                                                    context.prompt,
+                                                    context.streaming_cache_writer,
+                                                    context.events,
+                                                ),
+                                            )
                                             .await
                                         }
                                     }
@@ -901,30 +933,39 @@ impl TranslatorService {
                                     let result: Result<Option<Vec<String>>, String> =
                                         match &mut context.service.client {
                                             ApiClient::Gemini(client) => {
-                                                run_until_stop(client.translate(
-                                                    context.chunk_paragraphs,
-                                                    context.chunk_indices,
-                                                    context.has_subtitle,
-                                                    context.prompt,
-                                                ))
+                                                run_until_stop(
+                                                    context.gate,
+                                                    client.translate(
+                                                        context.chunk_paragraphs,
+                                                        context.chunk_indices,
+                                                        context.has_subtitle,
+                                                        context.prompt,
+                                                    ),
+                                                )
                                                 .await
                                             }
                                             ApiClient::OpenAICompatible(client) => {
-                                                run_until_stop(client.translate(
-                                                    context.chunk_paragraphs,
-                                                    context.chunk_indices,
-                                                    context.has_subtitle,
-                                                    context.prompt,
-                                                ))
+                                                run_until_stop(
+                                                    context.gate,
+                                                    client.translate(
+                                                        context.chunk_paragraphs,
+                                                        context.chunk_indices,
+                                                        context.has_subtitle,
+                                                        context.prompt,
+                                                    ),
+                                                )
                                                 .await
                                             }
                                             ApiClient::Codex(client) => {
-                                                run_until_stop(client.translate(
-                                                    context.chunk_paragraphs,
-                                                    context.chunk_indices,
-                                                    context.has_subtitle,
-                                                    context.prompt,
-                                                ))
+                                                run_until_stop(
+                                                    context.gate,
+                                                    client.translate(
+                                                        context.chunk_paragraphs,
+                                                        context.chunk_indices,
+                                                        context.has_subtitle,
+                                                        context.prompt,
+                                                    ),
+                                                )
                                                 .await
                                             }
                                         };
@@ -938,9 +979,10 @@ impl TranslatorService {
                             })
                         },
                         |delay| {
+                            let gate = gate.clone();
                             Box::pin(async move {
                                 matches!(
-                                    run_until_stop(async {
+                                    run_until_stop(&gate, async {
                                         tokio::time::sleep(delay).await;
                                         Ok::<(), String>(())
                                     })
@@ -949,7 +991,7 @@ impl TranslatorService {
                                 )
                             })
                         },
-                        should_stop_translation,
+                        || gate.stopped(),
                     )
                     .await
                 };
@@ -980,7 +1022,7 @@ impl TranslatorService {
                                     "[Translator] Output truncated: expected {} paragraphs, got {} ({} missing)",
                                     chunk_indices.len(), postprocessed.len(), missing_count
                                 );
-                            let _ = app_handle.emit("debug-api", serde_json::json!({
+                            let _ = events.emit("debug-api", serde_json::json!({
                                     "type": "warning",
                                     "provider": "translator",
                                     "status": 0,
@@ -1009,7 +1051,7 @@ impl TranslatorService {
                                     ));
 
                                     if !self.use_streaming {
-                                        let _ = app_handle.emit(
+                                        let _ = events.emit(
                                             "translation-chunk",
                                             TranslationChunk {
                                                 paragraph_id: encode_paragraph_id(
@@ -1086,7 +1128,7 @@ impl TranslatorService {
                         .collect::<Vec<_>>()
                         .join(" | ");
 
-                    let _ = app_handle.emit(
+                    let _ = events.emit(
                         "translation-error",
                         serde_json::json!({
                             "error_type": error_type,
@@ -1099,7 +1141,7 @@ impl TranslatorService {
                 }
             }
 
-            let stopped = stopped || should_stop_translation();
+            let stopped = stopped || gate.stopped();
             if stopped {
                 let model_used = self.provider_identity().1.to_string();
                 persist_streaming_results(StreamingPersistenceContext {
@@ -1115,22 +1157,12 @@ impl TranslatorService {
                     completion: TranslationCompletion::Clear,
                 })
                 .await?;
-                let _ = app_handle.emit(
-                    "translation-complete",
-                    serde_json::json!({
-                        "success": false,
-                        "total": paragraphs.len(),
-                        "failed_count": 0,
-                        "input_tokens": total_usage.input_tokens,
-                        "output_tokens": total_usage.output_tokens,
-                        "stopped": true
-                    }),
-                );
+                emit_translation_stopped(events, paragraphs.len(), &total_usage);
                 return Ok(results);
             }
 
             if !failed_indices.is_empty() {
-                let _ = app_handle.emit(
+                let _ = events.emit(
                     "translation-failed-paragraphs",
                     serde_json::json!({
                         "failed_indices": failed_indices,
@@ -1158,7 +1190,7 @@ impl TranslatorService {
             })
             .await?;
             let all_success = failed_indices.is_empty();
-            let _ = app_handle.emit(
+            let _ = events.emit(
                 "translation-complete",
                 serde_json::json!({
                     "success": all_success,
@@ -1169,7 +1201,7 @@ impl TranslatorService {
                 }),
             );
         } else {
-            let stopped = should_stop_translation();
+            let stopped = gate.stopped();
             let model_used = self.provider_identity().1.to_string();
             persist_streaming_results(StreamingPersistenceContext {
                 site,
@@ -1188,7 +1220,7 @@ impl TranslatorService {
                 },
             })
             .await?;
-            let _ = app_handle.emit(
+            let _ = events.emit(
                 "translation-complete",
                 serde_json::json!({
                     "success": !stopped,
@@ -1459,7 +1491,7 @@ fn parse_character_dictionary_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::series::{reset_translation_control_flags, stop_translation};
+    use crate::services::translation_control::{Control, Owner};
     use crate::commands::settings::Setting;
     use sqlx::{sqlite::SqlitePoolOptions, Row};
 
@@ -2142,15 +2174,16 @@ mod tests {
 
     #[tokio::test]
     async fn run_until_stop_returns_none_when_stop_requested_while_future_pending() {
-        reset_translation_control_flags();
-
-        let stopper = tokio::spawn(async {
+        let gate = TranslationGate::default();
+        let _job = gate.begin(Owner::Desktop).unwrap();
+        let controller = gate.clone();
+        let stopper = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            stop_translation().await.expect("stop translation");
+            controller.control(Owner::Desktop, Control::Stop).unwrap();
         });
 
         let started_at = std::time::Instant::now();
-        let result = run_until_stop(async {
+        let result = run_until_stop(&gate, async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok::<_, String>("completed")
         })
@@ -2158,7 +2191,6 @@ mod tests {
         .expect("stop check should not error");
 
         stopper.await.expect("stopper task");
-        reset_translation_control_flags();
 
         assert_eq!(result, None);
         assert!(started_at.elapsed() < Duration::from_secs(1));
@@ -2166,9 +2198,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_until_stop_returns_future_result_when_not_stopped() {
-        reset_translation_control_flags();
+        let gate = TranslationGate::default();
 
-        let result = run_until_stop(async { Ok::<_, String>("completed") })
+        let result = run_until_stop(&gate, async { Ok::<_, String>("completed") })
             .await
             .expect("future should complete");
 

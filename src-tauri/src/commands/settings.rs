@@ -5,6 +5,7 @@ use crate::db::get_pool;
 use crate::services::codex::{CodexClient, CODEX_MODELS_CLIENT_VERSION};
 use crate::services::llm_config;
 use crate::services::openai_oauth;
+use crate::services::translation_control::{Owner, TranslationGate};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiKey {
@@ -65,14 +66,25 @@ fn get_default_settings() -> Vec<Setting> {
 #[tauri::command]
 pub async fn set_setting(key: String, value: String) -> Result<(), String> {
     let pool = get_pool()?;
+    if key == "llm_providers" {
+        return openai_oauth::save_provider_settings(pool, &value).await;
+    }
+    let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
+    write_setting(&mut connection, &key, &value).await
+}
 
+pub(crate) async fn write_setting(
+    connection: &mut sqlx::SqliteConnection,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
     sqlx::query(
         "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
     )
-    .bind(&key)
-    .bind(&value)
-    .execute(pool)
+    .bind(key)
+    .bind(value)
+    .execute(connection)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -667,7 +679,9 @@ async fn reset_all_with_pool(pool: &Pool<Sqlite>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn reset_all() -> Result<(), String> {
+pub async fn reset_all(gate: tauri::State<'_, TranslationGate>) -> Result<(), String> {
+    let _job = gate.begin(Owner::Maintenance)?;
+    let _updates = openai_oauth::lock_token_updates().await;
     let pool = get_pool()?;
     reset_all_with_pool(pool).await
 }
