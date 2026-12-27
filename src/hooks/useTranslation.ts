@@ -108,79 +108,10 @@ export const mergeCharacterDictionaryEntries = (
   return mergedEntries;
 };
 
-export interface CharacterDictionaryReviewContent {
-  site: string;
-  novel_id: string;
-  chapter_number: number;
-  title: string;
-  subtitle: string;
-  translatedTitle?: string;
-  translatedSubtitle?: string;
-  paragraphs: Array<{
-    original: string;
-    translated?: string;
-  }>;
+interface StreamingTranslationResult {
+  translated: string[];
+  success: boolean;
 }
-
-export const createCharacterDictionaryReviewContent = (
-  content: ChapterContent,
-): CharacterDictionaryReviewContent => ({
-  site: content.site,
-  novel_id: content.novel_id,
-  chapter_number: content.chapter_number,
-  title: content.title,
-  subtitle: content.subtitle,
-  translatedTitle: '',
-  translatedSubtitle: '',
-  paragraphs: content.paragraphs.map((paragraph) => ({
-    original: paragraph,
-    translated: '',
-  })),
-});
-
-export const applyTranslationChunkToReviewContent = (
-  content: CharacterDictionaryReviewContent,
-  chunk: TranslationChunk,
-): void => {
-  if (chunk.paragraph_id === 'title') {
-    content.translatedTitle = chunk.text;
-    return;
-  }
-
-  if (chunk.paragraph_id === 'subtitle') {
-    content.translatedSubtitle = chunk.text;
-    return;
-  }
-
-  if (!chunk.paragraph_id.startsWith('p-')) {
-    return;
-  }
-
-  const paragraphNumber = Number.parseInt(chunk.paragraph_id.slice(2), 10);
-  if (!Number.isFinite(paragraphNumber) || paragraphNumber < 1) {
-    return;
-  }
-
-  const paragraph = content.paragraphs[paragraphNumber - 1];
-  if (paragraph) {
-    paragraph.translated = chunk.text;
-  }
-};
-
-export const buildCharacterDictionaryReviewTexts = (
-  content: CharacterDictionaryReviewContent,
-): { originals: string[]; translateds: string[] } => ({
-  originals: [
-    content.title,
-    ...(content.subtitle ? [content.subtitle] : []),
-    ...content.paragraphs.map((paragraph) => paragraph.original),
-  ],
-  translateds: [
-    content.translatedTitle || '',
-    ...(content.subtitle ? [content.translatedSubtitle || ''] : []),
-    ...content.paragraphs.map((paragraph) => paragraph.translated || ''),
-  ],
-});
 
 export const resolveCharacterDictionaryTarget = (
   dictionaryMode: 'review' | 'manual',
@@ -252,40 +183,42 @@ export const useTranslation = () => {
   }, []);
 
   const maybePrepareCharacterDictionaryReview = useCallback(async (
-    content: CharacterDictionaryReviewContent,
+    chapter: ReturnType<typeof useTranslationStore.getState>['chapter'],
+    originals: string[],
+    translateds: string[],
   ) => {
-    if (!(await isAutoProperNounDictionaryEnabled())) {
+    const isCurrentChapter = () => useTranslationStore.getState().chapter === chapter;
+    if (!chapter || chapter.chapterNumber <= 0 || !isCurrentChapter()
+      || translateds.length !== originals.length || translateds.every((text) => !text.trim())
+      || originals.some((text, index) => text.trim() !== '' && !translateds[index].trim())) {
       return;
     }
+    if (!(await isAutoProperNounDictionaryEnabled()) || !isCurrentChapter()) return;
 
-    const existingEntries = await getCharacterDictionary(content.site, content.novel_id);
-    const { originals, translateds } = buildCharacterDictionaryReviewTexts(content);
-
-    if (translateds.every((text) => !text.trim())) {
-      return;
-    }
+    const existingEntries = await getCharacterDictionary(chapter.site, chapter.novelId);
+    if (!isCurrentChapter()) return;
 
     const extractedEntries = await invoke<CharacterDictionaryEntry[]>('extract_character_dictionary_candidates', {
       request: {
-        site: content.site,
-        novelId: content.novel_id,
-        chapterNumber: content.chapter_number,
-        title: content.title,
-        subtitle: content.subtitle || null,
+        site: chapter.site,
+        novelId: chapter.novelId,
+        chapterNumber: chapter.chapterNumber,
+        title: chapter.title,
+        subtitle: chapter.subtitle || null,
         originals,
         translateds,
       },
     });
 
     const entries = filterNewProperNounEntries(existingEntries, extractedEntries);
-    if (entries.length === 0) {
+    if (entries.length === 0 || !isCurrentChapter()) {
       return;
     }
 
     setPendingCharacterDictionaryReview({
-      site: content.site,
-      novel_id: content.novel_id,
-      chapter_number: content.chapter_number,
+      site: chapter.site,
+      novel_id: chapter.novelId,
+      chapter_number: chapter.chapterNumber,
       entries,
     });
     showToast(`새 고유명사 후보 ${entries.length}개를 확인해주세요.`);
@@ -389,6 +322,7 @@ export const useTranslation = () => {
         source_url: url,
       });
 
+      const reviewChapter = useTranslationStore.getState().chapter;
       const viewedUpdate = await markViewedChapter(
         resetSensitiveInvoke,
         content.site,
@@ -414,13 +348,11 @@ export const useTranslation = () => {
       setLoading(false);
       setBatchProgress(null);
       setIsTranslating(true);
-      const reviewContent = createCharacterDictionaryReviewContent(content);
       
       const unlistenChunk = await listen<TranslationChunk>('translation-chunk', (event) => {
         const paragraphId = event.payload.paragraph_id;
         addDebugLog('chunk', `[${paragraphId}] ${event.payload.text.length} characters`);
         
-        applyTranslationChunkToReviewContent(reviewContent, event.payload);
         if (event.payload.text.trim() === '') {
           addDebugLog('warn', `Empty translation received for [${paragraphId}]`);
         }
@@ -499,12 +431,6 @@ export const useTranslation = () => {
           } catch (err) {
             addDebugLog('error', `Failed to refresh completed chapters: ${err}`);
           }
-
-          try {
-            await maybePrepareCharacterDictionaryReview(reviewContent);
-          } catch (err) {
-            addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
-          }
         } else if (!success && content.chapter_number > 0) {
           addDebugLog('warn', `Chapter ${content.chapter_number} NOT marked as completed due to ${failed_count} failed translations`);
         }
@@ -544,7 +470,7 @@ export const useTranslation = () => {
       addDebugLog('info', `${url} | Starting translation: ${allTexts.length} items (title + ${content.subtitle ? 'subtitle + ' : ''}${content.paragraphs.length} paragraphs)`);
 
       try {
-        await invoke('translate_paragraphs_streaming', {
+        const result = await invoke<StreamingTranslationResult>('translate_paragraphs_streaming', {
           request: {
             site: content.site,
             novelId: content.novel_id,
@@ -554,6 +480,12 @@ export const useTranslation = () => {
             hasSubtitle,
           },
         });
+        // Broadcast events can belong to another chapter. Only the command result identifies this translation.
+        if (result.success) {
+          void maybePrepareCharacterDictionaryReview(reviewChapter, allTexts, result.translated).catch((err) => {
+            addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
+          });
+        }
       } catch (err) {
         addDebugLog('error', `Translation error: ${err}`);
         unlistenChunk();
@@ -625,7 +557,7 @@ export const useTranslation = () => {
     });
     
     try {
-      const result = await invoke<{ translated: string[] }>('translate_paragraphs_streaming', {
+      const result = await invoke<StreamingTranslationResult>('translate_paragraphs_streaming', {
         request: { site, novelId, paragraphs, hasSubtitle, note },
       });
       return result.translated;

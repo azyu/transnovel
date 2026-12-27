@@ -17,7 +17,9 @@ User → React UI → Tauri IPC (invoke/emit) → Rust Commands → Services →
 2. Frontend `invoke('translate_paragraphs_streaming', { request })` with the source revision → TranslatorService
 3. TranslatorService: Substitution(Pre) → Cache Check → 작품별 고유명사 사전 주입 → LLM API Call → Substitution(Post) → Cache Save
 4. Successful body translations and the completion marker are transactionally persisted against the same source revision
-5. Rust `app.emit("translation-chunk", ...)` streams results back in real-time; the frontend updates paragraphs incrementally
+5. The frontend uses `translation-chunk` events to update paragraphs incrementally.
+6. The command returns `{ translated, success }` to its caller. Stopped translations return `success: false` even on a full cache hit. Every nonblank original needs a nonblank translation, including text erased by a substitution. Blank spacers do not count as failures.
+7. Automatic dictionary review uses only a successful result for the chapter that started the request. Candidates wait for an open manual editor to close. Both editors retain the original site and novel ID. A work change discards the session and its pending responses.
 
 ## 2. Tech Stack
 
@@ -176,7 +178,7 @@ src-tauri/src/
 ├── models/             # Shared data structs
 │   ├── mod.rs
 │   ├── novel.rs        # Novel, Chapter, ChapterContent, ChapterInfo, SeriesInfo, TranslationProgress
-│   ├── translation.rs  # TranslationRequest, TranslationResult, Paragraph, TranslationCache
+│   ├── translation.rs  # TranslationRequest, TranslationResult, StreamingTranslationResult, Paragraph, TranslationCache
 │   └── api_log.rs      # ApiLogEntry, ApiLogSummary
 └── db/                 # SQLite persistence
     ├── mod.rs           # init_db(), get_pool() (OnceLock<Pool<Sqlite>>), run_migrations()
@@ -258,14 +260,16 @@ translate_paragraphs_streaming()
      e. cache_translations(novel_id, pairs)                # Save to cache
      f. Emit each completed paragraph once the cache holds its exact processed text.
         Skip any paragraph already streamed with the same text. Paragraphs sharing a
-        source use one cache row. Hold the remaining chunks until step 6 succeeds.
+        source use one cache row. Hold the remaining chunks until persistence succeeds.
         Whitespace-only text counts as a failed paragraph and is never emitted.
-     g. Unless stopped, report missing indices with "translation-failed-paragraphs".
-  6. persist_translations() validates the parsed chapter source revision and canonical
+  6. Unless stopped, report missing indices with "translation-failed-paragraphs".
+     Check each nonblank original even if substitution left no text to send.
+  7. persist_translations() validates the parsed chapter source revision and canonical
      paragraph identity, then transactionally writes successful body paragraphs and
      updates the completion marker in SQLite. A stop or stream error preserves delivered
      rows for the next retry. Titles and subtitles require a successful cache write.
-  7. Emit "translation-complete" with the outcome after persistence succeeds.
+  8. Emit "translation-complete" with the outcome after persistence succeeds.
+  9. Return the translated slots and success flag to the caller.
 ```
 
 ### 4.5 API Providers

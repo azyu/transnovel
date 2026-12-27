@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use tauri::AppHandle;
 
 use crate::commands::series::reset_translation_control_flags;
-use crate::models::translation::TranslationResult;
+use crate::models::translation::{StreamingTranslationResult, TranslationResult};
 use crate::services::chapter_persistence::{
     extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
 };
@@ -121,7 +121,7 @@ pub async fn translate_paragraphs(
 pub async fn translate_paragraphs_streaming(
     app: AppHandle,
     request: TranslateParagraphsStreamingRequest,
-) -> Result<TranslateParagraphsResult, String> {
+) -> Result<StreamingTranslationResult, String> {
     reset_translation_control_flags();
     let has_subtitle = request.has_subtitle.unwrap_or(true);
     let canonical_result_length = if let Some(chapter_number) = request.chapter_number {
@@ -153,7 +153,7 @@ pub async fn translate_paragraphs_streaming(
     };
 
     let mut translator = TranslatorService::new().await?;
-    let translated = translator
+    translator
         .translate_paragraphs_streaming(
             StreamingTranslationRequest {
                 site: &request.site,
@@ -168,8 +168,7 @@ pub async fn translate_paragraphs_streaming(
             },
             &app,
         )
-        .await?;
-    Ok(TranslateParagraphsResult { translated })
+        .await
 }
 
 #[cfg(test)]

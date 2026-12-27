@@ -10,9 +10,6 @@ import { useUpdateStore } from '../stores/updateStore';
 import type { TranslationProgress } from '../types';
 import { resumeAfterResetAll, suspendForResetAll } from '../utils/resetAllGate';
 import {
-  applyTranslationChunkToReviewContent,
-  buildCharacterDictionaryReviewTexts,
-  createCharacterDictionaryReviewContent,
   filterNewProperNounEntries,
   isUpdateInstallationActive,
   markViewedChapter,
@@ -21,7 +18,7 @@ import {
 } from './useTranslation';
 
 const { invokeMock, listenMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(async (command: string) => {
+  invokeMock: vi.fn(async (command: string): Promise<unknown> => {
     if (command === 'parse_chapter') {
       return {
         site: 'syosetu',
@@ -43,10 +40,14 @@ const { invokeMock, listenMock } = vi.hoisted(() => ({
       };
     }
 
+    if (command === 'translate_paragraphs_streaming') {
+      return { success: false, translated: [] };
+    }
+
     return null;
   }),
   listenMock: vi.fn<
-    (event: string, handler: (event: { payload: unknown }) => void) => Promise<() => void>
+    (event: string, handler: (event: { payload: unknown }) => unknown) => Promise<() => void>
   >(async () => vi.fn<() => void>()),
 }));
 
@@ -295,6 +296,111 @@ describe('useTranslation interactive flow', () => {
     } finally {
       useDebugStore.setState({ addDebugLog: originalAddDebugLog });
     }
+  });
+
+  const candidate = { source_text: '葵', reading: 'あおい', target_name: '아오이' };
+  const translated = ['번역 제목', '번역 부제', '', '아오이'];
+  const runDictionaryTranslation = async (
+    result: { success: boolean; translated: string[] },
+    options: {
+      eventSuccess?: boolean | null;
+      beforeResult?: () => void;
+      onSettings?: () => void;
+      onDictionary?: () => void;
+      onExtract?: () => void;
+    } = {},
+  ) => {
+    await act(async () => root.render(createElement(TranslationHarness)));
+    await invokeMock.withImplementation(async (command) => {
+      if (command === 'parse_chapter') {
+        return {
+          site: 'syosetu', novel_id: 'n1234', chapter_number: 2, content_hash: 'revision',
+          title: '原題', subtitle: '副題', paragraphs: ['', '葵'],
+          prev_url: null, next_url: null, novel_title: '작품',
+        };
+      }
+      if (command === 'mark_episode_viewed') return null;
+      if (command === 'get_chapter_list') return { chapters: [] };
+      if (command === 'translate_paragraphs_streaming') {
+        if (options.eventSuccess !== null) {
+          const handler = (name: string) => listenMock.mock.calls.find(([event]) => event === name)![1];
+          handler('translation-chunk')({ payload: { paragraph_id: 'p-2', text: '다른 작품' } });
+          await handler('translation-complete')({
+            payload: { success: options.eventSuccess ?? true, total: 4, failed_count: 0 },
+          });
+        }
+        options.beforeResult?.();
+        return result;
+      }
+      if (command === 'get_settings') options.onSettings?.();
+      if (command === 'get_novel_character_dictionary') options.onDictionary?.();
+      if (command === 'extract_character_dictionary_candidates') {
+        options.onExtract?.();
+        return [candidate];
+      }
+      return [];
+    }, async () => {
+      await act(async () => parseAndTranslate?.('https://example.com/2'));
+    });
+  };
+
+  it.each([true, false, null])('uses only the command result for dictionary review (foreign completion=%s)', async (eventSuccess) => {
+    await runDictionaryTranslation({ success: true, translated }, { eventSuccess });
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'extract_character_dictionary_candidates')).toHaveLength(1);
+    expect(invokeMock).toHaveBeenCalledWith('extract_character_dictionary_candidates', {
+      request: {
+        site: 'syosetu', novelId: 'n1234', chapterNumber: 2, title: '原題', subtitle: '副題',
+        originals: ['原題', '副題', '', '葵'],
+        translateds: translated,
+      },
+    });
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toEqual({
+      site: 'syosetu', novel_id: 'n1234', chapter_number: 2, entries: [candidate],
+    });
+  });
+
+  it.each([
+    { reason: 'stopped with a full cache hit', success: false, translated },
+    { reason: 'partially translated', success: false, translated: ['번역 제목', '번역 부제', '', ''] },
+    { reason: 'missing nonblank source', success: true, translated: ['번역 제목', '번역 부제', '', '  '] },
+    { reason: 'truncated', success: true, translated: ['번역 제목'] },
+    { reason: 'blank', success: true, translated: ['', ' ', '', ''] },
+  ])('skips dictionary extraction for a $reason result despite a foreign success event', async (result) => {
+    await runDictionaryTranslation(result);
+    expect(invokeMock).not.toHaveBeenCalledWith('extract_character_dictionary_candidates', expect.anything());
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toBeNull();
+  });
+
+  it.each(['beforeResult', 'onSettings', 'onDictionary'] as const)(
+    'skips extraction when the same chapter is reopened during %s',
+    async (stage) => {
+      const reopen = vi.fn(() => {
+        const store = useTranslationStore.getState();
+        store.setChapterContent(store.getChapterContent());
+      });
+      await runDictionaryTranslation({ success: true, translated }, { [stage]: reopen });
+      expect(reopen).toHaveBeenCalledOnce();
+      if (stage === 'onSettings') {
+        expect(invokeMock).not.toHaveBeenCalledWith('get_novel_character_dictionary', expect.anything());
+      }
+      expect(invokeMock).not.toHaveBeenCalledWith('extract_character_dictionary_candidates', expect.anything());
+      expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toBeNull();
+    },
+  );
+
+  it('does not replace a new work’s dictionary review with a late extraction', async () => {
+    const nextReview = { site: 'nocturne', novel_id: 'n1234', chapter_number: 2, entries: [] };
+    await runDictionaryTranslation({ success: true, translated }, {
+      onExtract: () => {
+        const chapter = useTranslationStore.getState().chapter!;
+        useTranslationStore.setState({
+          chapter: { ...chapter, site: nextReview.site },
+          pendingCharacterDictionaryReview: nextReview,
+        });
+      },
+    });
+    expect(invokeMock).toHaveBeenCalledWith('extract_character_dictionary_candidates', expect.anything());
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toBe(nextReview);
   });
 
   it('clears completed batch state before an interactive retry becomes active', async () => {
@@ -853,44 +959,6 @@ describe('mergeCharacterDictionaryEntries', () => {
         note: '주인공',
       },
     ]);
-  });
-});
-
-describe('createCharacterDictionaryReviewContent', () => {
-  it('captures translated chunks against the completed chapter snapshot', () => {
-    const reviewContent = createCharacterDictionaryReviewContent({
-      site: 'syosetu',
-      novel_id: 'n1234',
-      chapter_number: 7,
-      content_hash: 'test-content-hash',
-      title: '原題',
-      subtitle: '副題',
-      paragraphs: ['一段落', '二段落'],
-      prev_url: null,
-      next_url: null,
-      novel_title: null,
-    });
-
-    applyTranslationChunkToReviewContent(reviewContent, {
-      paragraph_id: 'title',
-      text: '번역 제목',
-      is_complete: true,
-    });
-    applyTranslationChunkToReviewContent(reviewContent, {
-      paragraph_id: 'subtitle',
-      text: '번역 부제',
-      is_complete: true,
-    });
-    applyTranslationChunkToReviewContent(reviewContent, {
-      paragraph_id: 'p-2',
-      text: '둘째 문단 번역',
-      is_complete: true,
-    });
-
-    expect(buildCharacterDictionaryReviewTexts(reviewContent)).toEqual({
-      originals: ['原題', '副題', '一段落', '二段落'],
-      translateds: ['번역 제목', '번역 부제', '', '둘째 문단 번역'],
-    });
   });
 });
 
