@@ -122,9 +122,13 @@ impl EndSignal {
         owner: Owner,
     ) -> Result<(), &'static str> {
         let stopped = gate.control(owner, Control::Stop);
-        // In a task of its own: the browser client can disconnect while its Stop waits
-        // for a result that is being stored, and the end must still happen.
-        let _ = tokio::spawn(async move { drop(self.end().await) }).await;
+        // The desktop window requests every background translation, so its Stop always
+        // ends them. A browser client ends them only with the Stop of its own job.
+        if stopped.is_ok() || owner == Owner::Desktop {
+            // In a task of its own: the browser client can disconnect while its Stop
+            // waits for a result that is being stored, and the end must still happen.
+            let _ = tokio::spawn(async move { drop(self.end().await) }).await;
+        }
         stopped
     }
 }
@@ -136,10 +140,10 @@ pub(crate) async fn end_background_translations() -> BackgroundEnd {
     BACKGROUND_END.end().await
 }
 
-/// The Stop of the desktop and of the browser client. Stops the job of `owner`, and
-/// ends the background translations that were requested before: the job can be waiting
-/// for one of them, and that one must not go on to translate the chapter that the
-/// reader stopped.
+/// The Stop of the desktop and of the browser client. Stops the job of `owner`. A Stop
+/// that stops a job, and every Stop of the desktop window, also ends the background
+/// translations that were requested before: the job can be waiting for one of them,
+/// and that one must not go on to translate the chapter that the reader stopped.
 pub(crate) async fn stop_job(gate: &TranslationGate, owner: Owner) -> Result<(), &'static str> {
     BACKGROUND_END.stop_job(gate, owner).await
 }
@@ -552,6 +556,32 @@ mod tests {
         let requested = signal.mark().await;
         assert!(signal.stop_job(&gate, Owner::Desktop).await.is_err());
         assert!(requested.stopped());
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn a_browser_stop_ends_the_background_work_only_with_a_job_of_its_own() {
+        let signal = end_signal();
+        let gate = TranslationGate::default();
+        let browser = Owner::Browser(uuid::Uuid::new_v4());
+        let other_tab = Owner::Browser(uuid::Uuid::new_v4());
+        let requested = signal.mark().await;
+
+        // No job runs: the Stop of a stale tab is rejected and ends nothing.
+        assert!(signal.stop_job(&gate, other_tab).await.is_err());
+        assert!(!requested.stopped());
+
+        // The job of another client runs.
+        let job = gate.begin(browser).expect("begin the job");
+        assert!(signal.stop_job(&gate, other_tab).await.is_err());
+        assert!(!gate.stopped());
+        assert!(!requested.stopped());
+
+        // The owner stops its job, which can be waiting behind a background translation.
+        assert_eq!(signal.stop_job(&gate, browser).await, Ok(()));
+        assert!(gate.stopped());
+        assert!(requested.stopped());
+        drop(job);
     }
 
     #[tokio::test]
