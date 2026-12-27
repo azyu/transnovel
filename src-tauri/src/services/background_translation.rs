@@ -9,6 +9,8 @@ use std::future::Future;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use regex::Regex;
+
 use crate::commands::parser::fetch_and_persist_chapter;
 use crate::commands::series::stop_request_count;
 use crate::db::get_pool;
@@ -158,7 +160,36 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
 /// with its provider request. A call that waits for its chapter, or still fetches, ends
 /// before it translates; a running fetch is not interrupted. Otherwise a chapter that
 /// the reader stopped would be translated, and paid for, as soon as its claim is free.
+///
+/// The error text is safe to show and to log: credentials are removed from it.
 pub async fn translate_chapter_in_background(url: &str) -> Result<(), String> {
+    translate_chapter(url)
+        .await
+        .map_err(|error| redact_credentials(&error))
+}
+
+/// Removes API keys and tokens from an error text. The Gemini client puts the API key in
+/// the request URL, and a transport error prints that URL.
+pub(crate) fn redact_credentials(text: &str) -> String {
+    const REDACTED: &str = "[redacted]";
+    let rules = [
+        (
+            r#"(?i)\b((?:api[_-]?key|key|access_token|refresh_token|id_token|token)=)[^&\s"'<>)]+"#,
+            "${1}[redacted]",
+        ),
+        (r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+", "${1}[redacted]"),
+        (r"\bAIza[0-9A-Za-z_-]{16,}", REDACTED),
+        (r"\bsk-[A-Za-z0-9_-]{8,}", REDACTED),
+    ];
+    let mut redacted = text.to_string();
+    for (pattern, replacement) in rules {
+        let pattern = Regex::new(pattern).expect("credential pattern is a valid regex");
+        redacted = pattern.replace_all(&redacted, replacement).into_owned();
+    }
+    redacted
+}
+
+async fn translate_chapter(url: &str) -> Result<(), String> {
     let stops_at_request = stop_request_count();
     let stopped = || stop_request_count() != stops_at_request;
     let cancelled = || "번역이 취소되었습니다.".to_string();
@@ -241,6 +272,35 @@ mod tests {
 
     fn texts(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn credentials_are_redacted_from_error_text() {
+        for (text, leaked) in [
+            (
+                "API 요청 실패: error sending request for url (https://host/v1/models/m:generateContent?key=AIzaSyA-abcdefghijklmnop)",
+                "AIzaSyA-abcdefghijklmnop",
+            ),
+            (
+                "error sending request for url (https://host/v1/models/m:streamGenerateContent?alt=sse&key=short-key)",
+                "short-key",
+            ),
+            ("401: Authorization: Bearer eyJhbGciOi.payload.sig rejected", "eyJhbGciOi"),
+            ("Incorrect API key provided: sk-proj-abcdef123456", "sk-proj-abcdef123456"),
+            ("refresh failed: refresh_token=rt_12345&client_id=app", "rt_12345"),
+            ("bad key AIzaSyBcdefghijklmnopqrstu in body", "AIzaSyBcdefghijklmnopqrstu"),
+        ] {
+            let redacted = redact_credentials(text);
+            assert!(!redacted.contains(leaked), "{redacted}");
+            assert!(redacted.contains("[redacted]"), "{redacted}");
+        }
+        // Text without credentials is unchanged, so the log stays useful.
+        assert_eq!(
+            redact_credentials("HTTP 오류: 503 Service Unavailable"),
+            "HTTP 오류: 503 Service Unavailable"
+        );
+        let redacted = redact_credentials("url (https://host/path?alt=sse&key=abc)");
+        assert_eq!(redacted, "url (https://host/path?alt=sse&key=[redacted])");
     }
 
     #[test]
