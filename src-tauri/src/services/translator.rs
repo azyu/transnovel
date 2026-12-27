@@ -1093,8 +1093,10 @@ impl TranslatorService {
                             total_usage.input_tokens += u.input_tokens;
                             total_usage.output_tokens += u.output_tokens;
                         }
+                        // A blank entry is a paragraph that the provider left out. A
+                        // rule that matches the empty text must not fill it.
                         let postprocessed: Vec<String> =
-                            self.substitution.apply_to_paragraphs(&translated);
+                            self.substitution.apply_to_translations(&translated);
                         let mut chunk_failed_indices: Vec<usize> = Vec::new();
                         let mut completed_pairs: Vec<(String, String)> = Vec::new();
 
