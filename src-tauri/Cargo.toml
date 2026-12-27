@@ -66,10 +66,14 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+subtle = "2"
+tokio-util = { version = "0.7", features = ["rt"] }
 # Minor-pinned: services/updater.rs uses configure_client, whose reqwest may change in minor releases.
 tauri-plugin-updater = "~2.14"
 
 [dev-dependencies]
+tauri = { version = "2.9.5", features = ["test"] }
 # Same provider tauri-plugin-updater installs before building its client.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 

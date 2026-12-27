@@ -1,13 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 
-use crate::commands::series::reset_translation_control_flags;
 use crate::models::translation::TranslationResult;
 use crate::services::chapter_persistence::{
     extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
 };
-use crate::services::translator::{StreamingTranslationRequest, TranslatorService};
+use crate::services::translation_control::{Job, Owner, TranslationEvents, TranslationGate};
+use crate::services::translator::{
+    emit_translation_stopped, run_until_stop, StreamingTranslationRequest, TokenUsage,
+    TranslatorService,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TranslateChapterRequest {
@@ -72,8 +75,10 @@ fn validate_indexed_paragraphs(
 
 #[tauri::command]
 pub async fn translate_chapter(
+    gate: State<'_, TranslationGate>,
     request: TranslateChapterRequest,
 ) -> Result<TranslationResult, String> {
+    let _job = gate.begin(Owner::Desktop)?;
     let mut translator = TranslatorService::new().await?;
     translator
         .translate_chapter(&request.novel_id, request.chapter_number)
@@ -82,11 +87,13 @@ pub async fn translate_chapter(
 
 #[tauri::command]
 pub async fn translate_text(
+    gate: State<'_, TranslationGate>,
     site: String,
     novel_id: String,
     text: String,
     note: Option<String>,
 ) -> Result<TranslateTextResult, String> {
+    let _job = gate.begin(Owner::Desktop)?;
     let mut translator = TranslatorService::new().await?;
     let translated = translator
         .translate_text(&site, &novel_id, &text, note.as_deref())
@@ -98,12 +105,14 @@ pub async fn translate_text(
 
 #[tauri::command]
 pub async fn translate_paragraphs(
+    gate: State<'_, TranslationGate>,
     site: String,
     novel_id: String,
     paragraphs: Vec<String>,
     has_subtitle: Option<bool>,
     note: Option<String>,
 ) -> Result<TranslateParagraphsResult, String> {
+    let _job = gate.begin(Owner::Desktop)?;
     let mut translator = TranslatorService::new().await?;
     let translated = translator
         .translate_paragraphs(
@@ -120,9 +129,18 @@ pub async fn translate_paragraphs(
 #[tauri::command]
 pub async fn translate_paragraphs_streaming(
     app: AppHandle,
+    gate: State<'_, TranslationGate>,
     request: TranslateParagraphsStreamingRequest,
 ) -> Result<TranslateParagraphsResult, String> {
-    reset_translation_control_flags();
+    let job = gate.begin(Owner::Desktop)?;
+    run_streaming_translation(&app, &job, request).await
+}
+
+pub(crate) async fn run_streaming_translation(
+    events: &impl TranslationEvents,
+    job: &Job,
+    request: TranslateParagraphsStreamingRequest,
+) -> Result<TranslateParagraphsResult, String> {
     let has_subtitle = request.has_subtitle.unwrap_or(true);
     let canonical_result_length = if let Some(chapter_number) = request.chapter_number {
         let expected_content_hash = request
@@ -152,7 +170,13 @@ pub async fn translate_paragraphs_streaming(
         None
     };
 
-    let mut translator = TranslatorService::new().await?;
+    let Some(mut translator) = run_until_stop(&job.gate, TranslatorService::new()).await? else {
+        let total = request.paragraphs.len();
+        emit_translation_stopped(events, total, &TokenUsage::default());
+        return Ok(TranslateParagraphsResult {
+            translated: vec![String::new(); canonical_result_length.unwrap_or(total)],
+        });
+    };
     let translated = translator
         .translate_paragraphs_streaming(
             StreamingTranslationRequest {
@@ -166,7 +190,8 @@ pub async fn translate_paragraphs_streaming(
                 content_hash: request.content_hash.as_deref(),
                 canonical_result_length,
             },
-            &app,
+            events,
+            &job.gate,
         )
         .await?;
     Ok(TranslateParagraphsResult { translated })

@@ -10,6 +10,8 @@ import { useUIStore } from './stores/uiStore';
 import { useTauriEvents } from './hooks/useTauriEvents';
 import { useWatchlist } from './hooks/useWatchlist';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { isWeb } from './platform/runtime';
+import { writeLocal } from './utils/storage';
 
 function App() {
   const currentTab = useUIStore((s) => s.currentTab);
@@ -20,11 +22,15 @@ function App() {
   useKeyboardShortcuts();
 
   useEffect(() => {
+    if (isWeb) writeLocal('transnovel.theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
     void loadWatchlistOnStartup();
   }, [loadWatchlistOnStartup]);
 
   return (
-    <div className={`flex flex-col h-screen font-sans selection:bg-blue-500/30 transition-colors duration-200 ${
+    <div className={`flex flex-col h-screen supports-[height:100dvh]:h-dvh font-sans selection:bg-blue-500/30 transition-colors duration-200 ${
       theme === 'dark' ? 'bg-slate-900 text-slate-200' : 'bg-gray-50 text-gray-900'
     }`}>
       <Header />
@@ -70,7 +76,7 @@ function App() {
       
       <StatusBar />
       <Toast />
-      <AppUpdateController />
+      {!isWeb && <AppUpdateController />}
     </div>
   );
 }

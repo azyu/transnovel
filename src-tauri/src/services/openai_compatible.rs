@@ -4,7 +4,6 @@ use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter};
 
 use super::api_logger;
 use super::paragraph::{
@@ -12,6 +11,7 @@ use super::paragraph::{
     parse_translated_paragraphs_by_indices,
 };
 use super::sse::{parse_sse_data_line, SseLineBuffer};
+use super::translation_control::TranslationEvents;
 use super::translator::{StreamingCacheWriter, TokenUsage};
 use crate::models::api_log::ApiLogEntry;
 
@@ -362,14 +362,14 @@ impl OpenAICompatibleClient {
         parse_translated_paragraphs_by_indices(&text, original_indices, has_subtitle)
     }
 
-    pub async fn translate_streaming<R: tauri::Runtime>(
+    pub async fn translate_streaming<E: TranslationEvents>(
         &self,
         paragraphs: &[String],
         original_indices: &[usize],
         has_subtitle: bool,
         system_prompt: &str,
         cache_writer: &mut StreamingCacheWriter,
-        app_handle: &AppHandle<R>,
+        events: &E,
     ) -> Result<(Vec<String>, Option<TokenUsage>), String> {
         let url = self.build_url();
 
@@ -390,7 +390,7 @@ impl OpenAICompatibleClient {
         let request = self.build_request(&full_prompt, true);
 
         let request_json = serde_json::to_string_pretty(&request).unwrap_or_default();
-        let _ = app_handle.emit(
+        let _ = events.emit(
             "debug-api",
             serde_json::json!({
                 "type": "request",
@@ -436,7 +436,7 @@ impl OpenAICompatibleClient {
 
         if !status.is_success() {
             let error_text = response.text().await.unwrap_or_default();
-            let _ = app_handle.emit(
+            let _ = events.emit(
                 "debug-api",
                 serde_json::json!({
                     "type": "response",
@@ -481,7 +481,7 @@ impl OpenAICompatibleClient {
                     has_subtitle,
                     &mut emitted_indices,
                     cache_writer,
-                    app_handle,
+                    events,
                 )
                 .await;
             }
@@ -496,7 +496,7 @@ impl OpenAICompatibleClient {
                 has_subtitle,
                 &mut emitted_indices,
                 cache_writer,
-                app_handle,
+                events,
             )
             .await;
         }
@@ -510,7 +510,7 @@ impl OpenAICompatibleClient {
         let entry = log_entry;
         let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
 
-        let _ = app_handle.emit(
+        let _ = events.emit(
             "debug-api",
             serde_json::json!({
                 "type": "response",
@@ -587,7 +587,7 @@ impl OpenAiCompatibleStreamParser {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn apply_openai_compatible_delta<R: tauri::Runtime>(
+async fn apply_openai_compatible_delta<E: TranslationEvents>(
     delta: OpenAiCompatibleStreamDelta,
     full_text: &mut String,
     final_usage: &mut Option<TokenUsage>,
@@ -595,7 +595,7 @@ async fn apply_openai_compatible_delta<R: tauri::Runtime>(
     has_subtitle: bool,
     emitted_indices: &mut std::collections::HashSet<usize>,
     cache_writer: &mut StreamingCacheWriter,
-    app_handle: &AppHandle<R>,
+    events: &E,
 ) {
     if let Some(usage) = delta.usage {
         *final_usage = Some(usage);
@@ -610,7 +610,7 @@ async fn apply_openai_compatible_delta<R: tauri::Runtime>(
                 accept_streamed_chunk(chunk, original_indices, has_subtitle, emitted_indices)
             {
                 cache_writer.cache_completed_chunk(&chunk).await;
-                let _ = app_handle.emit("translation-chunk", chunk);
+                let _ = events.emit("translation-chunk", chunk);
             }
         }
     }

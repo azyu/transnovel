@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '../../platform/client';
 import { message } from '@tauri-apps/plugin-dialog';
+import { isWeb } from '../../platform/runtime';
 import { UrlInput } from './UrlInput';
 import { saveUrlHistory } from '../../utils/urlHistory';
 import { ParagraphList } from './ParagraphList';
@@ -186,11 +187,19 @@ export const TranslationView: React.FC = () => {
           include_original: includeOriginal,
         },
       });
+      if (isWeb) {
+        showToast(localeMessages.common.web.download);
+        return;
+      }
       await message(localeMessages.translation.saveResult.successMessage(path), {
         title: localeMessages.translation.saveResult.successTitle,
       });
     } catch (err) {
       const errorMessage = String(err);
+      if (isWeb) {
+        showError(localeMessages.translation.saveResult.failureTitle, errorMessage);
+        throw err;
+      }
       if (!errorMessage.includes('취소')) {
         await message(localeMessages.translation.saveResult.failureMessage(String(err)), {
           title: localeMessages.translation.saveResult.failureTitle,
@@ -333,16 +342,18 @@ export const TranslationView: React.FC = () => {
               aria-atomic="true"
               className="text-yellow-500/80 text-sm mt-1"
             >
-              {localeMessages.translation.llmConfig.requiredDescription}
+              {isWeb ? localeMessages.common.web.hostSettings : localeMessages.translation.llmConfig.requiredDescription}
             </p>
-            <Button className="mt-3" size="sm" onClick={() => setTab('settings')}>
-              {localeMessages.translation.llmConfig.openSettings}
-            </Button>
+            {!isWeb && (
+              <Button className="mt-3" size="sm" onClick={() => setTab('settings')}>
+                {localeMessages.translation.llmConfig.openSettings}
+              </Button>
+            )}
           </div>
         </div>
       )}
       
-      <div className="p-6 pb-0">
+      <div className="p-3 pb-0 sm:p-6 sm:pb-0">
         <UrlInput
           historyKey="url_history_chapter"
           translationEnabled={apiConfigured === true}
@@ -350,7 +361,7 @@ export const TranslationView: React.FC = () => {
         />
       </div>
 
-      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto p-6">
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto p-2 sm:p-6">
         {chapter ? (
           <div className="space-y-8">
             <header className={`border-b pb-6 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>

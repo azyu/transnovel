@@ -6,6 +6,7 @@ use crate::services::character_dictionary::{
     save_novel_character_dictionary as save_novel_character_dictionary_entries,
     CharacterDictionaryEntry,
 };
+use crate::services::translation_control::{Job, Owner, TranslationGate};
 use crate::services::translator::TranslatorService;
 
 #[derive(Debug, Serialize)]
@@ -48,6 +49,14 @@ pub async fn save_novel_character_dictionary(
 
 #[tauri::command]
 pub async fn extract_character_dictionary_candidates(
+    gate: tauri::State<'_, TranslationGate>,
+    request: ExtractCharacterDictionaryCandidatesRequest,
+) -> Result<Vec<CharacterDictionaryEntry>, String> {
+    run_dictionary_extraction(gate.begin(Owner::Dictionary)?, request).await
+}
+
+pub(crate) async fn run_dictionary_extraction(
+    _job: Job,
     request: ExtractCharacterDictionaryCandidatesRequest,
 ) -> Result<Vec<CharacterDictionaryEntry>, String> {
     let mut translator = TranslatorService::new().await?;
