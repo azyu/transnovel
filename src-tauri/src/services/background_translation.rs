@@ -16,6 +16,7 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::commands::parser::{fetch_chapter, FetchedChapter};
 use crate::db::get_pool;
+use crate::models::novel::ChapterContent;
 use crate::parsers::ParsedUrl;
 use crate::services::cache::cache_translations_with_pool;
 use crate::services::chapter_persistence::{
@@ -370,13 +371,7 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
     ensure_fetched_chapter_is_current_with_pool(get_pool()?, fetched.as_upsert(), &before_fetch)
         .await?;
 
-    let title = fetched.content.title.clone().unwrap_or_default();
-    let subtitle = fetched.content.subtitle.clone().unwrap_or_default();
-    let body = extract_chapter_paragraphs(&fetched.content.content);
-
-    // The interactive flow sends a subtitle entry only when the chapter has one.
-    let has_subtitle = !subtitle.is_empty();
-    let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body);
+    let (texts, has_subtitle) = chapter_texts(&fetched.content)?;
     let mut translator = TranslatorService::new().await?;
     // Nobody reads this translation while it arrives. An answer that the provider cut
     // off must fail here instead of being stored as a finished chapter.
@@ -418,6 +413,23 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
     )
     .await?
     .ok_or_else(cancelled)
+}
+
+/// The texts that a background translation of `content` sends, and whether they have a
+/// subtitle entry. A chapter without a body paragraph is an error. A parser can find the
+/// body element of a page and still return no paragraph, and a store of that would
+/// replace the stored chapter, delete its translations, and mark the chapter as completed.
+fn chapter_texts(content: &ChapterContent) -> Result<(Vec<String>, bool), String> {
+    let body = extract_chapter_paragraphs(&content.content);
+    if body.is_empty() {
+        return Err("챕터 본문이 비어 있어 미리 번역하지 않았습니다.".to_string());
+    }
+    let title = content.title.clone().unwrap_or_default();
+    let subtitle = content.subtitle.clone().unwrap_or_default();
+    // The interactive flow sends a subtitle entry only when the chapter has one.
+    let has_subtitle = !subtitle.is_empty();
+    let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body);
+    Ok((texts, has_subtitle))
 }
 
 struct FinishedTranslation<'a> {
@@ -522,7 +534,6 @@ mod tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
-    use crate::models::novel::ChapterContent;
     use crate::services::cache::TranslationCacheContext;
     use crate::services::chapter_persistence::{
         persist_translations_with_pool, stored_chapter_revisions_with_pool,
@@ -757,6 +768,46 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("read the title of the work")
+    }
+
+    #[test]
+    fn a_chapter_without_a_body_paragraph_is_not_translated_in_the_background() {
+        // A parser found the body element of the page, but no paragraph with text in it.
+        for body in ["", "<div></div>", "<p> </p><p></p>"] {
+            let error = chapter_texts(&fetched(body).content)
+                .expect_err("a chapter without a body must not be translated");
+            assert!(error.contains("본문이 비어"), "{body:?}: {error}");
+        }
+
+        // A subtitle is not a body paragraph.
+        let with_subtitle = ChapterContent {
+            subtitle: Some("副題".to_string()),
+            ..fetched("").content
+        };
+        assert!(chapter_texts(&with_subtitle).is_err());
+    }
+
+    #[test]
+    fn the_texts_of_a_chapter_are_its_title_its_subtitle_and_its_body() {
+        let texts = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| text.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            chapter_texts(&fetched("<p>本文</p>").content),
+            Ok((texts(&["題", "本文"]), false))
+        );
+        let with_subtitle = ChapterContent {
+            subtitle: Some("副題".to_string()),
+            ..fetched("<p>本文</p>").content
+        };
+        assert_eq!(
+            chapter_texts(&with_subtitle),
+            Ok((texts(&["題", "副題", "本文"]), true))
+        );
     }
 
     #[tokio::test]
