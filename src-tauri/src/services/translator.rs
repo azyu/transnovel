@@ -285,6 +285,26 @@ async fn persist_streaming_results(context: StreamingPersistenceContext<'_>) -> 
     .await
 }
 
+/// The payload of the `translation-complete` event. A translation that a Stop ended is
+/// never reported as a success, also when the Stop arrived while its complete result was
+/// saved: the frontend starts follow-up work, such as the next-chapter prefetch, on a
+/// success.
+pub(crate) fn completion_payload(
+    total: usize,
+    failed_count: usize,
+    usage: &TokenUsage,
+    stopped: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "success": failed_count == 0 && !stopped,
+        "total": total,
+        "failed_count": failed_count,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "stopped": stopped
+    })
+}
+
 #[derive(Clone, Serialize)]
 pub struct DebugCacheEvent {
     pub paragraph_id: String,
@@ -1128,14 +1148,7 @@ impl TranslatorService {
                 .await?;
                 let _ = app_handle.emit(
                     "translation-complete",
-                    serde_json::json!({
-                        "success": false,
-                        "total": paragraphs.len(),
-                        "failed_count": 0,
-                        "input_tokens": total_usage.input_tokens,
-                        "output_tokens": total_usage.output_tokens,
-                        "stopped": true
-                    }),
+                    completion_payload(paragraphs.len(), 0, &total_usage, true),
                 );
                 return Ok(results);
             }
@@ -1168,16 +1181,15 @@ impl TranslatorService {
                 },
             })
             .await?;
-            let all_success = failed_indices.is_empty();
             let _ = app_handle.emit(
                 "translation-complete",
-                serde_json::json!({
-                    "success": all_success,
-                    "total": paragraphs.len(),
-                    "failed_count": failed_indices.len(),
-                    "input_tokens": total_usage.input_tokens,
-                    "output_tokens": total_usage.output_tokens
-                }),
+                completion_payload(
+                    paragraphs.len(),
+                    failed_indices.len(),
+                    &total_usage,
+                    // A Stop that arrived while the result was saved.
+                    should_stop_translation(),
+                ),
             );
         } else {
             let stopped = should_stop_translation();
@@ -1201,14 +1213,13 @@ impl TranslatorService {
             .await?;
             let _ = app_handle.emit(
                 "translation-complete",
-                serde_json::json!({
-                    "success": !stopped,
-                    "total": paragraphs.len(),
-                    "failed_count": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "stopped": stopped
-                }),
+                completion_payload(
+                    paragraphs.len(),
+                    0,
+                    &TokenUsage::default(),
+                    // Also a Stop that arrived while the result was saved.
+                    stopped || should_stop_translation(),
+                ),
             );
         }
 
@@ -1896,6 +1907,23 @@ mod tests {
         .await
         .expect("read retried cache write");
         assert_eq!(translated, "CANONICAL result");
+    }
+
+    #[test]
+    fn a_stopped_translation_is_never_reported_as_a_success() {
+        let usage = TokenUsage::default();
+        // A Stop while the complete result was saved: no failed paragraph, but stopped.
+        let stopped = completion_payload(3, 0, &usage, true);
+        assert_eq!(stopped["success"], false);
+        assert_eq!(stopped["stopped"], true);
+
+        let complete = completion_payload(3, 0, &usage, false);
+        assert_eq!(complete["success"], true);
+        assert_eq!(complete["stopped"], false);
+
+        let failed = completion_payload(3, 1, &usage, false);
+        assert_eq!(failed["success"], false);
+        assert_eq!(failed["failed_count"], 1);
     }
 
     #[test]

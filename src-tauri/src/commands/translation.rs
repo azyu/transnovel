@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use crate::commands::series::{reset_translation_control_flags, should_stop_translation};
 use crate::models::translation::TranslationResult;
@@ -10,7 +10,9 @@ use crate::services::background_translation::{
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
 };
-use crate::services::translator::{StreamingTranslationRequest, TranslatorService};
+use crate::services::translator::{
+    completion_payload, StreamingTranslationRequest, TokenUsage, TranslatorService,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TranslateChapterRequest {
@@ -156,6 +158,17 @@ pub async fn translate_paragraphs_streaming(
             should_stop_translation,
         )
         .await;
+        if chapter_claim.is_none() {
+            // A Stop arrived during the wait. Another task still holds the chapter, so
+            // this request ends here: it reads and stores nothing.
+            let _ = app.emit(
+                "translation-complete",
+                completion_payload(request.paragraphs.len(), 0, &TokenUsage::default(), true),
+            );
+            return Ok(TranslateParagraphsResult {
+                translated: vec![String::new(); canonical.len()],
+            });
+        }
         Some(canonical.len())
     } else {
         if request.content_hash.is_some() || request.original_indices.is_some() {
