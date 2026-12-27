@@ -134,7 +134,16 @@ describe('TranslationView translation flow', () => {
     vi.clearAllMocks();
   });
 
-  it('does not send or stop anything in the backend when Stop is pressed before the request', async () => {
+  it('does not send the request when Stop is pressed before it, and ends the background work', async () => {
+    // A prefetch of this chapter can be running. The backend ends the background work
+    // and then rejects the Stop, because the interactive job does not exist yet.
+    const backend = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'stop_translation') {
+        throw new Error('번역을 시작한 창에서만 제어할 수 있습니다.');
+      }
+      return backend(command);
+    });
     let release: () => void = () => {};
     listenGate = new Promise<void>((resolve) => {
       release = resolve;
@@ -146,7 +155,7 @@ describe('TranslationView translation flow', () => {
       release();
     });
 
-    expect(calls('stop_translation')).toHaveLength(0);
+    expect(calls('stop_translation')).toHaveLength(1);
     expect(calls('translate_paragraphs_streaming')).toHaveLength(0);
     expect(calls('prefetch_chapter_translation')).toHaveLength(0);
     expect(useTranslationStore.getState().isTranslating).toBe(false);

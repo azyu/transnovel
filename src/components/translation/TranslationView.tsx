@@ -142,7 +142,12 @@ export const TranslationView: React.FC = () => {
 
   const handleStop = async () => {
     setIsStopping(true);
-    if (cancelUnsentTranslation()) return;
+    if (cancelUnsentTranslation()) {
+      // A prefetch of this chapter can be running. The backend ends the background work
+      // and then rejects the Stop, because the interactive job does not exist yet.
+      if (!isWeb) void invoke('stop_translation').catch(() => {});
+      return;
+    }
     try {
       await invoke('stop_translation');
     } catch (err) {
