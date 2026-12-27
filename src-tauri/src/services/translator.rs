@@ -30,7 +30,9 @@ use crate::services::character_dictionary::{
 use crate::services::codex::CodexClient;
 use crate::services::gemini::GeminiClient;
 use crate::services::openai_compatible::OpenAICompatibleClient;
-use crate::services::paragraph::{decode_paragraph_id, encode_paragraph_id, TranslationChunk};
+use crate::services::paragraph::{
+    decode_paragraph_id, encode_paragraph_id, TranslationChunk, UnterminatedParagraph,
+};
 use crate::services::substitution::SubstitutionService;
 
 pub struct StreamingCacheWriter {
@@ -446,6 +448,8 @@ pub struct TranslatorService {
     substitutions: String,
     substitution: SubstitutionService,
     use_streaming: bool,
+    /// Applies to `translate_paragraphs`; see `reject_unterminated_paragraphs`.
+    unterminated: UnterminatedParagraph,
 }
 
 struct TranslationChunkAttemptContext<'a, R: tauri::Runtime> {
@@ -558,6 +562,7 @@ impl TranslatorService {
             substitutions: settings.substitutions.clone(),
             substitution: SubstitutionService::from_config(&settings.substitutions),
             use_streaming: settings.use_streaming,
+            unterminated: UnterminatedParagraph::Accept,
         })
     }
     async fn load_settings() -> Result<TranslatorSettings, String> {
@@ -653,6 +658,7 @@ impl TranslatorService {
                             &uncached_indices,
                             has_subtitle,
                             &prompt,
+                            self.unterminated,
                         )
                         .await?
                 }
@@ -663,6 +669,7 @@ impl TranslatorService {
                             &uncached_indices,
                             has_subtitle,
                             &prompt,
+                            self.unterminated,
                         )
                         .await?
                 }
@@ -673,6 +680,7 @@ impl TranslatorService {
                             &uncached_indices,
                             has_subtitle,
                             &prompt,
+                            self.unterminated,
                         )
                         .await?
                 }
@@ -906,6 +914,7 @@ impl TranslatorService {
                                                     context.chunk_indices,
                                                     context.has_subtitle,
                                                     context.prompt,
+                                                    UnterminatedParagraph::Accept,
                                                 ))
                                                 .await
                                             }
@@ -915,6 +924,7 @@ impl TranslatorService {
                                                     context.chunk_indices,
                                                     context.has_subtitle,
                                                     context.prompt,
+                                                    UnterminatedParagraph::Accept,
                                                 ))
                                                 .await
                                             }
@@ -924,6 +934,7 @@ impl TranslatorService {
                                                     context.chunk_indices,
                                                     context.has_subtitle,
                                                     context.prompt,
+                                                    UnterminatedParagraph::Accept,
                                                 ))
                                                 .await
                                             }
@@ -1214,6 +1225,14 @@ impl TranslatorService {
             translated: vec![],
             model_used: "gemini-2.0-flash".to_string(),
         })
+    }
+
+    /// Makes `translate_paragraphs` leave a last paragraph without a terminator
+    /// untranslated instead of taking it as it is. An answer that the provider cut off
+    /// then fails as incomplete and its last paragraph is not cached. For work that
+    /// nobody watches.
+    pub(crate) fn reject_unterminated_paragraphs(&mut self) {
+        self.unterminated = UnterminatedParagraph::Reject;
     }
 
     /// False when `text` is blank after the substitution rules, so no translation of it

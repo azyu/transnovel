@@ -10,7 +10,8 @@ use tauri::{AppHandle, Emitter};
 use super::api_logger;
 use super::paragraph::{
     accept_streamed_chunk, encode_paragraph_id, extract_completed_paragraphs,
-    parse_translated_paragraphs_by_indices,
+    parse_translated_paragraphs_by_indices, parse_translated_paragraphs_with,
+    UnterminatedParagraph,
 };
 use super::sse::{parse_sse_data_line, SseLineBuffer};
 use super::translator::{StreamingCacheWriter, TokenUsage};
@@ -351,6 +352,7 @@ impl CodexClient {
         original_indices: &[usize],
         has_subtitle: bool,
         system_prompt: &str,
+        unterminated: UnterminatedParagraph,
     ) -> Result<Vec<String>, String> {
         let numbered_text = paragraphs
             .iter()
@@ -460,7 +462,7 @@ impl CodexClient {
         let entry = log_entry;
         let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
 
-        parse_translated_paragraphs_by_indices(&full_text, original_indices, has_subtitle)
+        parse_translated_paragraphs_with(&full_text, original_indices, has_subtitle, unterminated)
     }
 
     pub async fn translate_streaming<R: tauri::Runtime>(

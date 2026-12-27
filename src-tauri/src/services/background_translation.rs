@@ -188,6 +188,9 @@ pub async fn translate_chapter_in_background(url: &str) -> Result<(), String> {
     let has_subtitle = !subtitle.is_empty();
     let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body);
     let mut translator = TranslatorService::new().await?;
+    // Nobody reads this translation while it arrives. An answer that the provider cut
+    // off must fail here instead of being stored as a finished chapter.
+    translator.reject_unterminated_paragraphs();
     let translated = run_unless_stopped(
         stopped,
         tokio::time::timeout(

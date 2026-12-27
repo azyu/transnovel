@@ -125,10 +125,36 @@ pub fn parse_translated_paragraphs(
     parse_translated_paragraphs_by_indices(text, &sequential_indices, has_subtitle)
 }
 
+/// What the final parse does with a last paragraph that has no terminator (`</p>` or
+/// `</main>`). A model that leaves out the last closing tag and a provider that cuts
+/// the answer off produce the same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnterminatedParagraph {
+    /// Take the text up to the end of the answer.
+    Accept,
+    /// Leave the paragraph without a translation, so that it is reported as missing
+    /// and is not cached. For work that nobody watches.
+    Reject,
+}
+
 pub fn parse_translated_paragraphs_by_indices(
     text: &str,
     original_indices: &[usize],
     has_subtitle: bool,
+) -> Result<Vec<String>, String> {
+    parse_translated_paragraphs_with(
+        text,
+        original_indices,
+        has_subtitle,
+        UnterminatedParagraph::Accept,
+    )
+}
+
+pub fn parse_translated_paragraphs_with(
+    text: &str,
+    original_indices: &[usize],
+    has_subtitle: bool,
+    unterminated: UnterminatedParagraph,
 ) -> Result<Vec<String>, String> {
     // Match opening tag and capture content until closing </p> or start of next <p (for malformed HTML)
     let open_re = regex::Regex::new(r#"<p id="(title|subtitle|p-\d+)">"#).unwrap();
@@ -155,7 +181,11 @@ pub fn parse_translated_paragraphs_by_indices(
                     let span = next_match.start() - content_start;
                     find_paragraph_end(&remaining[..span]).unwrap_or(span)
                 }
-                None => find_paragraph_end(remaining).unwrap_or(remaining.len()),
+                None => match (find_paragraph_end(remaining), unterminated) {
+                    (Some(end), _) => end,
+                    (None, UnterminatedParagraph::Accept) => remaining.len(),
+                    (None, UnterminatedParagraph::Reject) => 0,
+                },
             };
 
         let content = text[content_start..content_end].trim().to_string();
@@ -476,6 +506,44 @@ mod tests {
         assert_eq!(result[0], "제목");
         assert_eq!(result[1], "부제목");
         assert_eq!(result[2], "마지막 문단");
+    }
+
+    #[test]
+    fn a_cut_off_last_paragraph_is_left_untranslated_when_unterminated_text_is_rejected() {
+        // The provider stopped at its output limit in the middle of the last paragraph.
+        let text = r#"<p id="title">제목</p>
+<p id="p-1">첫 문단</p>
+<p id="p-2">끝나지 않은 문"#;
+        let indices = [0, 1, 2];
+
+        let strict =
+            parse_translated_paragraphs_with(text, &indices, false, UnterminatedParagraph::Reject)
+                .unwrap();
+        assert_eq!(strict, ["제목", "첫 문단", ""]);
+
+        // The default keeps taking the text, as the interactive flow expects.
+        let lenient = parse_translated_paragraphs_by_indices(text, &indices, false).unwrap();
+        assert_eq!(lenient, ["제목", "첫 문단", "끝나지 않은 문"]);
+    }
+
+    #[test]
+    fn a_terminated_last_paragraph_is_kept_when_unterminated_text_is_rejected() {
+        let indices = [0, 1];
+        for text in [
+            // Closed by its own tag, by `</main>` alone, and with nothing after `</p>`.
+            "<p id=\"title\">제목</p>\n<p id=\"p-1\">마지막 문단</p>\n</main>",
+            "<p id=\"title\">제목</p>\n<p id=\"p-1\">마지막 문단</main>",
+            "<p id=\"title\">제목<p id=\"p-1\">마지막 문단</p>",
+        ] {
+            let parsed = parse_translated_paragraphs_with(
+                text,
+                &indices,
+                false,
+                UnterminatedParagraph::Reject,
+            )
+            .unwrap();
+            assert_eq!(parsed, ["제목", "마지막 문단"], "{text}");
+        }
     }
 
     #[test]
