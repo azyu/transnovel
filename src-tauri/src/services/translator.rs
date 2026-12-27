@@ -291,6 +291,17 @@ async fn persist_streaming_results(context: StreamingPersistenceContext<'_>) -> 
     .await
 }
 
+/// A lookup that fails is an error and not a miss: a miss sends the paragraphs to the
+/// provider, also those whose translation is stored and paid for.
+async fn read_cached_translations(
+    context: &TranslationCacheContext,
+    originals: &[String],
+) -> Result<Vec<Option<String>>, String> {
+    get_cached_translations(context, originals)
+        .await
+        .map_err(|error| format!("번역 캐시를 읽지 못했습니다: {error}"))
+}
+
 /// The payload of the `translation-complete` event. A translation that a Stop ended is
 /// never reported as a success, also when the Stop arrived while its complete result was
 /// saved: the frontend starts follow-up work, such as the next-chapter prefetch, on a
@@ -625,13 +636,13 @@ impl TranslatorService {
         novel_id: &str,
         additional_note: Option<&str>,
         has_subtitle: bool,
-    ) -> (String, TranslationCacheContext) {
-        let dictionary_note = get_novel_character_dictionary(site, novel_id)
+    ) -> Result<(String, TranslationCacheContext), String> {
+        // The dictionary is a part of the cache fingerprint. Without it every lookup
+        // misses, and the stored translations of the chapter are requested again.
+        let dictionary = get_novel_character_dictionary(site, novel_id)
             .await
-            .ok()
-            .map(|entries| format_character_dictionary_note(&entries))
-            .filter(|note| !note.is_empty())
-            .unwrap_or_default();
+            .map_err(|error| format!("캐릭터 사전을 읽지 못했습니다: {error}"))?;
+        let dictionary_note = format_character_dictionary_note(&dictionary);
         let additional_note = additional_note.unwrap_or_default();
         let full_note = compose_note(
             &self.translation_note,
@@ -651,10 +662,10 @@ impl TranslatorService {
                 substitutions: &self.substitutions,
                 has_subtitle,
             });
-        (
+        Ok((
             prompt,
             TranslationCacheContext::new(site, novel_id, &context_fingerprint),
-        )
+        ))
     }
 
     pub async fn translate_paragraphs(
@@ -693,11 +704,9 @@ impl TranslatorService {
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
         let (prompt, cache_context) = self
             .build_prompt_and_context(site, novel_id, note, has_subtitle)
-            .await;
+            .await?;
 
-        let cached = get_cached_translations(&cache_context, &preprocessed)
-            .await
-            .unwrap_or_else(|_| vec![None; preprocessed.len()]);
+        let cached = read_cached_translations(&cache_context, &preprocessed).await?;
 
         let mut uncached_indices: Vec<usize> = Vec::new();
         let mut uncached_paragraphs: Vec<String> = Vec::new();
@@ -817,7 +826,7 @@ impl TranslatorService {
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
         let (prompt, cache_context) = self
             .build_prompt_and_context(site, novel_id, note, has_subtitle)
-            .await;
+            .await?;
 
         let persistence_indices = original_indices.clone();
         // If original_indices provided (retry mode), skip cache and use provided indices
@@ -840,9 +849,7 @@ impl TranslatorService {
                 (indices, uncached, results)
             } else {
                 // Normal mode: check cache
-                let cached = get_cached_translations(&cache_context, &preprocessed)
-                    .await
-                    .unwrap_or_else(|_| vec![None; preprocessed.len()]);
+                let cached = read_cached_translations(&cache_context, &preprocessed).await?;
 
                 let mut uncached_indices: Vec<usize> = Vec::new();
                 let mut uncached_paragraphs: Vec<String> = Vec::new();
