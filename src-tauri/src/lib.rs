@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod capability_tests;
 mod commands;
 mod db;
 mod models;

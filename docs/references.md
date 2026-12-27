@@ -50,9 +50,10 @@ User → React UI → Tauri IPC (invoke/emit) → Rust Commands → Services →
 ### Tauri Plugins
 | Plugin | Purpose |
 |--------|---------|
-| tauri-plugin-http | CSP-aware HTTP requests |
-| tauri-plugin-dialog | Native file save dialogs |
-| tauri-plugin-log | Structured logging |
+| tauri-plugin-http | Initialized in `lib.rs`; no frontend or Rust consumer, and the main window has no `http:*` permission |
+| tauri-plugin-dialog | `ask`/`message` dialogs from the frontend; the chapter save dialog runs from Rust (`save_chapter_with_dialog`) |
+| tauri-plugin-log | Backend for the Rust `log` macros; the frontend does not log through it |
+| tauri-plugin-updater | Desktop only; used from Rust through the `check_for_update` and `install_update` commands |
 
 ## 3. Frontend Architecture
 
@@ -434,6 +435,27 @@ OAuth sign-in, shows a localized message instead of the backend error.
 - **CSP:** `self`, `generativelanguage.googleapis.com`, `localhost:8080`
 - **Targets:** All platforms (macOS, Windows, Linux)
 - **iOS:** Initialized (`tauri ios init` done)
+
+### Main Window Capability (`src-tauri/capabilities/default.json`)
+The `default` capability applies to the `main` window on every platform. It grants only the plugin commands that the frontend sends. `src-tauri/src/capability_tests.rs` checks the grants through Tauri's runtime ACL with the compiled context.
+
+| Permission | Command | Consumer |
+|------------|---------|----------|
+| `core:app:allow-version` | `plugin:app\|version` | `getVersion()` in `AboutSettings.tsx` |
+| `core:event:allow-listen` | `plugin:event\|listen` | `listen()` in `useTauriEvents.ts` and `useTranslation.ts` |
+| `core:event:allow-unlisten` | `plugin:event\|unlisten` | Cleanup functions that `listen()` returns |
+| `dialog:allow-message` | `plugin:dialog\|message` | `ask()` and `message()` from `@tauri-apps/plugin-dialog` (settings, series, translation screens). Outside Android, the dialog plugin also sends `message` for `window.alert` and `window.confirm`. |
+| `core:webview:allow-internal-toggle-devtools` | `plugin:webview\|internal_toggle_devtools` | Devtools hotkey (Cmd+Option+I, Ctrl+Shift+I) that Tauri injects into debug builds. Release builds do not inject it. |
+
+Access without a capability entry:
+- App commands (`invoke('get_settings')` and the other commands in section 4.2) do not pass the ACL. The app defines no app ACL manifest in `build.rs`, so Tauri accepts every registered command from a local origin. `src/ipcCommands.test.ts` fails when the frontend invokes a command that `generate_handler!` does not register. 12 registered commands have no frontend caller: `add_api_key`, `get_api_keys`, `get_cache_stats`, `get_chapter_content`, `get_persisted_chapter`, `get_series_info`, `get_translation_progress`, `parse_url`, `refresh_openai_token`, `remove_api_key`, `save_chapter`, `translate_chapter`.
+- `Channel` messages (update download progress from `install_update`) need no permission. Tauri delivers a JSON message under 8192 bytes (raw bytes: under 1024) with `webview.eval`, without IPC. A larger message falls back to `plugin:__TAURI_CHANNEL__|fetch`, and Tauri exempts that command from the ACL. The update progress events are small JSON objects, so they take the eval path.
+- No flow opens a file that the user picks. The frontend has no `<input type="file">` and no dialog `open` call. Outside its SQLite database, the backend reads a file only at the fixed settings path `config.yaml` (`llm_config.rs`). The chapter save dialog (`save_chapter_with_dialog`) picks a file to write, and it runs in Rust.
+- Rust code uses plugins without IPC: the save dialog, the updater, and logging. These calls do not need a permission.
+
+Grants with no consumer that the capability does not include: `core:default` (window, webview, path, menu, tray, image, resources, and the other app and event commands), `core:window:allow-start-dragging`, `allow-close`, `allow-minimize`, `allow-maximize`, `allow-unmaximize` (the window uses native decorations and the page has no `data-tauri-drag-region`), `core:event:allow-emit` (the frontend does not emit), `dialog:default` (`open` and `save` have no frontend caller), `http:default`, and `log:default`. On macOS Tauri replaces `window.print` with `plugin:webview|print`. The app does not print, and no capability granted print before.
+
+When the frontend starts to call a plugin or core API, add the narrowest `allow-*` permission and add the command to `capability_tests.rs`. Without the permission, the call fails at runtime with "not allowed".
 
 ### TypeScript Config
 - **Strict mode:** Enabled (`strict`, `noUnusedLocals`, `noUnusedParameters`)
