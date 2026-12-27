@@ -12,6 +12,7 @@ interface ChapterMeta {
   novelId: string;
   novelTitle: string | null;
   chapterNumber: number;
+  episodeId?: string;
   contentHash: string;
   title: string;
   subtitle: string;
@@ -47,6 +48,7 @@ interface TranslationState {
     novel_id: string;
     novel_title?: string | null;
     chapter_number?: number;
+    episode_id?: string;
     content_hash: string;
     title: string;
     subtitle: string;
@@ -67,6 +69,7 @@ interface TranslationState {
     novel_id: string;
     novel_title: string | null;
     chapter_number: number;
+    episode_id?: string;
     content_hash: string;
     title: string;
     subtitle: string;
@@ -132,6 +135,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         novelId: content.novel_id,
         novelTitle: content.novel_title ?? null,
         chapterNumber: content.chapter_number ?? 0,
+        episodeId: content.episode_id,
         contentHash: content.content_hash,
         title: content.title,
         subtitle: content.subtitle,
@@ -205,6 +209,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
       novel_id: state.chapter.novelId,
       novel_title: state.chapter.novelTitle,
       chapter_number: state.chapter.chapterNumber,
+      episode_id: state.chapter.episodeId,
       content_hash: state.chapter.contentHash,
       title: state.chapter.title,
       subtitle: state.chapter.subtitle,

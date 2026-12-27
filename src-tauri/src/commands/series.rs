@@ -343,17 +343,23 @@ async fn get_completed_chapters_with_pool(
     site: &str,
     novel_id: &str,
 ) -> Result<Vec<i32>, String> {
-    let rows = sqlx::query(
-        "SELECT chapter_number
-         FROM completed_chapters
-         WHERE site = ? AND novel_id = ?
-         ORDER BY chapter_number",
-    )
-    .bind(site)
-    .bind(novel_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let sql = if site == "kakuyomu" {
+        "SELECT c.display_number AS chapter_number FROM completed_chapters done
+         JOIN novels n ON n.site = done.site AND n.novel_id = done.novel_id
+         JOIN chapters c ON c.novel_id = n.id AND c.chapter_number = done.chapter_number
+         WHERE done.site = ? AND done.novel_id = ?
+           AND c.episode_id IS NOT NULL AND c.display_number IS NOT NULL
+         ORDER BY c.display_number"
+    } else {
+        "SELECT chapter_number FROM completed_chapters
+         WHERE site = ? AND novel_id = ? ORDER BY chapter_number"
+    };
+    let rows = sqlx::query(sql)
+        .bind(site)
+        .bind(novel_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(rows
         .iter()
@@ -364,6 +370,16 @@ async fn get_completed_chapters_with_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::novel::{ChapterInfo, SeriesInfo};
+    use crate::services::chapter_persistence::{
+        chapter_for_translation, get_persisted_chapter_with_pool, persist_kakuyomu_catalog,
+        persist_translations_with_pool, prepare_kakuyomu_chapter, upsert_fetched_chapter,
+        KakuyomuRequest,
+    };
+    use crate::services::watchlist::{
+        add_watchlist_item_from_series, list_watchlist_episode_rows, mark_episode_viewed_with_pool,
+        refresh_watchlist_item_from_series,
+    };
     use sqlx::{sqlite::SqlitePoolOptions, Pool, Sqlite};
 
     async fn setup_test_pool() -> Pool<Sqlite> {
@@ -377,6 +393,372 @@ mod tests {
             .await
             .expect("apply initial migration");
         pool
+    }
+
+    fn catalog(ids: &[&str]) -> SeriesInfo {
+        SeriesInfo {
+            site: "kakuyomu".into(),
+            novel_id: "42".into(),
+            title: "Work".into(),
+            author: None,
+            total_chapters: ids.len() as u32,
+            chapters: ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| ChapterInfo {
+                    number: index as u32 + 1,
+                    url: format!("https://kakuyomu.jp/works/42/episodes/{id}"),
+                    title: None,
+                    status: "pending".into(),
+                    published_at: None,
+                    revised_at: None,
+                })
+                .collect(),
+        }
+    }
+
+    async fn prepare_body(pool: &Pool<Sqlite>, series: &SeriesInfo, url: &str) -> KakuyomuRequest {
+        let request = KakuyomuRequest::for_url(pool, url).await.unwrap().unwrap();
+        prepare_kakuyomu_chapter(pool, series, url, request)
+            .await
+            .unwrap();
+        request
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_completion_and_reading_follow_the_episode_after_reopening() {
+        let path =
+            std::env::temp_dir().join(format!("transnovel-episode-{}.db", uuid::Uuid::new_v4()));
+        let database_url = format!("sqlite:{}", path.display());
+        let pool = crate::db::open_test_database(&database_url).await;
+        let site = "kakuyomu";
+        let work = "42";
+        let url = "https://kakuyomu.jp/works/42";
+        let id = "99999999999999999999";
+        let initial = catalog(&["11", id]);
+        add_watchlist_item_from_series(&pool, url, &initial)
+            .await
+            .unwrap();
+        mark_episode_viewed_with_pool(&pool, site, work, 2, Some(id))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO completed_chapters (site, novel_id, chapter_number, paragraph_count)
+             VALUES ('kakuyomu', '42', 1, 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let input = ChapterUpsert {
+            site,
+            novel_id: work,
+            chapter_number: 2,
+            chapter_url: &initial.chapters[1].url,
+            title: Some("Title"),
+            subtitle: None,
+            original_content: "<p>same body</p>",
+        };
+        let first_request = prepare_body(&pool, &initial, input.chapter_url).await;
+        assert!(get_persisted_chapter_with_pool(&pool, site, work, 2)
+            .await
+            .unwrap()
+            .is_none());
+        let (old, position) = upsert_fetched_chapter(&pool, input, Some(first_request))
+            .await
+            .unwrap();
+        assert_eq!(position, 2);
+        assert_eq!(old.status, "pending");
+        first_request
+            .save_body_title(&pool, Some(" Original title "))
+            .await
+            .unwrap();
+        let title: String =
+            sqlx::query_scalar("SELECT title FROM novels WHERE site = ? AND novel_id = ?")
+                .bind(site)
+                .bind(work)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(title, "Original title");
+        assert!(get_completed_chapters_with_pool(&pool, site, work)
+            .await
+            .unwrap()
+            .is_empty());
+        let late_request = prepare_body(&pool, &initial, input.chapter_url).await;
+        let mut current = catalog(&["11", "22", id]);
+        current.title = "Renamed work".into();
+        current.author = Some("Current author".into());
+        let new_request = prepare_body(&pool, &current, &current.chapters[1].url).await;
+        let (new, _) = upsert_fetched_chapter(
+            &pool,
+            ChapterUpsert {
+                chapter_url: &current.chapters[1].url,
+                ..input
+            },
+            Some(new_request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(old.content_hash, new.content_hash);
+        assert_ne!(old.id, new.id);
+        assert!(chapter_for_translation(&pool, site, work, 2, None)
+            .await
+            .is_err());
+        let retry = chapter_for_translation(&pool, site, work, 2, Some(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.id, old.id);
+
+        persist_translations_with_pool(
+            &pool,
+            TranslationPersistenceContext {
+                site,
+                novel_id: work,
+                chapter_number: retry.chapter_number,
+                expected_content_hash: &old.content_hash,
+                model_used: "test",
+                completion: TranslationCompletion::MarkIfComplete,
+            },
+            TranslationWriteMode::Retry,
+            &[TranslationWrite::success(0, "same body", "translated")],
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            refresh_watchlist_item_from_series(&pool, work, &current)
+                .await
+                .unwrap();
+        }
+        let list = KakuyomuRequest::for_url(&pool, url).await.unwrap().unwrap();
+        persist_kakuyomu_catalog(&pool, &current, list)
+            .await
+            .unwrap();
+        // The body requested from the initial catalog arrives after the rename and reorder.
+        let (late, position) = upsert_fetched_chapter(&pool, input, Some(late_request))
+            .await
+            .unwrap();
+        assert_eq!(position, 3);
+        assert_eq!(late.id, old.id);
+        late_request
+            .save_body_title(&pool, Some("Old body title"))
+            .await
+            .unwrap();
+        pool.close().await;
+        let pool = crate::db::open_test_database(&database_url).await;
+        let metadata: (String, String, i64) = sqlx::query_as(
+            "SELECT title, author, total_chapters FROM novels WHERE site = ? AND novel_id = ?",
+        )
+        .bind(site)
+        .bind(work)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            metadata,
+            (current.title.clone(), "Current author".into(), 3)
+        );
+        assert_eq!(
+            get_completed_chapters_with_pool(&pool, site, work)
+                .await
+                .unwrap(),
+            [3]
+        );
+        let inserted = get_persisted_chapter_with_pool(&pool, site, work, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        let moved = get_persisted_chapter_with_pool(&pool, site, work, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inserted.id, new.id);
+        assert_eq!(inserted.chapter_url, current.chapters[1].url);
+        assert!(inserted.translations.is_empty());
+        assert_eq!(moved.chapter_number, 3);
+        assert_eq!(moved.id, old.id);
+        assert_eq!(moved.translations[0].translated_text, "translated");
+        let episodes = list_watchlist_episode_rows(&pool, site, work)
+            .await
+            .unwrap();
+        assert!(episodes[1].is_new && !episodes[1].is_viewed);
+        assert!(!episodes[2].is_new && episodes[2].is_viewed);
+
+        let first_load = ChapterUpsert {
+            chapter_number: 1,
+            chapter_url: &current.chapters[0].url,
+            ..input
+        };
+        let first_load_request = prepare_body(&pool, &current, first_load.chapter_url).await;
+        let removed_request = prepare_body(&pool, &current, input.chapter_url).await;
+        refresh_watchlist_item_from_series(&pool, work, &catalog(&["22", "11"]))
+            .await
+            .unwrap();
+        let (_, position) = upsert_fetched_chapter(&pool, first_load, Some(first_load_request))
+            .await
+            .unwrap();
+        assert_eq!(position, 2);
+        assert!(upsert_fetched_chapter(&pool, input, Some(removed_request))
+            .await
+            .is_err());
+        assert!(get_completed_chapters_with_pool(&pool, site, work)
+            .await
+            .unwrap()
+            .is_empty());
+        refresh_watchlist_item_from_series(&pool, work, &catalog(&[id, "11", "22"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            get_completed_chapters_with_pool(&pool, site, work)
+                .await
+                .unwrap(),
+            [1]
+        );
+        pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_kakuyomu_body_cannot_replace_a_translated_revision() {
+        let pool = crate::db::open_test_database("sqlite::memory:").await;
+        let initial = catalog(&["11", "22"]);
+        let current = catalog(&["11", "33", "22"]);
+        let url = &initial.chapters[1].url;
+        let v1 = ChapterUpsert {
+            site: "kakuyomu",
+            novel_id: "42",
+            chapter_number: 2,
+            chapter_url: url,
+            title: None,
+            subtitle: None,
+            original_content: "<p>V1</p>",
+        };
+        let v2 = ChapterUpsert {
+            chapter_number: 3,
+            original_content: "<p>V2</p>",
+            ..v1
+        };
+        add_watchlist_item_from_series(&pool, "https://kakuyomu.jp/works/42", &initial)
+            .await
+            .unwrap();
+        let older = prepare_body(&pool, &initial, url).await;
+        refresh_watchlist_item_from_series(&pool, "42", &current)
+            .await
+            .unwrap();
+        let newer = prepare_body(&pool, &current, url).await;
+        let (saved, number) = upsert_fetched_chapter(&pool, v2, Some(newer))
+            .await
+            .unwrap();
+        assert_eq!(number, 3);
+        persist_translations_with_pool(
+            &pool,
+            TranslationPersistenceContext {
+                site: v2.site,
+                novel_id: v2.novel_id,
+                chapter_number: saved.chapter_number,
+                expected_content_hash: &saved.content_hash,
+                model_used: "test",
+                completion: TranslationCompletion::MarkIfComplete,
+            },
+            TranslationWriteMode::Full { body_length: 1 },
+            &[TranslationWrite::success(0, "V2", "translated V2")],
+        )
+        .await
+        .unwrap();
+
+        assert!(upsert_fetched_chapter(&pool, v1, Some(older))
+            .await
+            .is_err());
+        let before_removal = prepare_body(&pool, &current, url).await;
+        refresh_watchlist_item_from_series(&pool, "42", &catalog(&["11"]))
+            .await
+            .unwrap();
+        refresh_watchlist_item_from_series(&pool, "42", &current)
+            .await
+            .unwrap();
+        assert!(upsert_fetched_chapter(&pool, v1, Some(before_removal))
+            .await
+            .is_err());
+        let retained = get_persisted_chapter_with_pool(&pool, v2.site, v2.novel_id, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.id, saved.id);
+        assert_eq!(retained.original_content, v2.original_content);
+        assert_eq!(retained.content_hash, saved.content_hash);
+        assert_eq!(retained.translations[0].translated_text, "translated V2");
+        assert_eq!(
+            get_completed_chapters_with_pool(&pool, v2.site, v2.novel_id)
+                .await
+                .unwrap(),
+            [3]
+        );
+
+        let edit = prepare_body(&pool, &current, url).await;
+        let (changed, _) = upsert_fetched_chapter(
+            &pool,
+            ChapterUpsert {
+                original_content: "<p>V3</p>",
+                ..v2
+            },
+            Some(edit),
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed.id, saved.id);
+        assert!(changed.translations.is_empty());
+        assert!(
+            get_completed_chapters_with_pool(&pool, v2.site, v2.novel_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn late_kakuyomu_catalog_cannot_restore_an_episode_hidden_by_refresh() {
+        let pool = crate::db::open_test_database("sqlite::memory:").await;
+        let initial = catalog(&["11", "22"]);
+        let url = &initial.chapters[1].url;
+        add_watchlist_item_from_series(&pool, "https://kakuyomu.jp/works/42", &initial)
+            .await
+            .unwrap();
+        let request = prepare_body(&pool, &initial, url).await;
+        let input = ChapterUpsert {
+            site: "kakuyomu",
+            novel_id: "42",
+            chapter_number: 2,
+            chapter_url: url,
+            title: None,
+            subtitle: None,
+            original_content: "<p>saved</p>",
+        };
+        upsert_fetched_chapter(&pool, input, Some(request))
+            .await
+            .unwrap();
+
+        let old_fetch = KakuyomuRequest::for_url(&pool, url).await.unwrap().unwrap();
+        let old_list = KakuyomuRequest::for_url(&pool, url).await.unwrap().unwrap();
+        refresh_watchlist_item_from_series(&pool, "42", &catalog(&["11"]))
+            .await
+            .unwrap();
+        assert!(prepare_kakuyomu_chapter(&pool, &initial, url, old_fetch)
+            .await
+            .is_err());
+        assert!(persist_kakuyomu_catalog(&pool, &initial, old_list)
+            .await
+            .is_err());
+        assert!(
+            get_persisted_chapter_with_pool(&pool, input.site, input.novel_id, 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let visible = list_watchlist_episode_rows(&pool, input.site, input.novel_id)
+            .await
+            .unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].episode_id.as_deref(), Some("11"));
     }
 
     #[tokio::test]

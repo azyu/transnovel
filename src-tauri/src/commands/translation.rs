@@ -5,7 +5,7 @@ use tauri::AppHandle;
 use crate::commands::series::reset_translation_control_flags;
 use crate::models::translation::{StreamingTranslationResult, TranslationResult};
 use crate::services::chapter_persistence::{
-    extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
+    chapter_for_translation, extract_chapter_paragraphs, PersistedChapter,
 };
 use crate::services::translator::{StreamingTranslationRequest, TranslatorService};
 
@@ -35,6 +35,7 @@ pub struct TranslateParagraphsStreamingRequest {
     pub note: Option<String>,
     pub original_indices: Option<Vec<usize>>,
     pub chapter_number: Option<u32>,
+    pub episode_id: Option<String>,
     pub content_hash: Option<String>,
 }
 
@@ -124,33 +125,43 @@ pub async fn translate_paragraphs_streaming(
 ) -> Result<StreamingTranslationResult, String> {
     reset_translation_control_flags();
     let has_subtitle = request.has_subtitle.unwrap_or(true);
-    let canonical_result_length = if let Some(chapter_number) = request.chapter_number {
-        let expected_content_hash = request
-            .content_hash
-            .as_deref()
-            .ok_or_else(|| "챕터 원문 버전이 필요합니다.".to_string())?;
-        let chapter = get_persisted_chapter(&request.site, &request.novel_id, chapter_number)
+    let (storage_number, canonical_result_length) =
+        if let Some(chapter_number) = request.chapter_number {
+            let expected_content_hash = request
+                .content_hash
+                .as_deref()
+                .ok_or_else(|| "챕터 원문 버전이 필요합니다.".to_string())?;
+            let chapter = chapter_for_translation(
+                crate::db::get_pool()?,
+                &request.site,
+                &request.novel_id,
+                chapter_number,
+                request.episode_id.as_deref(),
+            )
             .await?
             .ok_or_else(|| "번역할 저장 챕터를 찾을 수 없습니다.".to_string())?;
-        if chapter.content_hash != expected_content_hash {
-            return Err("챕터 원문이 변경되어 번역을 시작하지 않았습니다.".to_string());
-        }
-        let canonical = canonical_translation_input(&chapter, has_subtitle);
-        if let Some(indices) = request.original_indices.as_deref() {
-            validate_indexed_paragraphs(&request.paragraphs, indices, &canonical)?;
-        } else if request.paragraphs != canonical {
-            return Err("번역 원문이 저장된 챕터 원문과 일치하지 않습니다.".to_string());
-        }
-        Some(canonical.len())
-    } else {
-        if request.content_hash.is_some() || request.original_indices.is_some() {
-            return Err(
-                "챕터 문맥 없는 번역에는 원문 버전이나 재시도 색인을 사용할 수 없습니다."
-                    .to_string(),
-            );
-        }
-        None
-    };
+            if chapter.content_hash != expected_content_hash {
+                return Err("챕터 원문이 변경되어 번역을 시작하지 않았습니다.".to_string());
+            }
+            let canonical = canonical_translation_input(&chapter, has_subtitle);
+            if let Some(indices) = request.original_indices.as_deref() {
+                validate_indexed_paragraphs(&request.paragraphs, indices, &canonical)?;
+            } else if request.paragraphs != canonical {
+                return Err("번역 원문이 저장된 챕터 원문과 일치하지 않습니다.".to_string());
+            }
+            (Some(chapter.chapter_number), Some(canonical.len()))
+        } else {
+            if request.content_hash.is_some()
+                || request.original_indices.is_some()
+                || request.episode_id.is_some()
+            {
+                return Err(
+                    "챕터 문맥 없는 번역에는 원문 버전이나 재시도 색인을 사용할 수 없습니다."
+                        .to_string(),
+                );
+            }
+            (None, None)
+        };
 
     let mut translator = TranslatorService::new().await?;
     translator
@@ -162,7 +173,7 @@ pub async fn translate_paragraphs_streaming(
                 has_subtitle,
                 note: request.note.as_deref(),
                 original_indices: request.original_indices,
-                chapter_number: request.chapter_number,
+                chapter_number: storage_number,
                 content_hash: request.content_hash.as_deref(),
                 canonical_result_length,
             },

@@ -6,7 +6,40 @@ import {
   refreshWatchlistFlow,
 } from './useWatchlist';
 import { useSeriesStore } from '../stores/seriesStore';
+import type { WatchlistEpisode, WatchlistItem } from '../types';
 import { getWatchlistItemKey } from '../utils/watchlist';
+
+const kakuyomuWork: WatchlistItem = {
+  site: 'kakuyomu',
+  novelId: '123',
+  workUrl: 'https://kakuyomu.jp/works/123',
+  title: 'Work',
+  author: null,
+  lastKnownChapter: 3,
+  lastCheckedAt: null,
+  lastCheckStatus: 'ok',
+  lastCheckError: null,
+  newEpisodeCount: 0,
+};
+
+const kakuyomuEpisode = (chapterNumber: number): WatchlistEpisode => ({
+  episodeId: '456',
+  chapterNumber,
+  chapterUrl: `${kakuyomuWork.workUrl}/episodes/456`,
+  title: 'Episode',
+  isNew: false,
+  isViewed: true,
+  publishedAt: null,
+  revisedAt: null,
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+  return { promise, resolve };
+}
 
 describe('loadWatchlistOnStartupFlow', () => {
   it('loads items first and then applies background refresh results', async () => {
@@ -67,14 +100,138 @@ describe('loadWatchlistOnStartupFlow', () => {
 
     expect(invokeMock).toHaveBeenCalledWith('list_watchlist_items');
     expect(invokeMock).toHaveBeenCalledWith('refresh_watchlist');
+    expect(invokeMock).toHaveBeenCalledTimes(2);
     expect(useSeriesStore.getState().watchlistLoaded).toBe(true);
     expect(useSeriesStore.getState().watchlistBadgeCount).toBe(1);
     expect(useSeriesStore.getState().watchlistItems[0]?.lastKnownChapter).toBe(3);
     expect(useSeriesStore.getState().isRefreshingWatchlist).toBe(false);
   });
+
+  it('preserves a later selection when its episode load overlaps the startup reload', async () => {
+    const oldEpisodes = [kakuyomuEpisode(2)];
+    useSeriesStore.setState({
+      watchlistItems: [kakuyomuWork],
+      selectedWatchlistNovelId: getWatchlistItemKey(kakuyomuWork),
+      watchlistEpisodes: oldEpisodes,
+    });
+    const { promise: reloadStarted, resolve: startReload } = createDeferred<void>();
+    const { promise: reloadedEpisodes, resolve: finishReload } = createDeferred<WatchlistEpisode[]>();
+    const startup = loadWatchlistOnStartupFlow(
+      async <T,>(command: string) => {
+        if (command === 'get_watchlist_episodes') {
+          startReload();
+          return await reloadedEpisodes as T;
+        }
+        return [{ ...kakuyomuWork }] as T;
+      },
+      useSeriesStore.getState(),
+    );
+    await reloadStarted;
+
+    const { promise: nextEpisodes, resolve: finishSelection } = createDeferred<WatchlistEpisode[]>();
+    const selection = loadWatchlistEpisodesFlow(
+      async <T,>() => await nextEpisodes as T,
+      useSeriesStore.getState(),
+      'syosetu',
+      'n1234ab',
+    );
+    finishReload([kakuyomuEpisode(3)]);
+    await startup;
+    expect(useSeriesStore.getState().selectedWatchlistNovelId).toBe(getWatchlistItemKey(kakuyomuWork));
+    expect(useSeriesStore.getState().watchlistEpisodes).toEqual([kakuyomuEpisode(3)]);
+
+    finishSelection([]);
+    await selection;
+    expect(useSeriesStore.getState().selectedWatchlistNovelId).toBe('syosetu:n1234ab');
+    expect(useSeriesStore.getState().watchlistEpisodes).toEqual([]);
+  });
+
+  it('reloads the new order without losing a viewed update during the startup episode request', async () => {
+    const unreadEpisode = { ...kakuyomuEpisode(2), isNew: true, isViewed: false };
+    useSeriesStore.setState({
+      watchlistItems: [kakuyomuWork],
+      selectedWatchlistNovelId: getWatchlistItemKey(kakuyomuWork),
+      watchlistEpisodes: [unreadEpisode],
+    });
+    const { promise: reloadStarted, resolve: startReload } = createDeferred<void>();
+    const { promise: staleEpisodes, resolve: finishFirstReload } = createDeferred<WatchlistEpisode[]>();
+    const getEpisodes = vi.fn()
+      .mockImplementationOnce(() => {
+        startReload();
+        return staleEpisodes;
+      })
+      .mockResolvedValueOnce([kakuyomuEpisode(3)]);
+    const startup = loadWatchlistOnStartupFlow(
+      async <T,>(command: string) =>
+        (command === 'get_watchlist_episodes' ? await getEpisodes() : [{ ...kakuyomuWork }]) as T,
+      useSeriesStore.getState(),
+    );
+    await reloadStarted;
+
+    useSeriesStore.getState().markWatchlistEpisodeViewed(
+      kakuyomuWork.site,
+      kakuyomuWork.novelId,
+      3,
+      0,
+      unreadEpisode.episodeId,
+    );
+    finishFirstReload([{ ...unreadEpisode, chapterNumber: 3 }]);
+    await startup;
+
+    expect(useSeriesStore.getState().watchlistEpisodes).toEqual([kakuyomuEpisode(3)]);
+    expect(getEpisodes).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('loadWatchlistEpisodesFlow', () => {
+  it('retries an older Kakuyomu response that arrives after startup refresh', async () => {
+    useSeriesStore.setState({
+      watchlistItems: [],
+      selectedWatchlistNovelId: null,
+      watchlistEpisodes: [],
+    });
+    const { promise: oldEpisodes, resolve: finishOldLoad } = createDeferred<WatchlistEpisode[]>();
+    const invoke = vi.fn()
+      .mockReturnValueOnce(oldEpisodes)
+      .mockResolvedValueOnce([kakuyomuEpisode(3)]);
+    const selection = loadWatchlistEpisodesFlow(
+      invoke,
+      useSeriesStore.getState(),
+      kakuyomuWork.site,
+      kakuyomuWork.novelId,
+    );
+
+    await loadWatchlistOnStartupFlow(
+      async <T,>() => [kakuyomuWork] as T,
+      useSeriesStore.getState(),
+    );
+    finishOldLoad([kakuyomuEpisode(2)]);
+    await selection;
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(useSeriesStore.getState().watchlistEpisodes).toEqual([kakuyomuEpisode(3)]);
+  });
+
+  it('ignores a late selection from an earlier screen even without a local guard', async () => {
+    const { promise, resolve } = createDeferred<WatchlistEpisode[]>();
+    const old = loadWatchlistEpisodesFlow(
+      async <T,>() => await promise as T,
+      useSeriesStore.getState(),
+      'kakuyomu',
+      '123',
+    );
+    await loadWatchlistEpisodesFlow(
+      async <T,>() => [] as T,
+      useSeriesStore.getState(),
+      'syosetu',
+      'n1234ab',
+    );
+    resolve([kakuyomuEpisode(3)]);
+    await old;
+    expect(useSeriesStore.getState().selectedWatchlistNovelId).toBe('syosetu:n1234ab');
+    expect(useSeriesStore.getState().watchlistEpisodes).toEqual([]);
+  });
+
   it('does not apply a stale response when shouldApply returns false', async () => {
     const invokeMock = vi.fn(async () => [
       {
@@ -110,10 +267,7 @@ describe('loadWatchlistEpisodesFlow', () => {
 
     const episodes = await loadWatchlistEpisodesFlow(
       invokeMock as never,
-      {
-        setSelectedWatchlistNovelId: useSeriesStore.getState().setSelectedWatchlistNovelId,
-        setWatchlistEpisodes: useSeriesStore.getState().setWatchlistEpisodes,
-      },
+      useSeriesStore.getState(),
       'syosetu',
       'n9999zz',
       {
@@ -161,10 +315,7 @@ describe('loadWatchlistEpisodesFlow', () => {
 
     await loadWatchlistEpisodesFlow(
       invokeMock as never,
-      {
-        setSelectedWatchlistNovelId: useSeriesStore.getState().setSelectedWatchlistNovelId,
-        setWatchlistEpisodes: useSeriesStore.getState().setWatchlistEpisodes,
-      },
+      useSeriesStore.getState(),
       'syosetu',
       'n9999zz',
       {

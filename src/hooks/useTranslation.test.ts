@@ -403,6 +403,59 @@ describe('useTranslation interactive flow', () => {
     expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toBe(nextReview);
   });
 
+  it('keeps a Kakuyomu episode ID across a reordered watchlist, translation and retry', async () => {
+    const episodeId = '99999999999999999999';
+    const work = 'https://kakuyomu.jp/works/42';
+    const url = work + '/episodes/' + episodeId;
+    const episodes = ['111', episodeId].map((id, index) => ({
+      chapterNumber: index + 2, chapterUrl: work + '/episodes/' + id, episodeId: id,
+      title: null, isNew: true, isViewed: false, publishedAt: null, revisedAt: null,
+    }));
+    useSeriesStore.setState({
+      selectedWatchlistNovelId: 'kakuyomu:42',
+      watchlistEpisodes: episodes,
+    });
+    invokeMock.mockResolvedValueOnce({
+      site: 'kakuyomu', novel_id: '42', chapter_number: 2, episode_id: episodeId,
+      content_hash: 'revision', title: 'Title', subtitle: '', paragraphs: ['Body'],
+      prev_url: null, next_url: null, novel_title: 'Work',
+    }).mockResolvedValueOnce({
+      site: 'kakuyomu', novelId: '42', chapterNumber: 2, remainingNewEpisodeCount: 1,
+    }).mockResolvedValueOnce({ chapters: [{ number: 2, title: 'Title', url }] });
+    await act(async () => root.render(createElement(TranslationHarness)));
+    await act(async () => parseAndTranslate?.(url));
+    expect(invokeMock).toHaveBeenCalledWith('mark_episode_viewed', {
+      site: 'kakuyomu', novelId: '42', chapterNumber: 2, episodeId,
+    }, undefined);
+    expect(useSeriesStore.getState().watchlistEpisodes.map((item) => item.isViewed)).toEqual([false, true]);
+    expect(invokeMock).toHaveBeenCalledWith('translate_paragraphs_streaming', {
+      request: expect.objectContaining({ chapterNumber: 2, episodeId, paragraphs: ['Title', 'Body'] }),
+    });
+    await act(async () => {
+      useTranslationStore.getState().setIsTranslating(false);
+      useTranslationStore.getState().setFailedParagraphIndices([1]);
+      await retryFailedParagraphs?.();
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith('translate_paragraphs_streaming', {
+      request: expect.objectContaining({ episodeId, paragraphs: ['Body'], originalIndices: [1] }),
+    });
+  });
+
+  it('does not apply an old completion response to a new chapter list', async () => {
+    await act(async () => root.render(createElement(TranslationHarness)));
+    await act(async () => parseAndTranslate?.('https://example.com/2'));
+    const complete = listenMock.mock.calls.find(([event]) => event === 'translation-complete')![1];
+    const replacement = [{ number: 2, title: 'Other', url: 'https://example.com/other/2' }];
+    invokeMock.mockImplementationOnce(async () => {
+      useSeriesStore.getState().setChapterList(replacement);
+      return [2];
+    });
+    await act(async () => {
+      await complete({ payload: { success: true, failed_count: 0, total: 2 } });
+    });
+    expect(useSeriesStore.getState().chapterList).toBe(replacement);
+  });
+
   it('clears completed batch state before an interactive retry becomes active', async () => {
     useTranslationStore.getState().setChapterContent({
       site: 'syosetu',
@@ -999,7 +1052,9 @@ describe('markViewedChapter', () => {
       remainingNewEpisodeCount: 1,
     }));
 
-    const update = await markViewedChapter(invokeMock as never, 'kakuyomu', 'review-work', 3);
+    const update = await markViewedChapter(invokeMock as never, 'kakuyomu', 'review-work', 3, '99999999999999999999');
+    const missingId = await markViewedChapter(invokeMock as never, 'kakuyomu', 'review-work', 3);
+    expect(missingId).toBeNull();
     const skipped = await markViewedChapter(invokeMock as never, 'kakuyomu', 'review-work', 0);
 
     expect(invokeMock).toHaveBeenCalledTimes(1);
@@ -1007,6 +1062,7 @@ describe('markViewedChapter', () => {
       site: 'kakuyomu',
       novelId: 'review-work',
       chapterNumber: 3,
+      episodeId: '99999999999999999999',
     });
     expect(update).toEqual({
       site: 'kakuyomu',

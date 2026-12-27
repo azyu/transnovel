@@ -27,8 +27,9 @@ export const markViewedChapter = async (
   site: string,
   novelId: string,
   chapterNumber?: number,
+  episodeId?: string,
 ): Promise<WatchlistViewedUpdate | null> => {
-  if (!chapterNumber || chapterNumber < 1) {
+  if (!chapterNumber || chapterNumber < 1 || (site === 'kakuyomu' && !episodeId)) {
     return null;
   }
 
@@ -36,6 +37,7 @@ export const markViewedChapter = async (
     site,
     novelId,
     chapterNumber,
+    ...(episodeId && { episodeId }),
   });
 };
 
@@ -224,6 +226,17 @@ export const useTranslation = () => {
     showToast(`새 고유명사 후보 ${entries.length}개를 확인해주세요.`);
   }, [getCharacterDictionary, setPendingCharacterDictionaryReview, showToast]);
 
+  const markChapterViewed = useCallback(async (content: ChapterContent) => {
+    const update = await markViewedChapter(
+      resetSensitiveInvoke, content.site, content.novel_id, content.chapter_number, content.episode_id,
+    );
+    if (update) {
+      markWatchlistEpisodeViewed(
+        update.site, update.novelId, update.chapterNumber, update.remainingNewEpisodeCount, content.episode_id,
+      );
+    }
+  }, [markWatchlistEpisodeViewed]);
+
   const parseChapter = useCallback(async (url: string) => {
     setLoading(true);
     setError(null);
@@ -234,6 +247,7 @@ export const useTranslation = () => {
         novel_id: content.novel_id,
         novel_title: content.novel_title,
         chapter_number: content.chapter_number,
+        episode_id: content.episode_id,
         content_hash: content.content_hash,
         title: content.title,
         subtitle: content.subtitle,
@@ -247,20 +261,7 @@ export const useTranslation = () => {
         source_url: url,
       });
 
-      const viewedUpdate = await markViewedChapter(
-        resetSensitiveInvoke,
-        content.site,
-        content.novel_id,
-        content.chapter_number,
-      );
-      if (viewedUpdate) {
-        markWatchlistEpisodeViewed(
-          viewedUpdate.site,
-          viewedUpdate.novelId,
-          viewedUpdate.chapterNumber,
-          viewedUpdate.remainingNewEpisodeCount,
-        );
-      }
+      await markChapterViewed(content);
 
       try {
          const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
@@ -282,7 +283,7 @@ export const useTranslation = () => {
     } finally {
       setLoading(false);
     }
-  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, showError]);
+  }, [markChapterViewed, setChapterContent, setChapterList, showError]);
 
   const parseAndTranslate = useCallback(async (url: string) => {
     if (useTranslationStore.getState().isTranslating) {
@@ -313,6 +314,7 @@ export const useTranslation = () => {
         novel_id: content.novel_id,
         novel_title: content.novel_title,
         chapter_number: content.chapter_number,
+        episode_id: content.episode_id,
         content_hash: content.content_hash,
         title: content.title,
         subtitle: content.subtitle,
@@ -323,24 +325,13 @@ export const useTranslation = () => {
       });
 
       const reviewChapter = useTranslationStore.getState().chapter;
-      const viewedUpdate = await markViewedChapter(
-        resetSensitiveInvoke,
-        content.site,
-        content.novel_id,
-        content.chapter_number,
-      );
-      if (viewedUpdate) {
-        markWatchlistEpisodeViewed(
-          viewedUpdate.site,
-          viewedUpdate.novelId,
-          viewedUpdate.chapterNumber,
-          viewedUpdate.remainingNewEpisodeCount,
-        );
-      }
+      await markChapterViewed(content);
 
+      let loadedChapters: Chapter[] | undefined;
       try {
         const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
-        setChapterList(list.chapters);
+        loadedChapters = list.chapters;
+        setChapterList(loadedChapters);
       } catch (e) {
         console.log("Could not fetch chapter list", e);
       }
@@ -421,7 +412,7 @@ export const useTranslation = () => {
               novelId: content.novel_id,
             });
             const currentChapterList = useSeriesStore.getState().chapterList;
-            if (currentChapterList.length > 0) {
+            if (currentChapterList === loadedChapters && currentChapterList.length > 0) {
               const updatedChapters = currentChapterList.map((ch: Chapter) => ({
                 ...ch,
                 status: completedChapters.includes(ch.number) ? 'completed' as const : ch.status,
@@ -475,6 +466,7 @@ export const useTranslation = () => {
             site: content.site,
             novelId: content.novel_id,
             chapterNumber: content.chapter_number,
+            ...(content.episode_id && { episodeId: content.episode_id }),
             contentHash: content.content_hash,
             paragraphs: allTexts,
             hasSubtitle,
@@ -506,7 +498,7 @@ export const useTranslation = () => {
       setLoading(false);
       setIsTranslating(false);
     }
-  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, translationStatusMessages]);
+  }, [markChapterViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, translationStatusMessages]);
 
   const translateText = useCallback(async (site: string, novelId: string, text: string, note?: string) => {
     if (isUpdateInstallationActive(useUpdateStore.getState().status)) {
@@ -755,6 +747,7 @@ await invoke('start_batch_translation', {
           site: chapterContent.site,
           novelId: chapterContent.novel_id,
           chapterNumber: chapterContent.chapter_number,
+          ...(chapterContent.episode_id && { episodeId: chapterContent.episode_id }),
           contentHash: chapterContent.content_hash,
           paragraphs: retryTexts,
           hasSubtitle,

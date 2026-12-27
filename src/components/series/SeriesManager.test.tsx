@@ -2,10 +2,12 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SeriesManager } from './SeriesManager';
+import { loadWatchlistEpisodesFlow, loadWatchlistOnStartupFlow } from '../../hooks/useWatchlist';
 import { messages } from '../../i18n';
 import { useUIStore } from '../../stores/uiStore';
 import { useSeriesStore } from '../../stores/seriesStore';
 import { useTranslationStore } from '../../stores/translationStore';
+import type { WatchlistEpisode, WatchlistItem } from '../../types';
 import { getWatchlistItemKey } from '../../utils/watchlist';
 
 const parseAndTranslate = vi.fn();
@@ -14,7 +16,7 @@ const removeWatchlistItem = vi.fn(async (site: string, novelId: string) => {
   useSeriesStore.getState().removeWatchlistItem(site, novelId);
 });
 const loadWatchlistEpisodes = vi.fn<
-  (site: string, novelId: string, options: { shouldApply: () => boolean }) => Promise<never[]>
+  (site: string, novelId: string, options: { shouldApply: () => boolean }) => Promise<WatchlistEpisode[]>
 >(async () => []);
 const refreshWatchlist = vi.fn(async () => {});
 const moveWatchlistItem = vi.fn(async (site: string, novelId: string, direction: 'up' | 'down') => {
@@ -38,7 +40,8 @@ vi.mock('../../hooks/useTranslation', () => ({
   }),
 }));
 
-vi.mock('../../hooks/useWatchlist', () => ({
+vi.mock('../../hooks/useWatchlist', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../hooks/useWatchlist')>()),
   useWatchlist: () => ({
     addWatchlistItem,
     removeWatchlistItem,
@@ -328,6 +331,91 @@ describe('SeriesManager', () => {
     expect(removeButton).toBeTruthy();
     expect(removeButton?.disabled).toBe(true);
   });
+
+  it.each([false, true])('updates the selected Kakuyomu episode list after startup refresh (reopened: %s)', async (reopen) => {
+    const previousItem = useSeriesStore.getState().watchlistItems[0];
+    const work = { ...secondItem, lastKnownChapter: 2 };
+    const episode = (episodeId: string, chapterNumber: number, isViewed = false): WatchlistEpisode => ({
+      episodeId,
+      chapterNumber,
+      chapterUrl: `${work.workUrl}/episodes/${episodeId}`,
+      title: `Episode ${episodeId}`,
+      isNew: episodeId === 'X',
+      isViewed,
+      publishedAt: null,
+      revisedAt: null,
+    });
+    let episodes = [episode('A', 1), episode('B', 2, true)];
+    let finishRefresh!: (items: WatchlistItem[]) => void;
+    const pendingRefresh = new Promise<WatchlistItem[]>((resolve) => {
+      finishRefresh = resolve;
+    });
+    const invoke = async <T,>(command: string): Promise<T> => {
+      switch (command) {
+        case 'list_watchlist_items':
+          return [previousItem, work] as T;
+        case 'refresh_watchlist':
+          return await pendingRefresh as T;
+        case 'get_watchlist_episodes':
+          return episodes as T;
+        default:
+          throw new Error(`Unexpected command: ${command}`);
+      }
+    };
+    loadWatchlistEpisodes.mockImplementation(async (site, novelId, options) =>
+      loadWatchlistEpisodesFlow(invoke, useSeriesStore.getState(), site, novelId, options),
+    );
+    const startup = loadWatchlistOnStartupFlow(invoke, useSeriesStore.getState());
+
+    try {
+      await act(async () => {
+        root.render(<SeriesManager />);
+      });
+      expect(useSeriesStore.getState().isRefreshingWatchlist).toBe(true);
+
+      const findButton = (title: string) =>
+        Array.from(container.querySelectorAll('button')).find((button) =>
+          button.textContent?.includes(title),
+        );
+      await click(findButton(work.title));
+      const viewedEpisode = findButton('Episode B');
+      expect(viewedEpisode?.textContent).toContain('#2');
+
+      if (reopen) {
+        await act(async () => {
+          root.render(null);
+        });
+      }
+
+      await act(async () => {
+        episodes = [episode('X', 1), episode('A', 2), episode('B', 3, true)];
+        finishRefresh([previousItem, { ...work, lastKnownChapter: 3, newEpisodeCount: 1 }]);
+        await startup;
+      });
+
+      if (reopen) {
+        await act(async () => {
+          root.render(<SeriesManager />);
+        });
+      }
+
+      expect(findButton('Episode X')?.textContent ?? '').toContain(messages.series.status.new);
+      const refreshedViewedEpisode = findButton('Episode B');
+      if (!reopen) {
+        expect(refreshedViewedEpisode).toBe(viewedEpisode);
+      }
+      expect(refreshedViewedEpisode?.textContent ?? '').toContain('#3');
+      expect(refreshedViewedEpisode?.querySelector(`[aria-label="${messages.series.status.viewed}"]`)).toBeTruthy();
+      expect(loadWatchlistEpisodes).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => {
+        finishRefresh([previousItem, work]);
+        await startup;
+      });
+      loadWatchlistEpisodes.mockImplementation(async () => []);
+    }
+  });
+
   it('invalidates a pending episode selection when its work is deleted', async () => {
     const otherItem = {
       site: 'kakuyomu',

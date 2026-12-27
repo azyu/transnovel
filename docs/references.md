@@ -134,7 +134,7 @@ App.tsx                              # Tab-based routing via uiStore.currentTab
 | `NovelMetadata` | `site, novel_id, title, author, total_chapters` | Series info |
 | `Chapter` | `number, title, url, status?` | Chapter list |
 | `Paragraph` | `id, original, translated?` | Translation unit |
-| `ChapterContent` | `site, novel_id, chapter_number, content_hash, title, subtitle, paragraphs, prev_url, next_url, novel_title` | Parsed chapter |
+| `ChapterContent` | `site, novel_id, chapter_number, episode_id?, content_hash, title, subtitle, paragraphs, prev_url, next_url, novel_title` | Parsed chapter |
 | `TranslationChunk` | `paragraph_id, text, is_complete` | Streaming event payload |
 | `ApiKey` | `id, key_type, api_key, is_active` | API key management |
 | `TranslationProgress` | `current_chapter, total_chapters, chapter_title, status, error_message?` | Batch progress |
@@ -195,7 +195,9 @@ src-tauri/src/
         ├── 009_chapter_content_hash.sql       # Source revision guard for translations
         ├── 010_canonical_translation_cache.sql # One-time cache reset; hit_count defaults to 0
         ├── 011_watchlist_order.sql            # Persisted watchlist order (sort_order)
-        └── 012_watchlist_episode_dates.sql    # Source posting/revision datetime per episode
+        ├── 012_watchlist_episode_dates.sql    # Source posting/revision datetime per episode
+        ├── 013_kakuyomu_episode_identity.sql  # Stable episode IDs and catalog positions
+        └── 014_kakuyomu_request_revisions.sql # Catalog order and per-episode fetch reservations
 ```
 
 ### 4.2 Registered Tauri Commands
@@ -238,6 +240,8 @@ pub trait NovelParser: Send + Sync {
 | Nocturne | `nocturne.rs` | `novel18.syosetu.com` | 18+ site; sends `over18=yes` cookie |
 
 **URL routing:** `ParsedUrl::from_url()` tries each parser's static URL matcher in order.
+
+For Kakuyomu, `parse_chapter` returns a decimal string in `episode_id`, including when the input is a work URL. The client sends it as `episodeId` to `mark_episode_viewed` and to the streaming translation request for both initial translations and retries. Chapter numbers in the UI reflect the current table of contents.
 
 ### 4.4 TranslatorService Pipeline
 ```
@@ -336,12 +340,12 @@ pattern/replacement     # One rule per line
 
 ## 5. Database Schema
 
-### Tables (7 total)
+### Tables (12 total)
 ```sql
-novels (id, site, novel_id, title, author, total_chapters, created_at, updated_at)
+novels (id, site, novel_id, title, author, total_chapters, created_at, updated_at, catalog_request, catalog_revision)
   UNIQUE(site, novel_id)
 
-chapters (id, novel_id FK→novels, chapter_number, chapter_url, title, subtitle, original_content, content_hash, status, created_at)
+chapters (id, novel_id FK→novels, chapter_number, chapter_url, title, subtitle, original_content, content_hash, status, created_at, episode_id, display_number, body_request)
   UNIQUE(novel_id, chapter_number)
 
 translations (id, chapter_id FK→chapters, paragraph_index, original_text, translated_text, model_used, created_at)
@@ -357,7 +361,27 @@ completed_chapters (site, novel_id, chapter_number, paragraph_count, completed_a
   PRIMARY KEY (site, novel_id, chapter_number)
 
 api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, protocol, input_tokens, output_tokens, request_body, response_body, error)
+
+novel_character_dictionary (site, novel_id, entries_json, updated_at)
+  PRIMARY KEY (site, novel_id)
+
+watchlist_items (id, site, work_url, novel_id, title, author, last_known_chapter, last_checked_at, last_check_status, last_check_error, created_at, updated_at, sort_order)
+  UNIQUE(site, novel_id)
+
+watchlist_episodes (id, site, novel_id, chapter_number, chapter_url, title, is_new, created_at, updated_at, published_at, revised_at, episode_id, display_number)
+  UNIQUE(site, novel_id, chapter_number)
+
+viewed_episodes (id, site, novel_id, chapter_number, viewed_at, episode_id)
+  UNIQUE(site, novel_id, chapter_number)
 ```
+
+### Kakuyomu episode identity
+
+Kakuyomu stores an episode ID as text. Each chapter and watchlist row retains its original storage number. The two tables allocate numbers independently. Catalog refresh updates `display_number` and hides entries that leave the catalog.
+
+A first chapter request reserves its episode ID with status `awaiting_body` before fetching the body. The row stays unreadable until the body arrives. Each work numbers catalog requests before the network call. A catalog can advance the stored revision only inside the transaction that applies its order. A body response must still own the request for its episode. Reordering keeps that request valid, while a newer fetch of the same episode or its removal cancels the reservation.
+
+During upgrade the saved watchlist provides the initial display order. A uniquely identifiable direct view stays hidden from the watchlist until a refresh confirms its position. Legacy records with missing, conflicting or duplicate identities stay in the database without assigning their state to another episode. Sequential sites continue to use chapter numbers.
 
 ### Settings Keys (key-value store)
 | Key | Type | Default | Description |

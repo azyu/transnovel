@@ -5,9 +5,11 @@ import { useUIStore } from '../stores/uiStore';
 import type { WatchlistEpisode, WatchlistItem, WatchlistMoveDirection } from '../types';
 import { getMessages } from '../i18n';
 import { getWatchlistItemKey } from '../utils/watchlist';
-import { resetSensitiveInvoke } from '../utils/resetAllGate';
+import { resetSensitiveInvoke, runResetSensitive } from '../utils/resetAllGate';
 
 let watchlistMutationQueue: Promise<void> = Promise.resolve();
+let catalogRefreshRevision = 0;
+let episodeSelectionRequestId = 0;
 
 const enqueueWatchlistMutation = <T>(operation: () => Promise<T>): Promise<T> => {
   const next = watchlistMutationQueue.then(operation);
@@ -20,6 +22,39 @@ const enqueueWatchlistMutation = <T>(operation: () => Promise<T>): Promise<T> =>
 
 type ApplyGuardOptions = {
   shouldApply?: () => boolean;
+};
+
+type EpisodeLoadOptions = ApplyGuardOptions & {
+  implicit?: boolean;
+};
+
+const reloadSelectedEpisodes = async (
+  invokeFn: typeof invoke,
+  items: WatchlistItem[],
+  source: 'startup' | 'manual',
+  shouldApply?: () => boolean,
+) => {
+  let state = useSeriesStore.getState();
+  const selectedKey = state.selectedWatchlistNovelId;
+  const item = items.find((entry) => getWatchlistItemKey(entry) === selectedKey);
+  if (!item) return;
+  if (source === 'startup' && (item.site !== 'kakuyomu' || item.lastCheckStatus !== 'ok')) return;
+
+  // A pending choice can fail or be cancelled. Refresh the displayed work until it actually changes.
+  while (true) {
+    const previousEpisodes = state.watchlistEpisodes;
+    const episodes = await invokeFn<WatchlistEpisode[]>('get_watchlist_episodes', {
+      site: item.site,
+      novelId: item.novelId,
+    });
+    state = useSeriesStore.getState();
+    if (state.selectedWatchlistNovelId !== selectedKey || shouldApply?.() === false) return;
+    if (state.watchlistEpisodes === previousEpisodes) {
+      state.setWatchlistEpisodes(episodes);
+      return;
+    }
+    // Read again if a viewed update landed while fetching the new order.
+  }
 };
 
 export const loadWatchlistOnStartupFlow = async (
@@ -40,9 +75,12 @@ export const loadWatchlistOnStartupFlow = async (
 
   setIsRefreshingWatchlist(true);
   try {
-    const refreshed = await invokeFn<WatchlistItem[]>('refresh_watchlist');
+    const refreshed = await runResetSensitive(() => invokeFn<WatchlistItem[]>('refresh_watchlist'));
+    catalogRefreshRevision += 1;
     setWatchlistItems(refreshed);
     setWatchlistError(null);
+
+    await reloadSelectedEpisodes(invokeFn, refreshed, 'startup');
   } catch (error) {
     setWatchlistError(error instanceof Error ? error.message : String(error));
   } finally {
@@ -53,21 +91,27 @@ export const loadWatchlistOnStartupFlow = async (
 export const loadWatchlistEpisodesFlow = async (
   invokeFn: typeof invoke,
   actions: {
-    setSelectedWatchlistNovelId: (value: string | null) => void;
-    setWatchlistEpisodes: (episodes: WatchlistEpisode[]) => void;
+    setSelectedWatchlistNovelId: (value: string, episodes: WatchlistEpisode[]) => void;
   },
   site: string,
   novelId: string,
-  options?: ApplyGuardOptions,
+  options?: EpisodeLoadOptions,
 ) => {
-  const episodes = await invokeFn<WatchlistEpisode[]>('get_watchlist_episodes', { site, novelId });
+  // Opening the tab can supply a default, but cannot supersede a registration or a user choice.
+  const requestId = options?.implicit ? episodeSelectionRequestId : ++episodeSelectionRequestId;
+  let episodes: WatchlistEpisode[];
+  let refreshRevision: number;
+  // A Kakuyomu response can contain the old order if the catalog changed during the request.
+  do {
+    refreshRevision = catalogRefreshRevision;
+    episodes = await invokeFn<WatchlistEpisode[]>('get_watchlist_episodes', { site, novelId });
 
-  if (options?.shouldApply && !options.shouldApply()) {
-    return episodes;
-  }
+    if (requestId !== episodeSelectionRequestId || options?.shouldApply?.() === false) {
+      return episodes;
+    }
+  } while (site === 'kakuyomu' && refreshRevision !== catalogRefreshRevision);
 
-  actions.setSelectedWatchlistNovelId(getWatchlistItemKey(site, novelId));
-  actions.setWatchlistEpisodes(episodes);
+  actions.setSelectedWatchlistNovelId(getWatchlistItemKey(site, novelId), episodes);
   return episodes;
 };
 
@@ -85,7 +129,8 @@ export const refreshWatchlistFlow = async (
 
   setIsRefreshingWatchlist(true);
   try {
-    const items = await invokeFn<WatchlistItem[]>('refresh_watchlist');
+    const items = await runResetSensitive(() => invokeFn<WatchlistItem[]>('refresh_watchlist'));
+    catalogRefreshRevision += 1;
 
     if (options?.shouldApply && !options.shouldApply()) {
       return items;
@@ -93,6 +138,7 @@ export const refreshWatchlistFlow = async (
 
     setWatchlistItems(items);
     setWatchlistError(null);
+    await reloadSelectedEpisodes(invokeFn, items, 'manual', options?.shouldApply);
     return items;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -121,7 +167,6 @@ export const useWatchlist = () => {
   const removeWatchlistItemFromStore = useSeriesStore((s) => s.removeWatchlistItem);
   const reorderWatchlistItems = useSeriesStore((s) => s.reorderWatchlistItems);
   const setSelectedWatchlistNovelId = useSeriesStore((s) => s.setSelectedWatchlistNovelId);
-  const setWatchlistEpisodes = useSeriesStore((s) => s.setWatchlistEpisodes);
   const setIsRefreshingWatchlist = useSeriesStore((s) => s.setIsRefreshingWatchlist);
   const setWatchlistLoaded = useSeriesStore((s) => s.setWatchlistLoaded);
   const setWatchlistError = useSeriesStore((s) => s.setWatchlistError);
@@ -161,15 +206,36 @@ export const useWatchlist = () => {
     }
   }, [setIsRefreshingWatchlist, setWatchlistError, setWatchlistItems, showError]);
 
-  const addWatchlistItem = useCallback(async (url: string) =>
-    enqueueWatchlistMutation(async () => {
+  const addWatchlistItem = useCallback((url: string) => {
+    const requestId = ++episodeSelectionRequestId;
+    return enqueueWatchlistMutation(async () => {
       const item = await resetSensitiveInvoke<WatchlistItem>('add_watchlist_item', { url });
       const items = await invoke<WatchlistItem[]>('list_watchlist_items');
-      setWatchlistItems(items);
-      setSelectedWatchlistNovelId(getWatchlistItemKey(item));
+      const itemKey = getWatchlistItemKey(item);
+      let episodes: WatchlistEpisode[] | undefined;
+      try {
+        if (
+          requestId === episodeSelectionRequestId &&
+          items.some((entry) => getWatchlistItemKey(entry) === itemKey)
+        ) {
+          episodes = await invoke<WatchlistEpisode[]>('get_watchlist_episodes', {
+            site: item.site,
+            novelId: item.novelId,
+          });
+        }
+      } finally {
+        // Publish the registration even if another selection won or the episode read failed.
+        setWatchlistItems(
+          items,
+          episodes && requestId === episodeSelectionRequestId
+            ? { selectedWatchlistNovelId: itemKey, watchlistEpisodes: episodes }
+            : undefined,
+        );
+      }
       showToast(getMessages(language).series.addSuccess);
       return item;
-    }), [language, setSelectedWatchlistNovelId, setWatchlistItems, showToast]);
+    });
+  }, [language, setWatchlistItems, showToast]);
 
   const removeWatchlistItem = useCallback(async (site: string, novelId: string) =>
     enqueueWatchlistMutation(async () => {
@@ -189,18 +255,15 @@ export const useWatchlist = () => {
   const loadWatchlistEpisodes = useCallback(async (
     site: string,
     novelId: string,
-    options?: ApplyGuardOptions,
+    options?: EpisodeLoadOptions,
   ) =>
     loadWatchlistEpisodesFlow(
       invoke,
-      {
-        setSelectedWatchlistNovelId,
-        setWatchlistEpisodes,
-      },
+      { setSelectedWatchlistNovelId },
       site,
       novelId,
       options,
-    ), [setSelectedWatchlistNovelId, setWatchlistEpisodes]);
+    ), [setSelectedWatchlistNovelId]);
   return {
     addWatchlistItem,
     removeWatchlistItem,

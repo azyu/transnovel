@@ -272,7 +272,131 @@ async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), String> {
         .await?;
     }
 
-    Ok(())
+    migrate_kakuyomu_episodes(pool).await
+}
+
+async fn migrate_kakuyomu_episodes(pool: &Pool<Sqlite>) -> Result<(), String> {
+    use sqlx::Connection;
+    use std::collections::{HashMap, HashSet};
+
+    let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('chapters') WHERE name = 'episode_id')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !applied {
+        sqlx::raw_sql(include_str!("migrations/013_kakuyomu_episode_identity.sql"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut duplicates = HashSet::new();
+        for (select, update) in [
+            (
+                "SELECT c.id, n.novel_id, c.chapter_url FROM chapters c
+                 JOIN novels n ON n.id = c.novel_id WHERE n.site = 'kakuyomu'",
+                "UPDATE chapters SET episode_id = ?, display_number = chapter_number WHERE id = ?",
+            ),
+            (
+                "SELECT id, novel_id, chapter_url FROM watchlist_episodes WHERE site = 'kakuyomu'",
+                "UPDATE watchlist_episodes SET episode_id = ?, display_number = chapter_number WHERE id = ?",
+            ),
+        ] {
+            let rows: Vec<(i64, String, String)> = sqlx::query_as(select)
+                .fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
+            let mut identities = HashMap::new();
+            for (id, work, url) in &rows {
+                if let Some(episode) = crate::parsers::kakuyomu::episode_id(url, work) {
+                    // Duplicate URLs cannot tell us which legacy state belongs to the episode.
+                    identities.entry((work, episode)).and_modify(|row| *row = None).or_insert(Some(*id));
+                }
+            }
+            for ((work, episode), id) in identities {
+                if let Some(id) = id {
+                    sqlx::query(update).bind(episode).bind(id).execute(&mut *tx)
+                        .await.map_err(|e| e.to_string())?;
+                } else {
+                    duplicates.insert((work.to_owned(), episode.to_owned()));
+                }
+            }
+        }
+
+        // Use one display order even when the first launch after upgrade is offline.
+        sqlx::query(
+            "UPDATE chapters AS c SET display_number = (
+                 SELECT e.display_number FROM watchlist_episodes e
+                 WHERE e.site = n.site AND e.novel_id = n.novel_id AND e.episode_id = c.episode_id
+             ) FROM novels n
+             WHERE n.id = c.novel_id AND n.site = 'kakuyomu' AND c.episode_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM watchlist_episodes e
+                           WHERE e.site = n.site AND e.novel_id = n.novel_id)",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        // A direct open could record a view before the next watchlist refresh.
+        // Keep that episode hidden until a catalog confirms its position.
+        let direct_views: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT c.id, n.novel_id, c.episode_id FROM viewed_episodes v
+             JOIN watchlist_items w ON w.site = v.site AND w.novel_id = v.novel_id
+             JOIN novels n ON n.site = v.site AND n.novel_id = v.novel_id
+             JOIN chapters c ON c.novel_id = n.id AND c.chapter_number = v.chapter_number
+             WHERE v.site = 'kakuyomu' AND c.episode_id IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM watchlist_episodes e WHERE e.site = v.site AND e.novel_id = v.novel_id
+                   AND (e.chapter_number = v.chapter_number OR e.episode_id = c.episode_id)
+             )",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        for (chapter, work, episode) in direct_views {
+            if duplicates.contains(&(work, episode)) {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO watchlist_episodes (site, novel_id, chapter_number, episode_id, chapter_url)
+                 SELECT n.site, n.novel_id, c.chapter_number, c.episode_id, c.chapter_url
+                 FROM chapters c JOIN novels n ON n.id = c.novel_id WHERE c.id = ?",
+            )
+            .bind(chapter)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Older clients could refresh the watchlist and the stored text from
+        // different catalogs. An ordinal alone cannot resolve conflicting URLs.
+        sqlx::query(
+            "UPDATE viewed_episodes AS v SET episode_id = (
+                 SELECT e.episode_id FROM watchlist_episodes e
+                 LEFT JOIN novels n ON n.site = e.site AND n.novel_id = e.novel_id
+                 LEFT JOIN chapters c ON c.novel_id = n.id AND c.chapter_number = e.chapter_number
+                 WHERE e.site = v.site AND e.novel_id = v.novel_id AND e.chapter_number = v.chapter_number
+                   AND (c.id IS NULL OR c.episode_id = e.episode_id)
+             ) WHERE v.site = 'kakuyomu'",
+        ).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+    }
+    let has_request_revisions: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('novels') WHERE name = 'catalog_request')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !has_request_revisions {
+        sqlx::raw_sql(include_str!(
+            "migrations/014_kakuyomu_request_revisions.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())
 }
 
 /// Converts the legacy model list once the database is available. The conversion is not part of
@@ -346,6 +470,283 @@ pub(crate) async fn open_test_database(database_url: &str) -> Pool<Sqlite> {
 mod tests {
     use super::*;
     use sqlx::{sqlite::SqlitePoolOptions, Row};
+
+    async fn legacy_episode_pool() -> Pool<Sqlite> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for sql in [
+            include_str!("migrations/001_initial.sql"),
+            include_str!("migrations/005_watchlist.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_migration_retries_after_a_failed_backfill() {
+        let pool = legacy_episode_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO novels(id, site, novel_id) VALUES (1, 'kakuyomu', '42');
+             INSERT INTO chapters(novel_id, chapter_number, chapter_url)
+             VALUES (1, 2, 'https://kakuyomu.jp/works/42/episodes/22');
+             INSERT INTO watchlist_episodes(site, novel_id, chapter_number, chapter_url)
+             VALUES ('kakuyomu', '42', 2, 'https://kakuyomu.jp/works/42/episodes/22');
+             CREATE TRIGGER fail_episode_backfill BEFORE UPDATE ON watchlist_episodes
+             BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let error = initialize_database(&pool).await.unwrap_err();
+        assert!(error.contains("injected backfill failure"), "{error}");
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM pragma_table_info('chapters') WHERE name = 'episode_id'",
+            )
+            .await,
+            0
+        );
+        sqlx::query("DROP TRIGGER fail_episode_backfill")
+            .execute(&pool)
+            .await
+            .unwrap();
+        initialize_database(&pool).await.unwrap();
+        let recovered: (String, String) = sqlx::query_as(
+            "SELECT c.episode_id, w.episode_id FROM chapters c
+             JOIN watchlist_episodes w ON w.chapter_number = c.chapter_number",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(recovered, ("22".into(), "22".into()));
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_request_migration_preserves_an_existing_episode_mapping() {
+        let pool = legacy_episode_pool().await;
+        sqlx::raw_sql(include_str!("migrations/013_kakuyomu_episode_identity.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO novels(id, site, novel_id) VALUES (1, 'kakuyomu', '42');
+             INSERT INTO chapters(id, novel_id, chapter_number, chapter_url, episode_id, display_number)
+             VALUES (1, 1, 7, 'https://kakuyomu.jp/works/42/episodes/22', '22', 3);
+             INSERT INTO translations(chapter_id, paragraph_index, original_text, translated_text)
+             VALUES (1, 0, 'V2', 'saved V2');
+             INSERT INTO completed_chapters(site, novel_id, chapter_number, paragraph_count)
+             VALUES ('kakuyomu', '42', 7, 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for revision in 1..=2 {
+            initialize_database(&pool).await.unwrap();
+            crate::services::chapter_persistence::KakuyomuRequest::begin(&pool, "kakuyomu", "42")
+                .await
+                .unwrap()
+                .unwrap();
+            let row: (i64, String, i64, String) = sqlx::query_as(
+                "SELECT n.catalog_request, c.episode_id, c.display_number, t.translated_text
+                 FROM chapters c JOIN novels n ON n.id = c.novel_id
+                 JOIN translations t ON t.chapter_id = c.id
+                 JOIN completed_chapters d ON d.chapter_number = c.chapter_number
+                   AND d.site = n.site AND d.novel_id = n.novel_id",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row, (revision, "22".into(), 3, "saved V2".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_migration_does_not_transfer_views_between_conflicting_catalogs() {
+        use crate::services::watchlist::{
+            list_watchlist_episode_rows, mark_episode_viewed_with_pool,
+        };
+
+        let pool = legacy_episode_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO novels(id, site, novel_id) VALUES (1,'kakuyomu','42');
+             INSERT INTO watchlist_items(site, work_url, novel_id, title)
+             VALUES ('kakuyomu','https://kakuyomu.jp/works/42','42','work');
+             INSERT INTO chapters(novel_id, chapter_number, chapter_url) VALUES
+             (1, 1, 'https://kakuyomu.jp/works/42/episodes/11'),
+             (1, 2, 'https://kakuyomu.jp/works/42/episodes/22'),
+             (1, 3, 'https://kakuyomu.jp/works/42/episodes/33');
+             INSERT INTO watchlist_episodes(site, novel_id, chapter_number, chapter_url) VALUES
+             ('kakuyomu','42',1,'https://kakuyomu.jp/works/42/episodes/22'),
+             ('kakuyomu','42',2,'https://kakuyomu.jp/works/42/episodes/11'),
+             ('kakuyomu','42',3,'https://kakuyomu.jp/works/42/episodes/33');
+             INSERT INTO viewed_episodes(site, novel_id, chapter_number)
+             VALUES ('kakuyomu','42',1), ('kakuyomu','42',2), ('kakuyomu','42',3);
+             INSERT INTO completed_chapters(site, novel_id, chapter_number, paragraph_count)
+             VALUES ('kakuyomu','42',1,1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            initialize_database(&pool).await.unwrap();
+            let episodes = list_watchlist_episode_rows(&pool, "kakuyomu", "42")
+                .await
+                .unwrap();
+            assert!(!episodes[0].is_viewed && !episodes[1].is_viewed);
+            assert!(episodes[2].is_viewed);
+            for episode in &episodes {
+                let stored = crate::services::chapter_persistence::get_persisted_chapter_with_pool(
+                    &pool,
+                    "kakuyomu",
+                    "42",
+                    episode.chapter_number,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(stored.chapter_url, episode.chapter_url);
+            }
+            let completed: i64 = sqlx::query_scalar(
+                "SELECT c.display_number FROM completed_chapters d
+                 JOIN novels n ON n.site = d.site AND n.novel_id = d.novel_id
+                 JOIN chapters c ON c.novel_id = n.id AND c.chapter_number = d.chapter_number",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(completed, 2);
+            assert_eq!(
+                count(&pool, "SELECT COUNT(*) FROM viewed_episodes").await,
+                3
+            );
+        }
+        mark_episode_viewed_with_pool(&pool, "kakuyomu", "42", 1, Some("11"))
+            .await
+            .unwrap();
+        let episodes = list_watchlist_episode_rows(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        assert!(!episodes[0].is_viewed && episodes[1].is_viewed);
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_migration_recovers_direct_views_before_the_first_catalog_refresh() {
+        use crate::models::novel::{ChapterInfo, SeriesInfo};
+        use crate::services::watchlist::{
+            list_watchlist_episode_rows, refresh_watchlist_item_from_series,
+        };
+
+        let pool = legacy_episode_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO novels(id, site, novel_id) VALUES (1,'kakuyomu','42');
+             INSERT INTO watchlist_items(site, work_url, novel_id, title)
+             VALUES ('kakuyomu','https://kakuyomu.jp/works/42','42','work');
+             INSERT INTO chapters(novel_id, chapter_number, chapter_url) VALUES
+             (1, 2, 'https://kakuyomu.jp/works/42/episodes/22?ref=direct'),
+             (1, 3, 'https://kakuyomu.jp/works/42/episodes/33'),
+             (1, 4, 'https://kakuyomu.jp/works/42/episodes/44');
+             INSERT INTO watchlist_episodes(site, novel_id, chapter_number, chapter_url) VALUES
+             ('kakuyomu','42',1,'https://kakuyomu.jp/works/42/episodes/11'),
+             ('kakuyomu','42',5,'https://kakuyomu.jp/works/42/episodes/33'),
+             ('kakuyomu','42',6,'https://kakuyomu.jp/works/42/episodes/33#part'),
+             ('kakuyomu','42',7,'https://kakuyomu.jp/works/42/episodes/44');
+             INSERT INTO viewed_episodes(site, novel_id, chapter_number)
+             VALUES ('kakuyomu','42',2), ('kakuyomu','42',3), ('kakuyomu','42',4);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            initialize_database(&pool).await.unwrap();
+            let rows = list_watchlist_episode_rows(&pool, "kakuyomu", "42")
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            let ids: Vec<Option<String>> = sqlx::query_scalar(
+                "SELECT episode_id FROM viewed_episodes ORDER BY chapter_number",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(ids, [Some("22".into()), None, None]);
+        }
+        let series = SeriesInfo {
+            site: "kakuyomu".into(),
+            novel_id: "42".into(),
+            title: "work".into(),
+            author: None,
+            total_chapters: 4,
+            chapters: ["33", "44", "22", "11"]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| ChapterInfo {
+                    number: i as u32 + 1,
+                    url: format!("https://kakuyomu.jp/works/42/episodes/{id}"),
+                    title: None,
+                    status: "pending".into(),
+                    published_at: None,
+                    revised_at: None,
+                })
+                .collect(),
+        };
+        refresh_watchlist_item_from_series(&pool, "42", &series)
+            .await
+            .unwrap();
+        initialize_database(&pool).await.unwrap();
+        let rows = list_watchlist_episode_rows(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        assert_eq!(rows[2].episode_id.as_deref(), Some("22"));
+        assert!(rows[2].is_viewed && !rows[2].is_new);
+        assert!(!rows[0].is_viewed && !rows[1].is_viewed);
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_migration_only_links_unambiguous_urls_for_the_same_work() {
+        let pool = legacy_episode_pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO novels(id, site, novel_id) VALUES (1,'kakuyomu','42'),(2,'syosetu','42');
+             INSERT INTO chapters(novel_id, chapter_number, chapter_url) VALUES
+             (1, 1, 'https://kakuyomu.jp/works/42/episodes/99999999999999999999/?ref=test'),
+             (1, 2, 'https://kakuyomu.jp/works/43/episodes/2'),
+             (1, 3, 'https://kakuyomu.jp/works/42/episodes/3'),
+             (1, 4, 'https://kakuyomu.jp/works/42/episodes/3#part'),
+             (2, 5, 'https://kakuyomu.jp/works/42/episodes/5');
+             INSERT INTO watchlist_episodes(site, novel_id, chapter_number, chapter_url)
+             SELECT n.site, n.novel_id, c.chapter_number, c.chapter_url
+             FROM chapters c JOIN novels n ON c.novel_id = n.id;
+             INSERT INTO translations(chapter_id, paragraph_index, original_text, translated_text)
+             SELECT id, 0, 'source', 'target' FROM chapters;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for _ in 0..2 {
+            initialize_database(&pool).await.unwrap();
+            for select in [
+                "SELECT episode_id, display_number FROM chapters ORDER BY chapter_number",
+                "SELECT episode_id, display_number FROM watchlist_episodes ORDER BY chapter_number",
+            ] {
+                let rows: Vec<(Option<String>, Option<i64>)> =
+                    sqlx::query_as(select).fetch_all(&pool).await.unwrap();
+                assert_eq!(rows.len(), 5);
+                assert_eq!(rows[0], (Some("99999999999999999999".into()), Some(1)));
+                assert_eq!(
+                    rows[1..],
+                    [(None, None), (None, None), (None, None), (None, None)]
+                );
+            }
+            assert_eq!(count(&pool, "SELECT COUNT(*) FROM translations").await, 5);
+        }
+    }
 
     #[tokio::test]
     async fn watchlist_order_migration_preserves_legacy_display_order_idempotently() {
