@@ -243,7 +243,7 @@ impl CodexClient {
         let mut full_text = String::new();
 
         for line in body.lines() {
-            if let Some(data) = line.strip_prefix("data: ") {
+            if let Some(data) = parse_sse_data_line(line) {
                 let trimmed = data.trim();
                 if trimmed.is_empty() || trimmed == "[DONE]" {
                     continue;
@@ -419,7 +419,7 @@ impl CodexClient {
         let mut full_text = String::new();
 
         for line in body.lines() {
-            if let Some(data) = line.strip_prefix("data: ") {
+            if let Some(data) = parse_sse_data_line(line) {
                 let trimmed = data.trim();
                 if trimmed.is_empty() || trimmed == "[DONE]" {
                     continue;
