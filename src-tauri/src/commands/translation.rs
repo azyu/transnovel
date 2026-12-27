@@ -147,6 +147,7 @@ pub async fn translate_paragraphs_streaming(
         }
         // A prefetch may be translating this chapter right now. Its result lands in
         // the cache, so wait for it instead of paying for the same paragraphs twice.
+        // A retry of failed paragraphs skips the cache and only waits for its turn.
         // After a Stop the translator returns at once anyway.
         chapter_claim = claim_chapter(
             &request.site,

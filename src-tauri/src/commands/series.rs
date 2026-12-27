@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter};
 
 use crate::db::get_pool;
@@ -17,6 +17,10 @@ use crate::services::translator::TranslatorService;
 
 static IS_PAUSED: AtomicBool = AtomicBool::new(false);
 static SHOULD_STOP: AtomicBool = AtomicBool::new(false);
+/// How often Stop was requested. `SHOULD_STOP` is cleared when the next interactive
+/// translation starts. Background work can outlive that, so it compares this count
+/// with the count it read when it was requested.
+static STOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_translation_control_flags() {
     SHOULD_STOP.store(false, Ordering::SeqCst);
@@ -25,6 +29,10 @@ pub(crate) fn reset_translation_control_flags() {
 
 pub(crate) fn should_stop_translation() -> bool {
     SHOULD_STOP.load(Ordering::SeqCst)
+}
+
+pub(crate) fn stop_request_count() -> u64 {
+    STOP_REQUESTS.load(Ordering::SeqCst)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -308,6 +316,7 @@ pub async fn resume_translation() -> Result<(), String> {
 #[tauri::command]
 pub async fn stop_translation() -> Result<(), String> {
     SHOULD_STOP.store(true, Ordering::SeqCst);
+    STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
     IS_PAUSED.store(false, Ordering::SeqCst);
     Ok(())
 }

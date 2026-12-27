@@ -4,13 +4,13 @@
 //! interactive flow sends, so the interactive flow later reads the result from the
 //! translation cache instead of calling the provider again.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
 use crate::commands::parser::fetch_and_persist_chapter;
+use crate::commands::series::stop_request_count;
 use crate::db::get_pool;
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, persist_translations,
@@ -26,27 +26,18 @@ const IN_FLIGHT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Maps each claimed key to the signal that asks its holder to give the claim up.
-type InFlightRegistry = Mutex<HashMap<String, Arc<Notify>>>;
+type InFlightRegistry = Mutex<HashSet<String>>;
 
 /// Keys of the chapters being translated right now, interactively or in the background.
 static IN_FLIGHT: OnceLock<InFlightRegistry> = OnceLock::new();
 
 fn in_flight() -> &'static InFlightRegistry {
-    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 struct InFlightClaim<'a> {
     registry: &'a InFlightRegistry,
     key: String,
-    cancel: Arc<Notify>,
-}
-
-impl InFlightClaim<'_> {
-    /// Completes when a waiter that was told to stop asked this holder to give up.
-    async fn cancelled(&self) {
-        self.cancel.notified().await;
-    }
 }
 
 impl Drop for InFlightClaim<'_> {
@@ -60,55 +51,46 @@ impl Drop for InFlightClaim<'_> {
 
 fn try_claim<'a>(registry: &'a InFlightRegistry, key: &str) -> Option<InFlightClaim<'a>> {
     let mut held = registry.lock().unwrap_or_else(PoisonError::into_inner);
-    if held.contains_key(key) {
-        return None;
-    }
-    let cancel = Arc::new(Notify::new());
-    held.insert(key.to_string(), Arc::clone(&cancel));
-    Some(InFlightClaim {
+    held.insert(key.to_string()).then(|| InFlightClaim {
         registry,
         key: key.to_string(),
-        cancel,
     })
 }
 
-fn request_cancel(registry: &InFlightRegistry, key: &str) {
-    if let Some(cancel) = registry
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(key)
-    {
-        // `notify_one` keeps the signal when the holder is not listening yet.
-        cancel.notify_one();
-    }
-}
-
 /// Waits until no other task holds `key`, then holds it until the claim is dropped.
-/// When `should_stop` turns true while waiting, this asks the holder to give up and
-/// returns `None`. A stalled background translation is then released by the Stop button,
-/// so the next attempt can start.
+/// Returns `None` as soon as `should_stop` is true. It is checked before the claim is
+/// taken, so work that was stopped is never granted a claim that has just become free.
 async fn claim_unless_stopped<'a>(
     registry: &'a InFlightRegistry,
     key: &str,
     should_stop: impl Fn() -> bool,
 ) -> Option<InFlightClaim<'a>> {
     loop {
+        if should_stop() {
+            return None;
+        }
         if let Some(claim) = try_claim(registry, key) {
             return Some(claim);
-        }
-        if should_stop() {
-            request_cancel(registry, key);
-            return None;
         }
         tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL).await;
     }
 }
 
-/// Background work has no Stop button, so it always waits for its turn.
-async fn claim<'a>(registry: &'a InFlightRegistry, key: &str) -> InFlightClaim<'a> {
+/// Runs `work` until it ends or `should_stop` turns true. `work` is not started when
+/// `should_stop` is already true. Running work is dropped at the next poll, which also
+/// drops its provider request.
+async fn run_unless_stopped<T>(
+    should_stop: impl Fn() -> bool,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
     loop {
-        if let Some(claim) = claim_unless_stopped(registry, key, || false).await {
-            return claim;
+        if should_stop() {
+            return None;
+        }
+        tokio::select! {
+            result = &mut work => return Some(result),
+            () = tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL) => {}
         }
     }
 }
@@ -128,8 +110,8 @@ pub struct ChapterClaim(#[allow(dead_code)] InFlightClaim<'static>);
 /// translation of the same chapter runs, this waits for it, so the caller then reads the
 /// result from the cache instead of paying for the same paragraphs twice. A background
 /// translation that starts later waits for the returned claim in the same way.
-/// Returns `None` when `should_stop` turns true while waiting; the holder is asked to
-/// give up in that case.
+/// Returns `None` when `should_stop` is true. The Stop that makes it true also ends
+/// the background translation that holds the chapter.
 pub async fn claim_chapter(
     site: &str,
     novel_id: &str,
@@ -171,19 +153,32 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
 /// Fetches the chapter at `url`, translates it, and stores the result. Paragraphs that
 /// are in the translation cache are not sent to the provider. Concurrent calls for the
 /// same chapter run one after another, so the later call reads the cache.
+///
+/// A Stop ends every call that was made before it. A call that translates is dropped
+/// with its provider request. A call that waits for its chapter, or still fetches, ends
+/// before it translates; a running fetch is not interrupted. Otherwise a chapter that
+/// the reader stopped would be translated, and paid for, as soon as its claim is free.
 pub async fn translate_chapter_in_background(url: &str) -> Result<(), String> {
+    let stops_at_request = stop_request_count();
+    let stopped = || stop_request_count() != stops_at_request;
+    let cancelled = || "번역이 취소되었습니다.".to_string();
+
     let registry = in_flight();
-    let _url_claim = claim(registry, &url_key(url)).await;
+    let _url_claim = claim_unless_stopped(registry, &url_key(url), stopped)
+        .await
+        .ok_or_else(cancelled)?;
     let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_and_persist_chapter(url))
         .await
         .map_err(|_| "원문을 제한 시간 안에 가져오지 못했습니다.".to_string())??;
     let site = fetched.parsed.site.as_str();
     let novel_id = fetched.parsed.novel_id.as_str();
-    let chapter_claim = claim(
+    let _chapter_claim = claim_unless_stopped(
         registry,
         &chapter_key(site, novel_id, fetched.chapter_number),
+        stopped,
     )
-    .await;
+    .await
+    .ok_or_else(cancelled)?;
 
     let title = fetched.content.title.clone().unwrap_or_default();
     let subtitle = fetched.content.subtitle.clone().unwrap_or_default();
@@ -193,13 +188,16 @@ pub async fn translate_chapter_in_background(url: &str) -> Result<(), String> {
     let has_subtitle = !subtitle.is_empty();
     let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body);
     let mut translator = TranslatorService::new().await?;
-    let translated = tokio::select! {
-        result = tokio::time::timeout(
+    let translated = run_unless_stopped(
+        stopped,
+        tokio::time::timeout(
             TRANSLATION_TIMEOUT,
             translator.translate_paragraphs(site, novel_id, &texts, has_subtitle, None),
-        ) => result.map_err(|_| "번역이 제한 시간 안에 끝나지 않았습니다.".to_string())??,
-        () = chapter_claim.cancelled() => return Err("번역이 취소되었습니다.".to_string()),
-    };
+        ),
+    )
+    .await
+    .ok_or_else(cancelled)?
+    .map_err(|_| "번역이 제한 시간 안에 끝나지 않았습니다.".to_string())??;
     let translatable: Vec<bool> = texts
         .iter()
         .map(|text| translator.has_translatable_text(text))
@@ -236,6 +234,7 @@ pub async fn is_prefetch_enabled() -> Result<bool, String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     fn texts(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -275,7 +274,7 @@ mod tests {
         // A leaked claim would make every later request for the chapter wait forever.
         let registry = InFlightRegistry::default();
         let result: Result<(), String> = async {
-            let _claim = claim(&registry, "chapter:syosetu:n1:2").await;
+            let _claim = claim_unless_stopped(&registry, "chapter:syosetu:n1:2", || false).await;
             Err("provider failed".to_string())
         }
         .await;
@@ -327,53 +326,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stopped_waiter_cancels_the_holder() {
-        // Without this, a stalled background translation would keep the chapter claimed,
-        // and Stop followed by a retry would wait behind it again.
-        let registry: &'static InFlightRegistry = Box::leak(Box::default());
-        let held = try_claim(registry, "chapter:syosetu:n1:2").expect("claim");
-        let granted = claim_unless_stopped(registry, "chapter:syosetu:n1:2", || true).await;
+    async fn a_stopped_request_is_not_granted_a_claim_that_became_free() {
+        // The reader stops a chapter while its prefetch waits behind it, or while the
+        // prefetch still fetches. The claim is free afterwards, and the prefetch must
+        // not take it and translate the chapter that was just stopped.
+        let registry = InFlightRegistry::default();
+        let granted = claim_unless_stopped(&registry, "chapter:syosetu:n1:2", || true).await;
         assert!(granted.is_none());
-        tokio::time::timeout(Duration::from_secs(2), held.cancelled())
-            .await
-            .expect("holder is told to give up");
+        assert!(try_claim(&registry, "chapter:syosetu:n1:2").is_some());
     }
 
     #[tokio::test]
-    async fn a_holder_is_not_cancelled_without_a_stop() {
-        let registry: &'static InFlightRegistry = Box::leak(Box::default());
-        let held = try_claim(registry, "chapter:syosetu:n1:2").expect("claim");
-        // A waiter that is not stopped, and a stop aimed at another chapter.
-        let waiter = tokio::spawn(claim_unless_stopped(
-            registry,
-            "chapter:syosetu:n1:2",
-            || false,
-        ));
-        assert!(
-            claim_unless_stopped(registry, "chapter:syosetu:n1:3", || true)
-                .await
-                .is_some()
-        );
-        request_cancel(registry, "chapter:syosetu:n1:4");
-        assert!(
-            tokio::time::timeout(IN_FLIGHT_POLL_INTERVAL * 2, held.cancelled())
-                .await
-                .is_err()
-        );
-        waiter.abort();
+    async fn work_does_not_start_after_a_stop() {
+        // Polling the work is what sends the provider request.
+        let started = AtomicBool::new(false);
+        let result = run_unless_stopped(|| true, async {
+            started.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(result.is_none());
+        assert!(!started.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
-    async fn a_cancel_signal_does_not_reach_the_next_holder_of_the_same_chapter() {
-        let registry: &'static InFlightRegistry = Box::leak(Box::default());
-        let first = try_claim(registry, "chapter:syosetu:n1:2").expect("claim");
-        request_cancel(registry, "chapter:syosetu:n1:2");
-        drop(first);
-        let second = try_claim(registry, "chapter:syosetu:n1:2").expect("claim after release");
-        assert!(
-            tokio::time::timeout(IN_FLIGHT_POLL_INTERVAL, second.cancelled())
-                .await
-                .is_err()
-        );
+    async fn a_stop_ends_work_that_runs() {
+        let stop = AtomicBool::new(false);
+        let work = async {
+            stop.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_unless_stopped(|| stop.load(Ordering::SeqCst), work),
+        )
+        .await
+        .expect("the work ends soon after the stop");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn work_runs_to_its_end_without_a_stop() {
+        let result = run_unless_stopped(|| false, async {
+            tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL * 2).await;
+            "done"
+        })
+        .await;
+        assert_eq!(result, Some("done"));
     }
 }
