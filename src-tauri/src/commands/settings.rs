@@ -244,25 +244,34 @@ struct GeminiModelInfo {
 
 #[tauri::command]
 pub async fn fetch_gemini_models(api_key: String) -> Result<Vec<GeminiModel>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    fetch_gemini_models_from(
+        reqwest::Client::builder(),
+        crate::services::gemini::GEMINI_API_BASE,
+        &api_key,
+    )
+    .await
+}
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models?key={}",
-        api_key
-    );
+async fn fetch_gemini_models_from(
+    client_builder: reqwest::ClientBuilder,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<GeminiModel>, String> {
+    use crate::services::gemini::{api_key_header, http_client, redact_key, GEMINI_API_KEY_HEADER};
+
+    let client = http_client(client_builder.timeout(std::time::Duration::from_secs(10)))?;
+    let url = format!("{}/models", base_url);
 
     let response = client
         .get(&url)
+        .header(GEMINI_API_KEY_HEADER, api_key_header(api_key)?)
         .send()
         .await
         .map_err(|e| format!("API 요청 실패: {}", e))?;
 
     if !response.status().is_success() {
         let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("API 오류: {}", error_text));
+        return Err(format!("API 오류: {}", redact_key(&error_text, api_key)));
     }
 
     let models_response: GeminiModelsResponse = response
@@ -1115,5 +1124,86 @@ mod tests {
         assert_eq!(models[0].context_length, 0);
         assert_eq!(models[1].id, "local-model");
         assert_eq!(models[1].name, "Local Model");
+    }
+
+    #[tokio::test]
+    async fn gemini_model_list_sends_key_in_header_not_url_or_error() {
+        use crate::services::mock_http::{
+            header_value, refused_base_url, request_line, serve_once,
+        };
+        const FAKE_KEY: &str = "AIzaFakeModelListKey-153";
+        let body = r#"{"models":[{"name":"models/gemini-test","displayName":"Gemini Test","supportedGenerationMethods":["generateContent"]}]}"#;
+        let (base_url, request) = serve_once(200, "application/json", body).await;
+
+        let models =
+            fetch_gemini_models_from(reqwest::Client::builder().no_proxy(), &base_url, FAKE_KEY)
+                .await
+                .expect("mock model list");
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name, "gemini-test");
+        let head = request.await.expect("request");
+        assert_eq!(request_line(&head), "GET /models HTTP/1.1");
+        assert_eq!(header_value(&head, "x-goog-api-key"), Some(FAKE_KEY));
+
+        let error = fetch_gemini_models_from(
+            reqwest::Client::builder().no_proxy(),
+            &refused_base_url().await,
+            FAKE_KEY,
+        )
+        .await
+        .expect_err("connection refused");
+        assert!(!error.contains(FAKE_KEY), "error: {error}");
+    }
+
+    #[tokio::test]
+    async fn gemini_model_list_does_not_forward_key_across_redirect_or_echo_it() {
+        use crate::services::mock_http::{header_value, serve_once, serve_once_with_headers};
+        const FAKE_KEY: &str = "AIzaFakeModelListKey-153";
+        let body = r#"{"models":[]}"#;
+        let (target_base, target) = serve_once(200, "application/json", body).await;
+        let location = format!("{target_base}/models");
+        let (redirecting_base, _origin) =
+            serve_once_with_headers(307, &[("location", &location)], "text/plain", "").await;
+
+        let result = fetch_gemini_models_from(
+            reqwest::Client::builder().no_proxy(),
+            &redirecting_base,
+            FAKE_KEY,
+        )
+        .await;
+
+        if let Ok(Ok(head)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), target).await
+        {
+            assert_eq!(
+                header_value(&head, "x-goog-api-key"),
+                None,
+                "redirect forwarded the key to another origin"
+            );
+        }
+        assert!(result.is_err(), "redirect must not be followed: {result:?}");
+
+        let echo = format!(r#"{{"error":{{"message":"API key {FAKE_KEY} not valid"}}}}"#);
+        let (base_url, _request) = serve_once(400, "application/json", &echo).await;
+        let error =
+            fetch_gemini_models_from(reqwest::Client::builder().no_proxy(), &base_url, FAKE_KEY)
+                .await
+                .expect_err("mock failure");
+        assert!(!error.contains(FAKE_KEY), "error: {error}");
+        assert!(error.contains("not valid"), "error lost detail: {error}");
+
+        use crate::services::mock_http::{json_escaped, reveals};
+        let escaped_echo = format!(
+            r#"{{"error":{{"message":"API key {} not valid"}}}}"#,
+            json_escaped(FAKE_KEY)
+        );
+        let (base_url, _request) = serve_once(400, "application/json", &escaped_echo).await;
+        let error =
+            fetch_gemini_models_from(reqwest::Client::builder().no_proxy(), &base_url, FAKE_KEY)
+                .await
+                .expect_err("mock failure");
+        assert!(!reveals(&error, FAKE_KEY), "error reveals the key: {error}");
+        assert!(error.contains("not valid"), "error lost detail: {error}");
     }
 }

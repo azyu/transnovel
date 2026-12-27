@@ -39,6 +39,102 @@ async fn save_api_log_with_pool(pool: &Pool<Sqlite>, entry: &ApiLogEntry) -> Res
     Ok(())
 }
 
+fn strip_gemini_query_keys(url: &str, keys: &mut Vec<String>) -> String {
+    // Old clients appended the authentication query after a free-form model ID that could contain '?'.
+    let Some((base, query)) = url.rsplit_once('?') else {
+        return url.to_owned();
+    };
+    let mut params = Vec::new();
+    for param in query.split('&') {
+        if let Some(key) = param.strip_prefix("key=") {
+            keys.push(key.trim().to_owned());
+        } else {
+            params.push(param);
+        }
+    }
+    if params.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", params.join("&"))
+    }
+}
+
+// Old clients persisted the full request URL even when the settings were later reset.
+// Recover the key from each record, leaving unrelated URLs and non-Gemini traffic intact.
+pub(crate) async fn strip_legacy_gemini_keys(pool: &Pool<Sqlite>) -> Result<(), String> {
+    use sqlx::Connection;
+
+    let endpoint = regex::Regex::new(
+        r#"https://generativelanguage\.googleapis\.com/[^\s?#)"']*\?([^\s#)"']*)"#,
+    )
+    .expect("static Gemini URL pattern");
+    let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut cursor = i64::MIN;
+    loop {
+        let rows: Vec<(
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT rowid, path, model, request_body, response_body, error FROM api_logs
+             WHERE rowid > ? AND (protocol = 'Gemini' OR provider = 'Gemini')
+               AND (instr(path, 'key=') OR instr(error, 'key='))
+             ORDER BY rowid LIMIT 16",
+        )
+        .bind(cursor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            break;
+        }
+        for (rowid, path, model, request, response, error) in rows {
+            cursor = rowid;
+            let mut keys = Vec::new();
+            let path = if path.starts_with("https://generativelanguage.googleapis.com/") {
+                strip_gemini_query_keys(&path, &mut keys)
+            } else {
+                path
+            };
+            let error = error.map(|text| {
+                endpoint
+                    .replace_all(&text, |caps: &regex::Captures| {
+                        strip_gemini_query_keys(&caps[0], &mut keys)
+                    })
+                    .into_owned()
+            });
+            if keys.is_empty() {
+                continue;
+            }
+            let clean = |text: String| {
+                keys.iter()
+                    .fold(text, |body, key| super::gemini::redact_key(&body, key))
+            };
+            sqlx::query(
+                "UPDATE api_logs SET path = ?, model = ?, request_body = ?, response_body = ?, error = ?
+                 WHERE rowid = ?",
+            )
+            .bind(clean(path))
+            .bind(model.map(clean))
+            .bind(request.map(clean))
+            .bind(response.map(clean))
+            .bind(error.map(clean))
+            .bind(rowid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
 pub async fn get_api_logs(
     filter: &str,
     limit: usize,
@@ -47,7 +143,7 @@ pub async fn get_api_logs(
     get_api_logs_with_pool(get_pool()?, filter, limit, offset).await
 }
 
-async fn get_api_logs_with_pool(
+pub(crate) async fn get_api_logs_with_pool(
     pool: &Pool<Sqlite>,
     filter: &str,
     limit: usize,
@@ -110,8 +206,13 @@ async fn get_api_logs_with_pool(
 }
 
 pub async fn get_api_log_detail(id: &str) -> Result<ApiLogEntry, String> {
-    let pool = get_pool()?;
+    get_api_log_detail_with_pool(get_pool()?, id).await
+}
 
+pub(crate) async fn get_api_log_detail_with_pool(
+    pool: &Pool<Sqlite>,
+    id: &str,
+) -> Result<ApiLogEntry, String> {
     let row: (
         String,
         i64,

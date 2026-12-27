@@ -417,27 +417,18 @@ export const useTranslation = () => {
       
       const unlistenChunk = await listen<TranslationChunk>('translation-chunk', (event) => {
         const paragraphId = event.payload.paragraph_id;
-        const translatedPreview = event.payload.text.slice(0, 40) + (event.payload.text.length > 40 ? '...' : '');
-        applyTranslationChunkToReviewContent(reviewContent, event.payload);
+        addDebugLog('chunk', `[${paragraphId}] ${event.payload.text.length} characters`);
         
+        applyTranslationChunkToReviewContent(reviewContent, event.payload);
         if (event.payload.text.trim() === '') {
           addDebugLog('warn', `Empty translation received for [${paragraphId}]`);
         }
         
         if (paragraphId === 'title') {
-          const originalPreview = content.title.slice(0, 30) + (content.title.length > 30 ? '...' : '');
-          addDebugLog('chunk', `[${paragraphId}] title: "${originalPreview}" → "${translatedPreview}"`);
           updateTitleTranslation(event.payload.text, undefined);
         } else if (paragraphId === 'subtitle') {
-          const originalPreview = (content.subtitle ?? '').slice(0, 30) + ((content.subtitle?.length ?? 0) > 30 ? '...' : '');
-          addDebugLog('chunk', `[${paragraphId}] subtitle: "${originalPreview}" → "${translatedPreview}"`);
           updateTitleTranslation(undefined, event.payload.text);
         } else if (paragraphId.startsWith('p-')) {
-          const paragraphNum = parseInt(paragraphId.slice(2), 10);
-          const paragraphIdx = paragraphNum - 1;
-          const original = content.paragraphs[paragraphIdx] ?? '';
-          const originalPreview = original.slice(0, 30) + (original.length > 30 ? '...' : '');
-          addDebugLog('chunk', `[${paragraphId}]: "${originalPreview}" → "${translatedPreview}"`);
           updateParagraphTranslation(paragraphId, event.payload.text);
         } else {
           addDebugLog('warn', `Unknown paragraph_id format: ${paragraphId}`);

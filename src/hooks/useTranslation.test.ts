@@ -2,6 +2,7 @@ import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTranslation } from './useTranslation';
+import { useDebugStore } from '../stores/debugStore';
 import { useSeriesStore } from '../stores/seriesStore';
 import { useTranslationStore } from '../stores/translationStore';
 import { useUpdateStore } from '../stores/updateStore';
@@ -42,7 +43,9 @@ const { invokeMock, listenMock } = vi.hoisted(() => ({
 
     return null;
   }),
-  listenMock: vi.fn(async () => vi.fn()),
+  listenMock: vi.fn<
+    (event: string, handler: (event: { payload: unknown }) => void) => Promise<() => void>
+  >(async () => vi.fn<() => void>()),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -129,6 +132,42 @@ describe('useTranslation interactive flow', () => {
     expect(batchProgressWhenInteractive).toBeNull();
     expect(useSeriesStore.getState().batchProgress).toBeNull();
     expect(useTranslationStore.getState().isTranslating).toBe(true);
+  });
+
+  it('applies translated chunks without copying their text into debug logs', async () => {
+    // Provider output can echo a credential; debug logs must not repeat it.
+    const fakeKey = 'AIzaFakeFrontendKey-153';
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    listenMock.mockImplementation(async (event, handler) => {
+      handlers.set(event, handler);
+      return vi.fn<() => void>();
+    });
+    const originalAddDebugLog = useDebugStore.getState().addDebugLog;
+    const addDebugLog = vi.fn();
+    useDebugStore.setState({ addDebugLog });
+
+    try {
+      await act(async () => {
+        root.render(createElement(TranslationHarness));
+      });
+      await act(async () => {
+        await parseAndTranslate?.('https://example.com/2');
+      });
+      act(() => {
+        handlers.get('translation-chunk')?.({
+          payload: { paragraph_id: 'p-1', text: `번역 ${fakeKey}`, is_complete: true },
+        });
+      });
+
+      expect(useTranslationStore.getState().paragraphById['p-1']?.translated).toBe(
+        `번역 ${fakeKey}`,
+      );
+      const messages = addDebugLog.mock.calls.map(([, message]) => String(message));
+      expect(messages.some((message) => message.startsWith('[p-1]'))).toBe(true);
+      expect(messages.join('\n')).not.toContain(fakeKey.slice(0, 8));
+    } finally {
+      useDebugStore.setState({ addDebugLog: originalAddDebugLog });
+    }
   });
 
   it('clears completed batch state before an interactive retry becomes active', async () => {

@@ -70,6 +70,8 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 tauri-plugin-updater = "~2.14"
 
 [dev-dependencies]
+# MockRuntime for provider streaming tests that need an AppHandle.
+tauri = { version = "2.9.5", features = ["test"] }
 # Same provider tauri-plugin-updater installs before building its client.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 

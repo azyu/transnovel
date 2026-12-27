@@ -45,6 +45,7 @@ pub enum ApiClient {
 - Put Tauri commands in `commands/` and keep them thin.
 - Validate command inputs, construct the service, delegate the work, and return the result.
 - Keep provider-specific request formatting and SSE parsing in the provider client file, not in `translator.rs`.
+- Send provider credentials in request headers, never in the URL. Request URLs are stored in `api_logs.path`, and reqwest error messages append the URL, so a URL credential reaches `api_logs.error` and user-facing errors.
 - Keep parser-specific scraping in `parsers/`.
 - Keep shared data contracts in `models/`.
 - Return `Result<T, String>` at IPC boundaries.

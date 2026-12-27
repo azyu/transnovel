@@ -43,7 +43,7 @@ pub struct StreamingCacheWriter {
 }
 
 impl StreamingCacheWriter {
-    fn new(
+    pub(super) fn new(
         cache_context: TranslationCacheContext,
         substitutions: &str,
         has_subtitle: bool,
@@ -513,7 +513,7 @@ impl TranslatorService {
                 let key = settings.api_key.ok_or(
                     "Gemini API 키가 설정되지 않았습니다. 설정에서 API 키를 추가해주세요.",
                 )?;
-                ApiClient::Gemini(GeminiClient::new(vec![key], settings.model.clone()))
+                ApiClient::Gemini(GeminiClient::new(vec![key], settings.model.clone())?)
             }
             "openrouter" => {
                 let key = settings.api_key.ok_or(
@@ -773,7 +773,7 @@ impl TranslatorService {
                 let mut uncached_paragraphs: Vec<String> = Vec::new();
 
                 for (i, (p, c)) in preprocessed.iter().zip(cached.iter()).enumerate() {
-                    let original_preview: String = p.chars().take(30).collect();
+                    let original_preview = format!("{} characters", p.chars().count());
                     let _ = app_handle.emit(
                         "debug-cache",
                         DebugCacheEvent {
@@ -1072,19 +1072,7 @@ impl TranslatorService {
                         ("unknown", "번역 오류", error_msg.clone())
                     };
 
-                    let request_preview: String = chunk_paragraphs
-                        .iter()
-                        .take(3)
-                        .map(|p| {
-                            let preview: String = p.chars().take(50).collect();
-                            if p.len() > 50 {
-                                format!("{}...", preview)
-                            } else {
-                                preview
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ");
+                    let request_preview = format!("{} paragraphs", chunk_paragraphs.len());
 
                     let _ = app_handle.emit(
                         "translation-error",
@@ -1450,9 +1438,11 @@ fn parse_character_dictionary_candidates(
         return Ok(sanitize_character_dictionary_candidates(entries));
     }
 
+    // The response is not previewed: provider output can echo a credential,
+    // and this error reaches the frontend. The API log keeps the redacted body.
     Err(format!(
-        "고유명사 후보 추출 응답을 파싱하지 못했습니다: {}",
-        normalized.chars().take(200).collect::<String>()
+        "고유명사 후보 추출 응답을 파싱하지 못했습니다 (응답 {}자).",
+        normalized.chars().count()
     ))
 }
 
@@ -2295,5 +2285,100 @@ mod tests {
         let error =
             build_translator_settings_from_records(&settings).expect_err("malformed providers");
         assert!(error.contains("llm_providers"));
+    }
+
+    #[tokio::test]
+    async fn dictionary_parse_error_never_previews_an_echoed_key() {
+        use crate::services::api_logger::{get_api_log_detail_with_pool, get_api_logs_with_pool};
+        use crate::services::mock_http::{
+            json_escaped, json_reveals, mixed_json_escaped, reveals, serve_once,
+        };
+        const FAKE_KEY: &str = "AIzaFakeDictionaryKey-153";
+        let pool = crate::db::shared_test_pool().await;
+
+        let wrap = |text: String| {
+            serde_json::json!({
+                "candidates": [{ "content": { "parts": [{ "text": text }] } }]
+            })
+            .to_string()
+        };
+        let bodies = [
+            wrap(format!("not json {FAKE_KEY}")),
+            // Serializing a literal `A` escape doubles its backslash.
+            wrap(format!("not json {}", json_escaped(FAKE_KEY))),
+            wrap(format!("{}{FAKE_KEY}", "x".repeat(190))),
+            format!(
+                r#"{{"candidates":[{{"content":{{"parts":[{{"text":"not json {}"}}]}}}}]}}"#,
+                mixed_json_escaped(FAKE_KEY)
+            ),
+        ];
+        for (index, body) in bodies.iter().enumerate() {
+            let model = format!("issue153-dictionary-{index}");
+            let (base_url, _request) = serve_once(200, "application/json", body).await;
+            let mut service = TranslatorService {
+                client: ApiClient::Gemini(GeminiClient::with_base_url(
+                    vec![FAKE_KEY.to_string()],
+                    &model,
+                    base_url,
+                )),
+                provider_identity: String::new(),
+                system_prompt: String::new(),
+                translation_note: String::new(),
+                substitutions: String::new(),
+                substitution: SubstitutionService::from_config(""),
+                use_streaming: false,
+            };
+
+            let error = service
+                .extract_character_dictionary_candidates(
+                    "syosetu",
+                    "n1234",
+                    1,
+                    "제목",
+                    None,
+                    &["周は笑った。".to_string()],
+                    &["아마네는 웃었다.".to_string()],
+                )
+                .await
+                .expect_err("unparseable dictionary response");
+
+            assert!(!reveals(&error, FAKE_KEY), "error reveals the key: {error}");
+            assert!(
+                !error.contains(&FAKE_KEY[..8]),
+                "error holds part of the key: {error}"
+            );
+            assert!(
+                error.contains("고유명사 후보 추출 응답을 파싱하지 못했습니다"),
+                "error lost its meaning: {error}"
+            );
+
+            let mut stored = None;
+            for _ in 0..200 {
+                let logs = get_api_logs_with_pool(pool, "all", 1_000, 0)
+                    .await
+                    .expect("list api logs");
+                if let Some(log) = logs.iter().find(|log| log.model.as_deref() == Some(&model)) {
+                    stored = Some(
+                        get_api_log_detail_with_pool(pool, &log.id)
+                            .await
+                            .expect("api log detail"),
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stored = stored.unwrap_or_else(|| panic!("no api log stored for {model}"));
+            let response = stored.response_body.expect("stored response body");
+            serde_json::from_str::<serde_json::Value>(&response)
+                .unwrap_or_else(|e| panic!("stored response is not JSON ({e}): {response}"));
+            assert!(
+                !json_reveals(&response, FAKE_KEY),
+                "stored response {index} reveals the key: {response}"
+            );
+            assert!(
+                response.contains("not json") || response.contains("xxxx"),
+                "stored response lost its content: {response}"
+            );
+        }
     }
 }

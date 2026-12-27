@@ -78,6 +78,8 @@ async fn initialize_database(pool: &Pool<Sqlite>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
+    crate::services::api_logger::strip_legacy_gemini_keys(pool).await?;
+
     run_migrations(pool).await?;
 
     Ok(())
@@ -272,6 +274,39 @@ pub fn get_pool() -> Result<&'static Pool<Sqlite>, String> {
     DB_POOL
         .get()
         .ok_or_else(|| "DB not initialized".to_string())
+}
+
+/// Installs a disposable in-memory database as the global pool for tests that
+/// exercise code paths calling `get_pool()`. Pooled connections can close with
+/// the runtime of the test that opened them; the keeper connection holds the
+/// shared in-memory database open until the test process exits.
+#[cfg(test)]
+pub(crate) async fn shared_test_pool() -> &'static Pool<Sqlite> {
+    use sqlx::ConnectOptions;
+
+    static KEEPER: OnceLock<std::sync::Mutex<sqlx::SqliteConnection>> = OnceLock::new();
+    static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    READY
+        .get_or_init(|| async {
+            let options = sqlite_connect_options("sqlite::memory:").expect("SQLite options");
+            let keeper = options.connect().await.expect("keeper connection");
+            if KEEPER.set(std::sync::Mutex::new(keeper)).is_err() {
+                panic!("keeper connection is only set by shared_test_pool");
+            }
+            let pool = SqlitePoolOptions::new()
+                .max_connections(5)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .connect_lazy_with(options);
+            initialize_database(&pool)
+                .await
+                .expect("initialize shared test database");
+            DB_POOL
+                .set(pool)
+                .expect("global pool is only set by shared_test_pool in tests");
+        })
+        .await;
+    get_pool().expect("shared test pool")
 }
 
 #[cfg(test)]
@@ -1057,5 +1092,387 @@ mod tests {
             .get::<i64, _>(0),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_removes_gemini_credentials_without_discarding_unrelated_history() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("migrations/002_api_logs.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let endpoint = "https://generativelanguage.googleapis.com/v1beta/models/example";
+        let path = format!(
+            "{endpoint}:streamGenerateContent?alt=sse&key= synthetic-one &key=synthetic-two"
+        );
+        let error = format!("request failed ({endpoint}:generateContent?key=synthetic-three)");
+        let other = "https://example.org/help?key=public";
+        sqlx::query(
+            "INSERT INTO api_logs
+                (id, timestamp, method, path, status, duration_ms, protocol, request_body, response_body, error)
+             VALUES ('old', 1, 'POST', ?, 403, 23, 'Gemini', ?, ?, ?),
+                    ('other', 2, 'GET', ?, 200, 11, 'Other', NULL, NULL, NULL)",
+        )
+        .bind(&path)
+        .bind(r#"{"synthetic-one":"ordinary","key":"synthetic-two"}"#)
+        .bind(r#"{"error":"\u0073ynthetic-three"}"#)
+        .bind(&error)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("UPDATE api_logs SET model = 'synthetic-one' WHERE id = 'old'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for index in 0..32 {
+            sqlx::query(
+                "INSERT INTO api_logs (id, timestamp, method, path, status, duration_ms, protocol)
+                 VALUES (?, 3, 'POST', ?, 403, 23, 'Gemini')",
+            )
+            .bind(format!("page-{index}"))
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for _ in 0..2 {
+            initialize_database(&pool).await.unwrap();
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM api_logs WHERE protocol = 'Gemini' AND path = ?",
+            )
+            .bind(format!("{endpoint}:streamGenerateContent?alt=sse"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(count, 33);
+            let row = sqlx::query("SELECT * FROM api_logs WHERE id = 'old'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                row.get::<String, _>("path"),
+                format!("{endpoint}:streamGenerateContent?alt=sse")
+            );
+            assert_eq!(
+                row.get::<String, _>("error"),
+                format!("request failed ({endpoint}:generateContent)")
+            );
+            assert_eq!(row.get::<i64, _>("duration_ms"), 23);
+            assert!(!row.get::<String, _>("model").contains("synthetic-one"));
+            for column in ["request_body", "response_body"] {
+                let body: serde_json::Value = serde_json::from_str(row.get(column)).unwrap();
+                assert!(!body.to_string().contains("synthetic-"));
+            }
+            let unchanged: String =
+                sqlx::query_scalar("SELECT path FROM api_logs WHERE id = 'other'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(unchanged, other);
+            let detail = crate::services::api_logger::get_api_log_detail_with_pool(&pool, "old")
+                .await
+                .unwrap();
+            let payload = serde_json::to_string(&detail).unwrap();
+            assert!(!payload.contains("synthetic-"));
+            assert!(payload.contains("ordinary"));
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_recovers_a_key_after_a_legacy_model_query() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        initialize_database(&pool).await.unwrap();
+        let base = "https://generativelanguage.googleapis.com/v1beta/models/example?rev=1:generateContent";
+        let path = format!("{base}?key=synthetic-legacy");
+        sqlx::query(
+            "INSERT INTO api_logs (id, timestamp, method, path, status, duration_ms, protocol, error, response_body)
+             VALUES ('query', 1, 'POST', ?, 400, 2, 'Gemini', ?, 'synthetic-legacy')",
+        )
+        .bind(&path)
+        .bind(format!("request failed ({path})"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            initialize_database(&pool).await.unwrap();
+            let detail = crate::services::api_logger::get_api_log_detail_with_pool(&pool, "query")
+                .await
+                .unwrap();
+            assert_eq!(detail.path, base);
+            assert_eq!(detail.error, Some(format!("request failed ({base})")));
+            assert_eq!(detail.response_body.as_deref(), Some("[REDACTED]"));
+        }
+    }
+
+    #[tokio::test]
+    async fn initializer_strips_legacy_gemini_keys_from_002_only_database_idempotently() {
+        const KEY: &str = "AIzaLegacyFakeKey-153";
+        const KEY_2: &str = "AIzaSecondFakeKey-153";
+        const GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta/models/gemini-x";
+        const UNRELATED: &str = "see https://example.invalid/help?key=docs-123&page=2";
+        // A genuine pre-003 database: 002 only, so rows have no provider column.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("create disposable sqlite memory pool");
+        sqlx::raw_sql(include_str!("migrations/002_api_logs.sql"))
+            .execute(&pool)
+            .await
+            .expect("002-only api_logs schema");
+
+        // (id, protocol, path, request_body, response_body, error)
+        type Row = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row = |id: &str,
+                   protocol: &str,
+                   path: String,
+                   request_body: Option<String>,
+                   response_body: Option<String>,
+                   error: Option<String>|
+         -> Row {
+            (
+                id.to_string(),
+                protocol.to_string(),
+                path,
+                request_body,
+                response_body,
+                error,
+            )
+        };
+        let legacy_rows = vec![
+            row(
+                "gemini-ok",
+                "Gemini",
+                format!("{GEMINI}:generateContent?key={KEY}"),
+                Some(r#"{"contents":[]}"#.into()),
+                Some(r#"{"candidates":[]}"#.into()),
+                None,
+            ),
+            row(
+                "gemini-stream-send-error",
+                "Gemini",
+                format!("{GEMINI}:streamGenerateContent?alt=sse&key={KEY}"),
+                None,
+                None,
+                Some(format!(
+                    "error sending request for url ({GEMINI}:streamGenerateContent?alt=sse&key={KEY})"
+                )),
+            ),
+            row(
+                "gemini-adjacent-keys",
+                "Gemini",
+                format!("{GEMINI}:generateContent?key={KEY}&key={KEY_2}&trace=1"),
+                None,
+                None,
+                None,
+            ),
+            row(
+                "gemini-echoed-key",
+                "Gemini",
+                format!("{GEMINI}:generateContent?key={KEY}"),
+                None,
+                Some(format!(r#"{{"error":{{"message":"API key {KEY} not valid"}}}}"#)),
+                Some(format!("HTTP 400 Bad Request; {UNRELATED}")),
+            ),
+            row(
+                "gemini-unrelated-key-text",
+                "Gemini",
+                format!("{GEMINI}:generateContent"),
+                None,
+                Some(UNRELATED.into()),
+                Some(UNRELATED.into()),
+            ),
+            row(
+                "gemini-empty-key",
+                "Gemini",
+                format!("{GEMINI}:streamGenerateContent?key=&alt=sse"),
+                None,
+                None,
+                None,
+            ),
+            row(
+                "gemini-escaped-echo",
+                "Gemini",
+                format!("{GEMINI}:generateContent?key={KEY}"),
+                None,
+                Some(format!(
+                    r#"{{"error":{{"message":"API key {} not valid"}}}}"#,
+                    crate::services::mock_http::json_escaped(KEY)
+                )),
+                None,
+            ),
+            row(
+                // Serialized once more, so every escape's backslash is doubled.
+                "gemini-double-escaped-echo",
+                "Gemini",
+                format!("{GEMINI}:generateContent?key={KEY}"),
+                None,
+                Some(
+                    serde_json::json!({ "error": { "message": format!(
+                        "API key {} not valid",
+                        crate::services::mock_http::json_escaped(KEY)
+                    ) } })
+                    .to_string(),
+                ),
+                None,
+            ),
+            row(
+                // An escaped backslash before `u0041`: masking only `A…`
+                // would leave `\` before the mask and break the JSON.
+                "gemini-stray-backslash",
+                "Gemini",
+                format!("{GEMINI}:generateContent?key={KEY}"),
+                None,
+                Some(format!(
+                    r#"{{"error":{{"message":"API key \\u{:04x}{} not valid"}}}}"#,
+                    KEY.chars().next().unwrap() as u32,
+                    &KEY[1..]
+                )),
+                None,
+            ),
+            row(
+                "gemini-mixed-escapes",
+                "Gemini",
+                format!("{GEMINI}:generateContent?key={KEY}"),
+                None,
+                Some(format!(
+                    r#"{{"error":{{"message":"API key {} not valid"}}}}"#,
+                    crate::services::mock_http::mixed_json_escaped(KEY)
+                )),
+                None,
+            ),
+            row(
+                "openai-unrelated",
+                "openai",
+                format!("{GEMINI}:generateContent?key={KEY}"),
+                Some(KEY.into()),
+                Some(KEY.into()),
+                Some(UNRELATED.into()),
+            ),
+        ];
+        for (index, legacy) in legacy_rows.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO api_logs (
+                    id, timestamp, method, path, status, duration_ms, model,
+                    protocol, input_tokens, output_tokens, request_body, response_body, error
+                 ) VALUES (?, ?, 'POST', ?, 400, 42, 'gemini-x', ?, 7, 9, ?, ?, ?)",
+            )
+            .bind(&legacy.0)
+            .bind(1_000 + index as i64)
+            .bind(&legacy.2)
+            .bind(&legacy.1)
+            .bind(&legacy.3)
+            .bind(&legacy.4)
+            .bind(&legacy.5)
+            .execute(&pool)
+            .await
+            .expect("insert legacy api log");
+        }
+
+        let mut expected = legacy_rows.clone();
+        expected[0].2 = format!("{GEMINI}:generateContent");
+        expected[1].2 = format!("{GEMINI}:streamGenerateContent?alt=sse");
+        expected[1].5 = Some(format!(
+            "error sending request for url ({GEMINI}:streamGenerateContent?alt=sse)"
+        ));
+        expected[2].2 = format!("{GEMINI}:generateContent?trace=1");
+        expected[3].2 = format!("{GEMINI}:generateContent");
+        expected[3].4 = Some(r#"{"error":{"message":"API key [REDACTED] not valid"}}"#.into());
+        expected[5].2 = format!("{GEMINI}:streamGenerateContent?alt=sse");
+        expected[6].2 = format!("{GEMINI}:generateContent");
+        expected[6].4 = Some(r#"{"error":{"message":"API key [REDACTED] not valid"}}"#.into());
+        for escaped in &mut expected[7..=9] {
+            escaped.2 = format!("{GEMINI}:generateContent");
+            escaped.4 = Some(r#"{"error":{"message":"API key [REDACTED] not valid"}}"#.into());
+        }
+
+        for run in ["first", "second"] {
+            initialize_database(&pool)
+                .await
+                .unwrap_or_else(|error| panic!("{run} initializer run: {error}"));
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT id, protocol, path, request_body, response_body, error
+                 FROM api_logs ORDER BY timestamp",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("read api logs");
+            assert_eq!(rows, expected, "{run} run");
+
+            let metrics: Vec<(String, i64, i64, i64, i64, String, String)> = sqlx::query_as(
+                "SELECT method, status, duration_ms, input_tokens, output_tokens, model, provider
+                 FROM api_logs ORDER BY timestamp",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("read metrics");
+            assert!(
+                metrics.iter().all(|m| *m
+                    == (
+                        "POST".to_string(),
+                        400,
+                        42,
+                        7,
+                        9,
+                        "gemini-x".to_string(),
+                        String::new()
+                    )),
+                "{run} run changed diagnostic fields: {metrics:?}"
+            );
+
+            for id in [
+                "gemini-ok",
+                "gemini-stream-send-error",
+                "gemini-adjacent-keys",
+                "gemini-echoed-key",
+                "gemini-escaped-echo",
+                "gemini-double-escaped-echo",
+                "gemini-stray-backslash",
+                "gemini-mixed-escapes",
+            ] {
+                let detail = crate::services::api_logger::get_api_log_detail_with_pool(&pool, id)
+                    .await
+                    .expect("api log detail");
+                if let Some(body) = detail.response_body.as_deref() {
+                    serde_json::from_str::<serde_json::Value>(body).unwrap_or_else(|e| {
+                        panic!("{run} run detail {id} response is not JSON ({e}): {body}")
+                    });
+                }
+                // The detail view pretty-prints bodies with JSON.parse, which decodes escapes.
+                for field in [
+                    Some(detail.path.as_str()),
+                    detail.request_body.as_deref(),
+                    detail.response_body.as_deref(),
+                    detail.error.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for key in [KEY, KEY_2] {
+                        assert!(
+                            !crate::services::mock_http::json_reveals(field, key),
+                            "{run} run detail {id}: {field}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

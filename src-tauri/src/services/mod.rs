@@ -5,6 +5,8 @@ pub mod character_dictionary;
 pub mod codex;
 pub mod gemini;
 pub mod llm_config;
+#[cfg(test)]
+pub(crate) mod mock_http;
 pub mod novel_metadata;
 pub mod openai_compatible;
 pub mod openai_oauth;
