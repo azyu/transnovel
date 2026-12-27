@@ -17,7 +17,8 @@ import type {
   TranslationChunk,
   WatchlistViewedUpdate,
 } from '../types';
-import { resetSensitiveInvoke } from '../utils/resetAllGate';
+import { isResetAllRunning, resetSensitiveInvoke } from '../utils/resetAllGate';
+import { syncKakuyomuWatchlist } from './useWatchlist';
 
 export const isUpdateInstallationActive = (status: AppUpdateStatus): boolean =>
   status === 'downloading' || status === 'installing';
@@ -39,6 +40,25 @@ export const markViewedChapter = async (
     chapterNumber,
     ...(episodeId && { episodeId }),
   });
+};
+
+const loadChapterContent = async (url: string) => {
+  try {
+    return await resetSensitiveInvoke<ChapterContent>('parse_chapter', { url });
+  } catch (error) {
+    // The catalog can commit before the body fetch fails. Keep the original fetch error.
+    if (!isResetAllRunning() && useSeriesStore.getState().watchlistItems.some((item) => item.site === 'kakuyomu')) {
+      const work = await invoke<Pick<ChapterContent, 'site' | 'novel_id'>>('parse_url', { url }).catch(() => null);
+      if (work?.site === 'kakuyomu') void syncKakuyomuWatchlist(work.novel_id);
+    }
+    throw error;
+  }
+};
+
+const getChapterList = async (url: string, content: ChapterContent) => {
+  const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+  if (content.site === 'kakuyomu') void syncKakuyomuWatchlist(content.novel_id);
+  return list;
 };
 
 const formatTokenCount = (count: number): string => {
@@ -227,13 +247,18 @@ export const useTranslation = () => {
   }, [getCharacterDictionary, setPendingCharacterDictionaryReview, showToast]);
 
   const markChapterViewed = useCallback(async (content: ChapterContent) => {
-    const update = await markViewedChapter(
-      resetSensitiveInvoke, content.site, content.novel_id, content.chapter_number, content.episode_id,
-    );
-    if (update) {
-      markWatchlistEpisodeViewed(
-        update.site, update.novelId, update.chapterNumber, update.remainingNewEpisodeCount, content.episode_id,
+    try {
+      const update = await markViewedChapter(
+        resetSensitiveInvoke, content.site, content.novel_id, content.chapter_number, content.episode_id,
       );
+      if (update) {
+        markWatchlistEpisodeViewed(
+          update.site, update.novelId, update.chapterNumber, update.remainingNewEpisodeCount, content.episode_id,
+        );
+      }
+    } finally {
+      // Parsing commits a catalog before the separate chapter-list request can finish or fail.
+      if (content.site === 'kakuyomu') void syncKakuyomuWatchlist(content.novel_id);
     }
   }, [markWatchlistEpisodeViewed]);
 
@@ -241,7 +266,7 @@ export const useTranslation = () => {
     setLoading(true);
     setError(null);
     try {
-      const content = await resetSensitiveInvoke<ChapterContent>('parse_chapter', { url });
+      const content = await loadChapterContent(url);
       setChapterContent({
         site: content.site,
         novel_id: content.novel_id,
@@ -264,7 +289,7 @@ export const useTranslation = () => {
       await markChapterViewed(content);
 
       try {
-         const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+         const list = await getChapterList(url, content);
          const completedChapters = await invoke<number[]>('get_completed_chapters', { site: content.site, novelId: content.novel_id });
          const chaptersWithStatus = list.chapters.map(ch => ({
            ...ch,
@@ -302,7 +327,7 @@ export const useTranslation = () => {
     setError(null);
     
     try {
-      const content = await resetSensitiveInvoke<ChapterContent>('parse_chapter', { url });
+      const content = await loadChapterContent(url);
       const paragraphs = content.paragraphs.map((p, index) => ({
         id: `p-${index + 1}`,
         original: p,
@@ -329,7 +354,7 @@ export const useTranslation = () => {
 
       let loadedChapters: Chapter[] | undefined;
       try {
-        const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+        const list = await getChapterList(url, content);
         loadedChapters = list.chapters;
         setChapterList(loadedChapters);
       } catch (e) {

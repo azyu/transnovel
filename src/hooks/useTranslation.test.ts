@@ -2,6 +2,7 @@ import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTranslation } from './useTranslation';
+import { SeriesManager } from '../components/series/SeriesManager';
 import { useDebugStore } from '../stores/debugStore';
 import { useSeriesStore } from '../stores/seriesStore';
 import { useTranslationStore } from '../stores/translationStore';
@@ -64,6 +65,7 @@ let root: Root;
 type ParseAndTranslate = (url: string) => Promise<void>;
 type RetryFailedParagraphs = (signal?: AbortSignal) => Promise<void>;
 
+let parseChapter: ReturnType<typeof useTranslation>['parseChapter'];
 let parseAndTranslate: ParseAndTranslate | null = null;
 let dictionary: Pick<ReturnType<typeof useTranslation>, 'getCharacterDictionary' | 'saveCharacterDictionary'> | null = null;
 let retryFailedParagraphs: RetryFailedParagraphs | null = null;
@@ -72,6 +74,7 @@ let unsubscribeTranslationState: (() => void) | null = null;
 
 function TranslationHarness() {
   const {
+    parseChapter: runParseChapter,
     parseAndTranslate: runParseAndTranslate,
     retryFailedParagraphs: runRetryFailedParagraphs,
     getCharacterDictionary,
@@ -79,10 +82,11 @@ function TranslationHarness() {
   } = useTranslation();
 
   useEffect(() => {
+    parseChapter = runParseChapter;
     parseAndTranslate = runParseAndTranslate;
     retryFailedParagraphs = runRetryFailedParagraphs;
     dictionary = { getCharacterDictionary, saveCharacterDictionary };
-  }, [runParseAndTranslate, runRetryFailedParagraphs, getCharacterDictionary, saveCharacterDictionary]);
+  }, [runParseChapter, runParseAndTranslate, runRetryFailedParagraphs, getCharacterDictionary, saveCharacterDictionary]);
 
   return null;
 }
@@ -99,6 +103,10 @@ describe('useTranslation interactive flow', () => {
     useUpdateStore.setState({ status: 'idle' });
     useTranslationStore.setState({ isTranslating: false });
     useSeriesStore.setState({
+      watchlistItems: [],
+      selectedWatchlistNovelId: null,
+      watchlistEpisodes: [],
+      watchlistBadgeCount: 0,
       batchProgress: {
         current_chapter: 2,
         total_chapters: 2,
@@ -402,6 +410,127 @@ describe('useTranslation interactive flow', () => {
     expect(invokeMock).toHaveBeenCalledWith('extract_character_dictionary_candidates', expect.anything());
     expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toBe(nextReview);
   });
+
+  const watchedWork = {
+    site: 'kakuyomu', novelId: '42', workUrl: 'https://kakuyomu.jp/works/42',
+    title: 'Work', author: null, lastKnownChapter: 1, newEpisodeCount: 0,
+    lastCheckedAt: null, lastCheckStatus: 'ok', lastCheckError: null,
+  };
+  const watchedEpisode = (id: string, number: number, isNew: boolean, isViewed = false) => ({
+    episodeId: id, chapterNumber: number, chapterUrl: watchedWork.workUrl + '/episodes/' + id,
+    title: 'Episode ' + id, isNew, isViewed, publishedAt: null, revisedAt: null,
+  });
+
+  it('keeps the original chapter error if the failed URL cannot identify a work', async () => {
+    useSeriesStore.setState({ watchlistItems: [watchedWork] });
+    invokeMock.mockRejectedValueOnce(new Error('Invalid chapter')).mockRejectedValueOnce(new Error('Unknown URL'));
+    await act(async () => root.render(createElement(TranslationHarness)));
+    await act(async () => parseChapter('https://example.com/invalid'));
+    expect(useUIStore.getState().toast?.detail).toBe('Invalid chapter');
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['parse_chapter', 'parse_url']);
+  });
+
+  it.each(['translate', 'parse only'])('keeps a committed catalog when the chapter body fails (%s)', async (mode) => {
+    const item = watchedWork;
+    const episode = watchedEpisode('101', 1, false);
+    const saved = [watchedEpisode('102', 1, true), watchedEpisode('101', 2, false)];
+    useSeriesStore.setState({
+      watchlistItems: [item], selectedWatchlistNovelId: 'kakuyomu:42', watchlistEpisodes: [episode],
+    });
+    await act(async () => root.render(createElement(TranslationHarness)));
+    await invokeMock.withImplementation(async (command) => {
+      if (command === 'parse_chapter') throw new Error('Body unavailable');
+      if (command === 'parse_url') return { site: item.site, novel_id: item.novelId };
+      if (command === 'list_watchlist_items') return [{ ...item, lastKnownChapter: 2, newEpisodeCount: 1 }];
+      if (command === 'get_watchlist_episodes') return saved;
+      throw new Error('Unexpected command ' + command);
+    }, async () => {
+      await act(async () => {
+        if (mode === 'translate') await parseAndTranslate!(episode.chapterUrl);
+        else await parseChapter(episode.chapterUrl);
+      });
+    });
+
+    expect(useUIStore.getState().toast?.detail).toBe('Body unavailable');
+    expect(useSeriesStore.getState().watchlistEpisodes).toEqual(saved);
+    expect(useSeriesStore.getState().watchlistBadgeCount).toBe(1);
+    const commands = invokeMock.mock.calls.map(([command]) => command);
+    expect(commands).not.toContain('mark_episode_viewed');
+    expect(commands).not.toContain('translate_paragraphs_streaming');
+  });
+
+  it.each(['translate', 'parse only'] as const)(
+    'shows the persisted Kakuyomu catalog on return to Series (%s)',
+    async (mode) => {
+      const item = { ...watchedWork, lastKnownChapter: 2, newEpisodeCount: 1 };
+      const previous = [watchedEpisode('101', 1, true), watchedEpisode('102', 2, false)];
+      const reordered = [watchedEpisode('102', 1, false), watchedEpisode('101', 2, false, true)];
+      const inserted = [
+        watchedEpisode('103', 1, true), watchedEpisode('101', 2, false, true), watchedEpisode('104', 3, true),
+      ];
+      let saved = mode === 'translate' ? reordered : inserted;
+      const card = () => ({ ...item, lastKnownChapter: saved.length, newEpisodeCount: saved.filter((row) => row.isNew).length });
+      let finishList!: () => void;
+      const listPending = new Promise<void>((resolve) => { finishList = resolve; });
+      let finishRead!: () => void;
+      const readPending = new Promise<void>((resolve) => { finishRead = resolve; });
+      useSeriesStore.setState({
+        watchlistLoaded: true, watchlistItems: [item], watchlistBadgeCount: 1,
+        selectedWatchlistNovelId: 'kakuyomu:42', watchlistEpisodes: previous,
+      });
+      const defaultInvoke = invokeMock.getMockImplementation()!;
+      await invokeMock.withImplementation(async (command) => {
+        if (command === 'parse_chapter') return {
+          site: item.site, novel_id: item.novelId, chapter_number: 2, episode_id: '101',
+          content_hash: 'revision', title: 'Title', subtitle: '', paragraphs: ['Body'],
+          prev_url: null, next_url: null, novel_title: item.title,
+        };
+        if (command === 'mark_episode_viewed') return {
+          site: item.site, novelId: item.novelId, chapterNumber: 2, remainingNewEpisodeCount: card().newEpisodeCount,
+        };
+        if (command === 'get_chapter_list') {
+          if (mode === 'parse only') throw new Error('List unavailable after a successful parse');
+          await listPending;
+          saved = inserted;
+          return { chapters: saved.map((row) => ({ number: row.chapterNumber, title: row.title, url: row.chapterUrl })) };
+        }
+        if (command === 'list_watchlist_items') {
+          if (mode === 'translate' && saved === inserted) await readPending;
+          return [card()];
+        }
+        if (command === 'get_watchlist_episodes') return saved;
+        return defaultInvoke(command);
+      }, async () => {
+        if (mode === 'translate') {
+          await act(async () => root.render(createElement(SeriesManager)));
+          await act(async () => { container.querySelector<HTMLButtonElement>('section button')!.click(); });
+          await act(async () => root.render(null));
+          await act(async () => root.render(createElement(SeriesManager)));
+          const whileLoading = useSeriesStore.getState();
+          await act(async () => { finishList(); });
+          const translating = useTranslationStore.getState().isTranslating;
+          await act(async () => { finishRead(); });
+          expect(translating).toBe(true);
+          expect(whileLoading.watchlistEpisodes).toEqual(reordered);
+          expect(whileLoading.watchlistBadgeCount).toBe(0);
+        } else {
+          await act(async () => root.render(createElement(TranslationHarness)));
+          await act(async () => parseChapter(previous[0].chapterUrl));
+        }
+        await act(async () => root.render(createElement(SeriesManager)));
+      });
+
+      const state = useSeriesStore.getState();
+      expect(state.watchlistEpisodes).toEqual(inserted);
+      expect(state.watchlistItems).toEqual([card()]);
+      expect(state.watchlistBadgeCount).toBe(1);
+      expect(Array.from(container.querySelectorAll('section button'), (button) => button.textContent))
+        .toEqual(inserted.map((row) => expect.stringContaining('#' + row.chapterNumber + row.title)));
+      const commands = invokeMock.mock.calls.map(([command]) => command);
+      expect(commands).not.toContain('refresh_watchlist');
+      expect(commands.includes('translate_paragraphs_streaming')).toBe(mode === 'translate');
+    },
+  );
 
   it('keeps a Kakuyomu episode ID across a reordered watchlist, translation and retry', async () => {
     const episodeId = '99999999999999999999';

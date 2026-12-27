@@ -1,13 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import {
   loadWatchlistEpisodesFlow,
   loadWatchlistOnStartupFlow,
   moveWatchlistItemFlow,
   refreshWatchlistFlow,
+  syncKakuyomuWatchlist,
 } from './useWatchlist';
 import { useSeriesStore } from '../stores/seriesStore';
 import type { WatchlistEpisode, WatchlistItem } from '../types';
 import { getWatchlistItemKey } from '../utils/watchlist';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 const kakuyomuWork: WatchlistItem = {
   site: 'kakuyomu',
@@ -359,7 +363,67 @@ describe('loadWatchlistEpisodesFlow', () => {
   });
 });
 
+describe('syncKakuyomuWatchlist', () => {
+  it.each(['selection', 'removal', 'view'])('does not undo a newer %s while reading the stored catalog', async (change) => {
+    const other = { ...kakuyomuWork, novelId: '789' };
+    const unread = { ...kakuyomuWork, newEpisodeCount: 1 };
+    const state = useSeriesStore.getState();
+    state.setWatchlistItems([unread, other]);
+    state.setSelectedWatchlistNovelId('kakuyomu:123', [{ ...kakuyomuEpisode(2), isViewed: false, isNew: true }]);
+    const next = [kakuyomuEpisode(1)];
+    await vi.mocked(invoke).withImplementation(async (command) => {
+      if (command === 'list_watchlist_items') {
+        if (change === 'removal') state.removeWatchlistItem('kakuyomu', '123');
+        if (change === 'view') state.markWatchlistEpisodeViewed('kakuyomu', '123', 3, 0, '456');
+        return [unread, other];
+      }
+      state.setSelectedWatchlistNovelId('kakuyomu:789', next);
+      return [kakuyomuEpisode(3)];
+    }, async () => { await syncKakuyomuWatchlist('123'); });
+
+    const current = useSeriesStore.getState();
+    if (change === 'removal') {
+      expect(current.watchlistItems).toEqual([other]);
+      expect(current.selectedWatchlistNovelId).toBeNull();
+      expect(current.watchlistEpisodes).toEqual([]);
+    } else if (change === 'selection') {
+      expect(current.selectedWatchlistNovelId).toBe('kakuyomu:789');
+      expect(current.watchlistEpisodes).toBe(next);
+    } else {
+      expect(current.watchlistBadgeCount).toBe(0);
+      expect(current.watchlistEpisodes[0].isViewed).toBe(true);
+    }
+  });
+});
+
 describe('refreshWatchlistFlow', () => {
+  it.each(['startup', 'manual'])('keeps a viewed badge when the %s snapshot arrives late', async (source) => {
+    const unread = { ...kakuyomuWork, newEpisodeCount: 1 };
+    const viewed = { ...kakuyomuWork, lastKnownChapter: 4 };
+    const actions = { ...useSeriesStore.getState(), showError: vi.fn() };
+    actions.setWatchlistItems([unread]);
+    actions.setSelectedWatchlistNovelId('kakuyomu:123', [{ ...kakuyomuEpisode(2), isNew: true, isViewed: false }]);
+    let marked = false;
+    const invoke = async <T,>(command: string) => {
+      if (command === 'list_watchlist_items') return [marked ? viewed : unread] as T;
+      if (command === 'get_watchlist_episodes') return [kakuyomuEpisode(4)] as T;
+      expect(command).toBe('refresh_watchlist');
+      expect(marked).toBe(false);
+      // The final SELECT preceded the view, but IPC delivered it afterwards.
+      marked = true;
+      actions.markWatchlistEpisodeViewed('kakuyomu', '123', 4, 0, '456');
+      return [{ ...viewed, newEpisodeCount: 1 }] as T;
+    };
+
+    if (source === 'startup') await loadWatchlistOnStartupFlow(invoke, actions);
+    else await refreshWatchlistFlow(invoke, actions);
+
+    const state = useSeriesStore.getState();
+    expect(state.watchlistItems).toEqual([viewed]);
+    expect(state.watchlistBadgeCount).toBe(0);
+    expect(state.watchlistEpisodes).toEqual([kakuyomuEpisode(4)]);
+  });
+
   it('does not apply refreshed items when shouldApply returns false', async () => {
     const invokeMock = vi.fn(async () => [
       {

@@ -5,7 +5,7 @@ import { useUIStore } from '../stores/uiStore';
 import type { WatchlistEpisode, WatchlistItem, WatchlistMoveDirection } from '../types';
 import { getMessages } from '../i18n';
 import { getWatchlistItemKey } from '../utils/watchlist';
-import { resetSensitiveInvoke, runResetSensitive } from '../utils/resetAllGate';
+import { isResetAllRunning, resetSensitiveInvoke, runResetSensitive } from '../utils/resetAllGate';
 
 let watchlistMutationQueue: Promise<void> = Promise.resolve();
 let catalogRefreshRevision = 0;
@@ -32,7 +32,7 @@ type EpisodeLoadOptions = ApplyGuardOptions & {
 const reloadSelectedEpisodes = async (
   invokeFn: typeof invoke,
   items: WatchlistItem[],
-  source: 'startup' | 'manual',
+  source: 'startup' | 'manual' | 'chapter',
   shouldApply?: () => boolean,
 ) => {
   let state = useSeriesStore.getState();
@@ -58,6 +58,50 @@ const reloadSelectedEpisodes = async (
   }
 };
 
+export const syncKakuyomuWatchlist = (novelId: string) => enqueueWatchlistMutation(async () => {
+  const key = getWatchlistItemKey('kakuyomu', novelId);
+  const matches = (item: WatchlistItem) => getWatchlistItemKey(item) === key;
+  const watched = useSeriesStore.getState().watchlistItems.find(matches);
+  if (!watched || isResetAllRunning()) return;
+
+  catalogRefreshRevision += 1;
+  try {
+    const items = await invoke<WatchlistItem[]>('list_watchlist_items');
+    const saved = items.find(matches);
+    const state = useSeriesStore.getState();
+    if (!saved || !state.watchlistItems.includes(watched) || isResetAllRunning()) return;
+    state.setWatchlistItems(state.watchlistItems.map((item) => item === watched ? saved : item));
+    await reloadSelectedEpisodes(invoke, [saved], 'chapter', () => !isResetAllRunning());
+  } catch (error) {
+    useSeriesStore.getState().setWatchlistError(error instanceof Error ? error.message : String(error));
+  }
+});
+
+const refreshCatalog = async (
+  invokeFn: typeof invoke,
+  actions: Pick<ReturnType<typeof useSeriesStore.getState>, 'setWatchlistItems' | 'setWatchlistError'>,
+  source: 'startup' | 'manual',
+  shouldApply?: () => boolean,
+) => {
+  let previousItems = useSeriesStore.getState().watchlistItems;
+  let items = await runResetSensitive(() => invokeFn<WatchlistItem[]>('refresh_watchlist'));
+  catalogRefreshRevision += 1;
+  if (source === 'manual') lastManualRefreshRevision = catalogRefreshRevision;
+
+  // A view can commit after the refresh's final SELECT but before its response arrives.
+  while (previousItems !== useSeriesStore.getState().watchlistItems) {
+    if (shouldApply?.() === false) return items;
+    previousItems = useSeriesStore.getState().watchlistItems;
+    items = await invokeFn<WatchlistItem[]>('list_watchlist_items');
+  }
+  if (shouldApply?.() === false) return items;
+
+  actions.setWatchlistItems(items);
+  actions.setWatchlistError(null);
+  await reloadSelectedEpisodes(invokeFn, items, source, shouldApply);
+  return items;
+};
+
 export const loadWatchlistOnStartupFlow = async (
   invokeFn: typeof invoke,
   actions: {
@@ -76,12 +120,7 @@ export const loadWatchlistOnStartupFlow = async (
 
   setIsRefreshingWatchlist(true);
   try {
-    const refreshed = await runResetSensitive(() => invokeFn<WatchlistItem[]>('refresh_watchlist'));
-    catalogRefreshRevision += 1;
-    setWatchlistItems(refreshed);
-    setWatchlistError(null);
-
-    await reloadSelectedEpisodes(invokeFn, refreshed, 'startup');
+    await refreshCatalog(invokeFn, actions, 'startup');
   } catch (error) {
     setWatchlistError(error instanceof Error ? error.message : String(error));
   } finally {
@@ -129,22 +168,11 @@ export const refreshWatchlistFlow = async (
   },
   options?: ApplyGuardOptions,
 ) => enqueueWatchlistMutation(async () => {
-  const { setWatchlistItems, setIsRefreshingWatchlist, setWatchlistError, showError } = actions;
+  const { setIsRefreshingWatchlist, setWatchlistError, showError } = actions;
 
   setIsRefreshingWatchlist(true);
   try {
-    const items = await runResetSensitive(() => invokeFn<WatchlistItem[]>('refresh_watchlist'));
-    catalogRefreshRevision += 1;
-    lastManualRefreshRevision = catalogRefreshRevision;
-
-    if (options?.shouldApply && !options.shouldApply()) {
-      return items;
-    }
-
-    setWatchlistItems(items);
-    setWatchlistError(null);
-    await reloadSelectedEpisodes(invokeFn, items, 'manual', options?.shouldApply);
-    return items;
+    return await refreshCatalog(invokeFn, actions, 'manual', options?.shouldApply);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     setWatchlistError(message);

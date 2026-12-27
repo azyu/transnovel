@@ -96,6 +96,7 @@ describe('SeriesManager', () => {
 
     useTranslationStore.setState({
       currentUrl: '',
+      isTranslating: false,
     });
 
     const item = {
