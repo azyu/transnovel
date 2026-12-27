@@ -686,7 +686,7 @@ impl TranslatorService {
                 }
             };
 
-            let postprocessed: Vec<String> = self.substitution.apply_to_paragraphs(&translated);
+            let postprocessed: Vec<String> = self.substitution.apply_to_translations(&translated);
 
             let mut pairs: Vec<(String, String)> = Vec::new();
             for (i, trans) in uncached_indices.iter().zip(postprocessed.iter()) {
