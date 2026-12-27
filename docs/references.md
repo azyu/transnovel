@@ -7,9 +7,10 @@
 Tauri 2.0 desktop app: React 19 frontend (thin UI) + Rust backend (heavy logic) + SQLite persistence.
 
 ```
-User → React UI → Tauri IPC (invoke/emit) → Rust Commands → Services → External APIs
-                                                            → Parsers  → Novel Sites
-                                                            → DB       → SQLite
+Desktop → React UI → Tauri IPC ───┐
+Browser → React UI → HTTP/NDJSON ─┴→ Rust Commands → Services → External APIs
+                                                  → Parsers  → Novel Sites
+                                                  → DB       → SQLite
 ```
 
 **Data flow for a single chapter translation:**
@@ -17,7 +18,7 @@ User → React UI → Tauri IPC (invoke/emit) → Rust Commands → Services →
 2. Frontend `invoke('translate_paragraphs_streaming', { request })` with the source revision → TranslatorService
 3. TranslatorService: Substitution(Pre) → Cache Check → 작품별 고유명사 사전 주입 → LLM API Call → Substitution(Post) → Cache Save
 4. Successful body translations and the completion marker are transactionally persisted against the same source revision
-5. Rust `app.emit("translation-chunk", ...)` streams results back in real-time; the frontend updates paragraphs incrementally
+5. `TranslationEvents` sends each chunk to the desktop through Tauri events or to the requesting browser through its HTTP response.
 
 ## 2. Tech Stack
 
@@ -36,6 +37,7 @@ User → React UI → Tauri IPC (invoke/emit) → Rust Commands → Services →
 | Crate | Version | Purpose |
 |-------|---------|---------|
 | tauri | 2.9.5 | App framework |
+| axum | 0.8 | Optional HTTP listener in the desktop process |
 | sqlx | 0.9 | SQLite async ORM |
 | tokio | 1.x | Async runtime |
 | reqwest | 0.13 | HTTP client (JSON + SSE streaming, native-tls) |
@@ -124,6 +126,15 @@ App.tsx                              # Tab-based routing via uiStore.currentTab
 | Command-Response | `invoke(cmd, args)` | Parsing, settings CRUD, export |
 | Event Streaming | `listen(event, handler)` | `translation-chunk`, `translation-complete`, `translation-error`, `translation-failed-paragraphs`, `debug-cache`, `debug-api`, `translation-progress`, `batch-translation-complete`, `chapter-completed` |
 
+#### Browser access
+
+`src/platform/client.ts` selects Tauri IPC or the same-origin HTTP client. The desktop starts the listener after database initialization when launched with `--listen [PORT] [--bind IP]`. The default address is `127.0.0.1:8787`. The Advanced settings panel can start and stop the listener at runtime. The app window stays open. Run `pnpm build` to populate `dist/` before using the listener in development.
+
+- `GET /` and build assets come from Tauri's asset resolver. Each server start generates a new access code. The browser keeps it in page memory and sends it as a bearer token on every `POST /api`. HTTP requires a trusted network or VPN.
+- The command enum in `services/web/api.rs` limits access to reading, translation, watchlists, dictionaries, chapter downloads and a filtered settings response. Credentials, API logs, host file paths, server controls and administrative commands stay on the desktop.
+- Each streaming response carries newline-delimited JSON event frames followed by a result or error frame. Losing the stream or stopping the server cancels that browser's translation. Provider diagnostics stay on the host.
+- Language, theme, reading preferences and recent URLs use browser `localStorage` with an in-memory fallback. The host's SQLite database holds shared novel data. A browser downloads TXT or HTML through a Blob.
+
 ### 3.6 Types (`src/types/index.ts`)
 | Type | Fields | Usage |
 |------|--------|-------|
@@ -151,12 +162,15 @@ src-tauri/src/
 │   ├── translation.rs  # translate_chapter, translate_text, translate_paragraphs, translate_paragraphs_streaming
 │   ├── parser.rs       # parse_url, parse_chapter, get_chapter_content, get_chapter_list, get_series_info
 │   ├── series.rs       # start_batch_translation, pause/resume/stop, get_completed_chapters
+│   ├── web.rs          # Desktop listener controls
 │   ├── export.rs       # export_novel, save_chapter, save_chapter_with_dialog
 │   ├── settings.rs     # get/set_setting, API key CRUD, fetch_*_models, cache stats, reset
 │   └── api_logs.rs     # get_api_logs, get_api_log_detail, get_api_logs_count, clear_api_logs
 ├── services/           # Business logic
 │   ├── mod.rs
 │   ├── translator.rs   # TranslatorService: provider switching, pipeline orchestration
+│   ├── translation_control.rs # Shared job ownership, pause/stop flags, event delivery
+│   ├── web/            # HTTP listener, browser command allowlist, NDJSON events
 │   ├── chapter_persistence.rs # Transactional chapter/translation upserts and reads
 │   ├── gemini.rs       # GeminiClient: Google Generative AI API (REST + SSE streaming)
 │   ├── openai_compatible.rs   # OpenAICompatibleClient: OpenAI-compatible API (REST + SSE streaming)
@@ -211,6 +225,7 @@ commands::settings::     get_settings, set_setting, get_api_keys, add_api_key, r
 commands::api_logs::     get_api_logs, get_api_log_detail, get_api_logs_count, clear_api_logs
 commands::watchlist::    add_watchlist_item, remove_watchlist_item, move_watchlist_item,
                          list_watchlist_items, refresh_watchlist, get_watchlist_episodes, mark_episode_viewed
+commands::web::          web_server_status, start_web_server, stop_web_server (desktop only)
 ```
 
 ### 4.3 Parser Trait
@@ -268,6 +283,8 @@ translate_paragraphs_streaming()
 
 **Also supports `anthropic`, `openai`, `custom` provider types** — these all route through `OpenAICompatibleClient::new_with_base_url()`.
 
+For `openai-oauth`, stopping a translation releases the translation job immediately. A token refresh already in progress finishes independently. The host stores the rotated tokens and expiry in one SQLite transaction. Subsequent OAuth requests, app reset and update installation wait for that refresh.
+
 ### 4.6 Paragraph ID Encoding
 The system uses semantic IDs to track paragraph identity through the translation pipeline:
 
@@ -306,7 +323,7 @@ pattern/replacement     # One rule per line
 ```
 
 ### 4.9 Batch Translation
-- **Control:** `AtomicBool` statics (`IS_PAUSED`, `SHOULD_STOP`) for thread-safe pause/stop
+- **Control:** The desktop and all browsers share one `TranslationGate`. A single chapter, a batch, dictionary candidate extraction, app reset and update installation each require exclusive access. Only the desktop or browser job ID that started a translation can pause, resume or stop it. The UI waits for the terminal event after a stop request.
 - **Skip completed:** Reads `completed_chapters`; a marker is created only by the same transaction that persists a complete chapter translation
 - **Events:** `translation-progress`, `chapter-completed`, `batch-translation-complete`, `translation-error`
 - **Terminal outcome:** `batch-translation-complete` reports success, failure count, and stopped state instead of treating every exit as successful
@@ -459,4 +476,4 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 - **Korean** error messages and UI text throughout
 - **Feature-based** component organization (`translation/`, `series/`, `settings/`)
 - **Commands are thin wrappers** — business logic lives in services
-- **No global app state** in Rust — DB pool via `OnceLock`, control flags via `AtomicBool`
+- Rust uses a `OnceLock` database pool and Tauri-managed state for the listener and translation gate. Pause and stop flags use `AtomicBool`.

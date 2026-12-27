@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { ask } from '@tauri-apps/plugin-dialog';
+import { invoke } from '../../platform/client';
+import { useConfirmation } from '../../hooks/useConfirmation';
 import { Button } from '../common/Button';
 import { Input } from '../common/Input';
 import { NumberStepper } from '../common/NumberStepper';
@@ -43,6 +43,7 @@ const DEFAULT_CONFIG: ViewConfig = {
 };
 
 export const ViewSettings: React.FC = () => {
+  const { ask, confirmation } = useConfirmation();
   const [isLoaded, setIsLoaded] = useState(false);
   const [config, setConfig] = useState<ViewConfig>(DEFAULT_CONFIG);
   const loadFailedRef = useRef(false);
@@ -142,6 +143,7 @@ export const ViewSettings: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {confirmation}
       <div className={`border-b pb-4 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
         <h2 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>{settingsMessages.view.title}</h2>
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{settingsMessages.view.description}</p>

@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::future::{poll_fn, Future};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -14,7 +15,6 @@ use regex::Regex;
 use sqlx::{Pool, Sqlite};
 
 use crate::commands::parser::fetch_chapter;
-use crate::commands::series::stop_request_count;
 use crate::db::get_pool;
 use crate::parsers::ParsedUrl;
 use crate::services::cache::cache_translations_unless_stopped_with_pool;
@@ -85,7 +85,23 @@ async fn claim_unless_stopped<'a>(
     }
 }
 
-/// The count of `series::STOP_REQUESTS` when a background request arrived. A Stop after
+/// How often background work was told to end: once for each Stop, and once for each
+/// deletion of stored translations. Background work has no job of the `TranslationGate`,
+/// so it compares this count with the count it read when it was requested.
+static STOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stop_request_count() -> u64 {
+    STOP_REQUESTS.load(Ordering::SeqCst)
+}
+
+/// Ends the background translations that were requested before this call. A command
+/// that deletes stored translations calls this before it deletes, so that work that
+/// started earlier cannot write them again.
+pub(crate) fn end_background_translations() {
+    STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The count of `STOP_REQUESTS` when a background request arrived. A Stop after
 /// that ends the request, also while the request waits for something before it
 /// translates. So does a deletion of stored translations: a cache clear, a reset, or a
 /// dictionary change that drops the cache of a work.

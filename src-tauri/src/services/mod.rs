@@ -12,8 +12,11 @@ pub mod openai_oauth;
 pub mod paragraph;
 pub mod sse;
 pub mod substitution;
+pub mod translation_control;
 pub mod translator;
 pub mod updater;
 pub mod watchlist;
+#[cfg(desktop)]
+pub mod web;
 
 pub mod exporter;

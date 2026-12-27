@@ -1,6 +1,5 @@
 import { useState, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { invoke, listen } from '../platform/client';
 import { useTranslationStore } from '../stores/translationStore';
 import { useSeriesStore } from '../stores/seriesStore';
 import { useUIStore } from '../stores/uiStore';
@@ -793,16 +792,14 @@ await invoke('start_batch_translation', {
   }, [setIsTranslating, showError, translationStatusMessages]);
 
   const stopBatchTranslation = useCallback(async () => {
-      try {
-          await invoke('stop_translation');
-          setIsTranslating(false);
-          setBatchProgress(null);
-      } catch (err) {
-          const errMsg = String(err);
-          setError(errMsg);
-          showError(translationStatusMessages.stopFailed, errMsg);
-      }
-  }, [setIsTranslating, showError, setBatchProgress, translationStatusMessages]);
+    try {
+      await invoke('stop_translation');
+    } catch (err) {
+      const errMsg = String(err);
+      setError(errMsg);
+      showError(translationStatusMessages.stopFailed, errMsg);
+    }
+  }, [showError, translationStatusMessages]);
 
   const pauseBatchTranslation = useCallback(async () => {
       try {

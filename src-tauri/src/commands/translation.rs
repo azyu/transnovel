@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, State};
 
-use crate::commands::series::{reset_translation_control_flags, should_stop_translation};
 use crate::models::translation::TranslationResult;
 use crate::services::background_translation::{
     claim_chapter, is_prefetch_enabled, translate_chapter_in_background, StopMark,
@@ -10,8 +9,10 @@ use crate::services::background_translation::{
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
 };
+use crate::services::translation_control::{Job, Owner, TranslationEvents, TranslationGate};
 use crate::services::translator::{
-    completion_payload, StreamingTranslationRequest, TokenUsage, TranslatorService,
+    emit_translation_stopped, run_until_stop, StreamingTranslationRequest, TokenUsage,
+    TranslatorService,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -77,8 +78,10 @@ fn validate_indexed_paragraphs(
 
 #[tauri::command]
 pub async fn translate_chapter(
+    gate: State<'_, TranslationGate>,
     request: TranslateChapterRequest,
 ) -> Result<TranslationResult, String> {
+    let _job = gate.begin(Owner::Desktop)?;
     let mut translator = TranslatorService::new().await?;
     translator
         .translate_chapter(&request.novel_id, request.chapter_number)
@@ -87,11 +90,13 @@ pub async fn translate_chapter(
 
 #[tauri::command]
 pub async fn translate_text(
+    gate: State<'_, TranslationGate>,
     site: String,
     novel_id: String,
     text: String,
     note: Option<String>,
 ) -> Result<TranslateTextResult, String> {
+    let _job = gate.begin(Owner::Desktop)?;
     let mut translator = TranslatorService::new().await?;
     let translated = translator
         .translate_text(&site, &novel_id, &text, note.as_deref())
@@ -103,12 +108,14 @@ pub async fn translate_text(
 
 #[tauri::command]
 pub async fn translate_paragraphs(
+    gate: State<'_, TranslationGate>,
     site: String,
     novel_id: String,
     paragraphs: Vec<String>,
     has_subtitle: Option<bool>,
     note: Option<String>,
 ) -> Result<TranslateParagraphsResult, String> {
+    let _job = gate.begin(Owner::Desktop)?;
     let mut translator = TranslatorService::new().await?;
     let translated = translator
         .translate_paragraphs(
@@ -125,9 +132,18 @@ pub async fn translate_paragraphs(
 #[tauri::command]
 pub async fn translate_paragraphs_streaming(
     app: AppHandle,
+    gate: State<'_, TranslationGate>,
     request: TranslateParagraphsStreamingRequest,
 ) -> Result<TranslateParagraphsResult, String> {
-    reset_translation_control_flags();
+    let job = gate.begin(Owner::Desktop)?;
+    run_streaming_translation(&app, &job, request).await
+}
+
+pub(crate) async fn run_streaming_translation(
+    events: &impl TranslationEvents,
+    job: &Job,
+    request: TranslateParagraphsStreamingRequest,
+) -> Result<TranslateParagraphsResult, String> {
     let has_subtitle = request.has_subtitle.unwrap_or(true);
     let mut chapter_claim = None;
     let canonical_result_length = if let Some(chapter_number) = request.chapter_number {
@@ -150,20 +166,15 @@ pub async fn translate_paragraphs_streaming(
         // A prefetch may be translating this chapter right now. Its result lands in
         // the cache, so wait for it instead of paying for the same paragraphs twice.
         // A retry of failed paragraphs skips the cache and only waits for its turn.
-        chapter_claim = claim_chapter(
-            &request.site,
-            &request.novel_id,
-            chapter_number,
-            should_stop_translation,
-        )
+        // This job holds the gate while it waits, so no other job can clear its Stop.
+        chapter_claim = claim_chapter(&request.site, &request.novel_id, chapter_number, || {
+            job.gate.stopped()
+        })
         .await;
         if chapter_claim.is_none() {
             // A Stop arrived during the wait. Another task still holds the chapter, so
             // this request ends here: it reads and stores nothing.
-            let _ = app.emit(
-                "translation-complete",
-                completion_payload(request.paragraphs.len(), 0, &TokenUsage::default(), true),
-            );
+            emit_translation_stopped(events, request.paragraphs.len(), &TokenUsage::default());
             return Ok(TranslateParagraphsResult {
                 translated: vec![String::new(); canonical.len()],
             });
@@ -179,7 +190,13 @@ pub async fn translate_paragraphs_streaming(
         None
     };
 
-    let mut translator = TranslatorService::new().await?;
+    let Some(mut translator) = run_until_stop(&job.gate, TranslatorService::new()).await? else {
+        let total = request.paragraphs.len();
+        emit_translation_stopped(events, total, &TokenUsage::default());
+        return Ok(TranslateParagraphsResult {
+            translated: vec![String::new(); canonical_result_length.unwrap_or(total)],
+        });
+    };
     let translated = translator
         .translate_paragraphs_streaming(
             StreamingTranslationRequest {
@@ -193,7 +210,8 @@ pub async fn translate_paragraphs_streaming(
                 content_hash: request.content_hash.as_deref(),
                 canonical_result_length,
             },
-            &app,
+            events,
+            &job.gate,
         )
         .await?;
     drop(chapter_claim);

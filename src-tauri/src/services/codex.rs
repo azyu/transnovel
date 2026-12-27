@@ -5,7 +5,6 @@ use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter};
 
 use super::api_logger;
 use super::paragraph::{
@@ -14,6 +13,7 @@ use super::paragraph::{
     UnterminatedParagraph,
 };
 use super::sse::{parse_sse_data_line, SseLineBuffer};
+use super::translation_control::TranslationEvents;
 use super::translator::{StreamingCacheWriter, TokenUsage};
 use crate::models::api_log::ApiLogEntry;
 
@@ -465,14 +465,14 @@ impl CodexClient {
         parse_translated_paragraphs_with(&full_text, original_indices, has_subtitle, unterminated)
     }
 
-    pub async fn translate_streaming<R: tauri::Runtime>(
+    pub async fn translate_streaming<E: TranslationEvents>(
         &self,
         paragraphs: &[String],
         original_indices: &[usize],
         has_subtitle: bool,
         system_prompt: &str,
         cache_writer: &mut StreamingCacheWriter,
-        app_handle: &AppHandle<R>,
+        events: &E,
     ) -> Result<(Vec<String>, Option<TokenUsage>), String> {
         let numbered_text = paragraphs
             .iter()
@@ -490,7 +490,7 @@ impl CodexClient {
         let request = self.build_request(system_prompt, &numbered_text);
         let request_json = serde_json::to_string_pretty(&request).unwrap_or_default();
 
-        let _ = app_handle.emit(
+        let _ = events.emit(
             "debug-api",
             serde_json::json!({
                 "type": "request",
@@ -532,7 +532,7 @@ impl CodexClient {
 
         if !status.is_success() {
             let error_text = response.text().await.unwrap_or_default();
-            let _ = app_handle.emit(
+            let _ = events.emit(
                 "debug-api",
                 serde_json::json!({
                     "type": "response",
@@ -578,7 +578,7 @@ impl CodexClient {
                     has_subtitle,
                     &mut emitted_indices,
                     cache_writer,
-                    app_handle,
+                    events,
                 )
                 .await
                 {
@@ -598,7 +598,7 @@ impl CodexClient {
                     has_subtitle,
                     &mut emitted_indices,
                     cache_writer,
-                    app_handle,
+                    events,
                 )
                 .await
                 {
@@ -608,7 +608,7 @@ impl CodexClient {
         }
 
         if let Some(err_msg) = stream_err {
-            let _ = app_handle.emit(
+            let _ = events.emit(
                 "debug-api",
                 serde_json::json!({
                     "type": "response",
@@ -631,7 +631,7 @@ impl CodexClient {
                 accept_streamed_chunk(chunk, original_indices, has_subtitle, &mut emitted_indices)
             {
                 cache_writer.cache_completed_chunk(&chunk).await;
-                let _ = app_handle.emit("translation-chunk", chunk);
+                let _ = events.emit("translation-chunk", chunk);
             }
         }
 
@@ -644,7 +644,7 @@ impl CodexClient {
         let entry = log_entry;
         let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
 
-        let _ = app_handle.emit(
+        let _ = events.emit(
             "debug-api",
             serde_json::json!({
                 "type": "response",
@@ -752,7 +752,7 @@ impl CodexStreamParser {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn apply_codex_event<R: tauri::Runtime>(
+async fn apply_codex_event<E: TranslationEvents>(
     event: CodexStreamEvent,
     full_text: &mut String,
     final_usage: &mut Option<TokenUsage>,
@@ -760,7 +760,7 @@ async fn apply_codex_event<R: tauri::Runtime>(
     has_subtitle: bool,
     emitted_indices: &mut std::collections::HashSet<usize>,
     cache_writer: &mut StreamingCacheWriter,
-    app_handle: &AppHandle<R>,
+    events: &E,
 ) -> Result<(), String> {
     match event {
         CodexStreamEvent::Error(err_msg) => Err(err_msg),
@@ -774,7 +774,7 @@ async fn apply_codex_event<R: tauri::Runtime>(
                     accept_streamed_chunk(chunk, original_indices, has_subtitle, emitted_indices)
                 {
                     cache_writer.cache_completed_chunk(&chunk).await;
-                    let _ = app_handle.emit("translation-chunk", chunk);
+                    let _ = events.emit("translation-chunk", chunk);
                 }
             }
             Ok(())

@@ -7,10 +7,33 @@ import { ApiLogsSettings } from './ApiLogsSettings';
 import { AboutSettings } from './AboutSettings';
 import { useSettingsMessages } from './useSettingsMessages';
 import { useUIStore } from '../../stores/uiStore';
+import { useTranslationStore } from '../../stores/translationStore';
+import { isWeb } from '../../platform/runtime';
+import { getMessages } from '../../i18n';
+import { Button } from '../common/Button';
 
 type SettingsTab = 'llm' | 'translation' | 'view' | 'advanced' | 'api-logs' | 'about';
 
-export const SettingsPanel: React.FC = () => {
+export const SettingsPanel: React.FC = () => isWeb ? <BrowserSettings /> : <DesktopSettings />;
+
+function BrowserSettings() {
+  const language = useUIStore(state => state.language);
+  const translating = useTranslationStore(state => state.isTranslating);
+  const labels = getMessages(language).common.web;
+  return (
+    <div className="max-w-7xl mx-auto p-4 sm:p-6 space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-sm">{labels.device}</p>
+        <Button variant="secondary" disabled={translating} onClick={() => window.location.reload()}>
+          {labels.disconnect}
+        </Button>
+      </div>
+      <ViewSettings />
+    </div>
+  );
+}
+
+const DesktopSettings: React.FC = () => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('llm');
   const tabRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement>>>({});
   const previousTabRef = useRef(activeTab);

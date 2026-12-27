@@ -54,8 +54,9 @@ const ParagraphRow = memo<ParagraphRowProps>(({ paragraphId, config, styles, isS
                   textIndent: styles.original.textIndent,
                   color: config.textColor,
                 }}
-                dangerouslySetInnerHTML={{ __html: paragraph.original }} 
-              />
+              >
+                {paragraph.original}
+              </div>
             </div>
           )}
           <div className="relative min-h-[1.5em]">
@@ -102,8 +103,9 @@ const ParagraphRow = memo<ParagraphRowProps>(({ paragraphId, config, styles, isS
                   textIndent: styles.original.textIndent,
                   color: config.textColor,
                 }}
-                dangerouslySetInnerHTML={{ __html: paragraph.original }} 
-              />
+              >
+                {paragraph.original}
+              </div>
             </div>
           )}
 

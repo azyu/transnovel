@@ -1,47 +1,22 @@
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, State};
 
 use crate::db::get_pool;
 use crate::models::novel::TranslationProgress;
 use crate::parsers::get_parser_for_url;
+use crate::services::background_translation::end_background_translations;
 use crate::services::chapter_persistence::{
     extract_chapter_paragraphs as extract_paragraphs, persist_translations, upsert_chapter,
     ChapterUpsert, TranslationCompletion, TranslationPersistenceContext, TranslationWrite,
     TranslationWriteMode,
 };
 use crate::services::novel_metadata::upsert_novel_metadata;
-use crate::services::translator::TranslatorService;
-
-static IS_PAUSED: AtomicBool = AtomicBool::new(false);
-static SHOULD_STOP: AtomicBool = AtomicBool::new(false);
-/// How often background work was told to end: once for each Stop, and once for each
-/// deletion of stored translations. `SHOULD_STOP` is cleared when the next interactive
-/// translation starts. Background work can outlive that, so it compares this count
-/// with the count it read when it was requested.
-static STOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn reset_translation_control_flags() {
-    SHOULD_STOP.store(false, Ordering::SeqCst);
-    IS_PAUSED.store(false, Ordering::SeqCst);
-}
-
-pub(crate) fn should_stop_translation() -> bool {
-    SHOULD_STOP.load(Ordering::SeqCst)
-}
-
-pub(crate) fn stop_request_count() -> u64 {
-    STOP_REQUESTS.load(Ordering::SeqCst)
-}
-
-/// Ends the background translations that were requested before this call. A command
-/// that deletes stored translations calls this before it deletes, so that work that
-/// started earlier cannot write them again.
-pub(crate) fn end_background_translations() {
-    STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
-}
+use crate::services::translation_control::{
+    Control, Job, Owner, TranslationEvents, TranslationGate,
+};
+use crate::services::translator::{run_until_stop, TranslatorService};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +31,16 @@ pub struct BatchTranslateRequest {
 #[tauri::command]
 pub async fn start_batch_translation(
     app: AppHandle,
+    gate: State<'_, TranslationGate>,
+    request: BatchTranslateRequest,
+) -> Result<(), String> {
+    let job = gate.begin(Owner::Desktop)?;
+    run_batch_translation(&app, &job, request).await
+}
+
+pub(crate) async fn run_batch_translation(
+    events: &impl TranslationEvents,
+    job: &Job,
     request: BatchTranslateRequest,
 ) -> Result<(), String> {
     if request.end_chapter < request.start_chapter {
@@ -69,115 +54,10 @@ pub async fn start_batch_translation(
         );
     }
 
-    reset_translation_control_flags();
-
-    let completed: HashSet<u32> = get_completed_chapters_internal(&request.site, &request.novel_id)
-        .await?
-        .into_iter()
-        .map(|n| n as u32)
-        .collect();
-
-    let mut translator = TranslatorService::new().await?;
-    let chapters_to_translate: Vec<u32> = (request.start_chapter..=request.end_chapter)
-        .filter(|n| !completed.contains(n))
-        .collect();
-    let total_chapters = chapters_to_translate.len() as u32;
-
-    if total_chapters == 0 {
-        app.emit(
-            "batch-translation-complete",
-            serde_json::json!({
-                "novel_id": request.novel_id,
-                "success": true,
-                "failed_count": 0,
-                "stopped": false,
-            }),
-        )
-        .map_err(|e: tauri::Error| e.to_string())?;
-        return Ok(());
-    }
-
-    let mut failed_count = 0_u32;
-    let mut stopped = false;
-
-    for chapter_num in chapters_to_translate {
-        if SHOULD_STOP.load(Ordering::SeqCst) {
-            stopped = true;
-            break;
-        }
-
-        while IS_PAUSED.load(Ordering::SeqCst) {
-            if SHOULD_STOP.load(Ordering::SeqCst) {
-                stopped = true;
-                break;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        }
-
-        if stopped || SHOULD_STOP.load(Ordering::SeqCst) {
-            stopped = true;
-            break;
-        }
-
-        app.emit(
-            "translation-progress",
-            TranslationProgress {
-                current_chapter: chapter_num,
-                total_chapters,
-                chapter_title: format!("제{}화", chapter_num),
-                status: "translating".to_string(),
-                error_message: None,
-            },
-        )
-        .map_err(|e: tauri::Error| e.to_string())?;
-
-        let chapter_url = build_chapter_url(
-            &request.base_url,
-            &request.site,
-            &request.novel_id,
-            chapter_num,
-        );
-
-        let chapter_result = translate_single_chapter(
-            &mut translator,
-            &request.novel_id,
-            chapter_num,
-            &chapter_url,
-        )
-        .await;
-        if SHOULD_STOP.load(Ordering::SeqCst) {
-            stopped = true;
-            break;
-        }
-
-        match chapter_result {
-            Ok(_) => {
-                app.emit(
-                    "chapter-completed",
-                    serde_json::json!({
-                        "chapter": chapter_num,
-                        "novel_id": request.novel_id
-                    }),
-                )
-                .map_err(|e: tauri::Error| e.to_string())?;
-            }
-            Err(error) => {
-                failed_count += 1;
-                app.emit(
-                    "translation-error",
-                    serde_json::json!({
-                        "error_type": "batch_chapter_error",
-                        "title": "챕터 번역 실패",
-                        "message": error,
-                        "chapter": chapter_num,
-                    }),
-                )
-                .map_err(|e: tauri::Error| e.to_string())?;
-            }
-        }
-    }
-
-    app.emit(
+    let mut failed_count = 0;
+    let batch = translate_batch_chapters(events, job, &request, &mut failed_count);
+    let stopped = run_until_stop(&job.gate, batch).await?.is_none() || job.gate.stopped();
+    events.emit(
         "batch-translation-complete",
         serde_json::json!({
             "novel_id": request.novel_id,
@@ -186,12 +66,95 @@ pub async fn start_batch_translation(
             "stopped": stopped,
         }),
     )
-    .map_err(|e: tauri::Error| e.to_string())?;
+}
+
+async fn translate_batch_chapters(
+    events: &impl TranslationEvents,
+    job: &Job,
+    request: &BatchTranslateRequest,
+    failed_count: &mut u32,
+) -> Result<(), String> {
+    let completed: HashSet<u32> = get_completed_chapters_internal(&request.site, &request.novel_id)
+        .await?
+        .into_iter()
+        .map(|n| n as u32)
+        .collect();
+
+    let chapters_to_translate: Vec<u32> = (request.start_chapter..=request.end_chapter)
+        .filter(|n| !completed.contains(n))
+        .collect();
+    let total_chapters = chapters_to_translate.len() as u32;
+
+    if total_chapters == 0 {
+        return Ok(());
+    }
+
+    let mut translator = TranslatorService::new().await?;
+    for chapter_num in chapters_to_translate {
+        while job.gate.paused() {
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+
+        if job.gate.stopped() {
+            break;
+        }
+
+        events.emit(
+            "translation-progress",
+            TranslationProgress {
+                current_chapter: chapter_num,
+                total_chapters,
+                chapter_title: format!("제{}화", chapter_num),
+                status: "translating".to_string(),
+                error_message: None,
+            },
+        )?;
+
+        let chapter_url = build_chapter_url(
+            &request.base_url,
+            &request.site,
+            &request.novel_id,
+            chapter_num,
+        );
+
+        let chapter = translate_single_chapter(
+            job,
+            &mut translator,
+            &request.novel_id,
+            chapter_num,
+            &chapter_url,
+        );
+        match chapter.await {
+            _ if job.gate.stopped() => break,
+            Ok(_) => {
+                events.emit(
+                    "chapter-completed",
+                    serde_json::json!({
+                        "chapter": chapter_num,
+                        "novel_id": request.novel_id
+                    }),
+                )?;
+            }
+            Err(error) => {
+                *failed_count += 1;
+                events.emit(
+                    "translation-error",
+                    serde_json::json!({
+                        "error_type": "batch_chapter_error",
+                        "title": "챕터 번역 실패",
+                        "message": error,
+                        "chapter": chapter_num,
+                    }),
+                )?;
+            }
+        }
+    }
 
     Ok(())
 }
 
 async fn translate_single_chapter(
+    job: &Job,
     translator: &mut TranslatorService,
     novel_id: &str,
     chapter_number: u32,
@@ -220,7 +183,7 @@ async fn translate_single_chapter(
     })
     .await?;
 
-    if should_stop_translation() {
+    if job.gate.stopped() {
         return Ok(Vec::new());
     }
 
@@ -246,7 +209,7 @@ async fn translate_single_chapter(
         .translate_paragraphs(&parsed.site, novel_id, &paragraphs, true, None)
         .await?;
     ensure_complete_batch_translation(&paragraphs, &translated)?;
-    if should_stop_translation() {
+    if job.gate.stopped() {
         return Ok(Vec::new());
     }
     let writes = paragraphs
@@ -310,37 +273,35 @@ fn build_chapter_url(base_url: &str, site: &str, novel_id: &str, chapter: u32) -
 }
 
 #[tauri::command]
-pub async fn pause_translation() -> Result<(), String> {
-    IS_PAUSED.store(true, Ordering::SeqCst);
-    Ok(())
+pub async fn pause_translation(gate: State<'_, TranslationGate>) -> Result<(), String> {
+    gate.control(Owner::Desktop, Control::Pause)
+        .map_err(String::from)
 }
 
 #[tauri::command]
-pub async fn resume_translation() -> Result<(), String> {
-    IS_PAUSED.store(false, Ordering::SeqCst);
-    Ok(())
+pub async fn resume_translation(gate: State<'_, TranslationGate>) -> Result<(), String> {
+    gate.control(Owner::Desktop, Control::Resume)
+        .map_err(String::from)
 }
 
 #[tauri::command]
-pub async fn stop_translation() -> Result<(), String> {
-    SHOULD_STOP.store(true, Ordering::SeqCst);
+pub async fn stop_translation(gate: State<'_, TranslationGate>) -> Result<(), String> {
+    let stopped = gate.control(Owner::Desktop, Control::Stop);
+    // Also ends the background translation that the stopped job may be waiting for.
     end_background_translations();
-    IS_PAUSED.store(false, Ordering::SeqCst);
-    Ok(())
+    stopped.map_err(String::from)
 }
 
 #[tauri::command]
-pub async fn get_translation_progress(_novel_id: String) -> Result<TranslationProgress, String> {
+pub async fn get_translation_progress(
+    gate: State<'_, TranslationGate>,
+    _novel_id: String,
+) -> Result<TranslationProgress, String> {
     Ok(TranslationProgress {
         current_chapter: 0,
         total_chapters: 0,
         chapter_title: String::new(),
-        status: if IS_PAUSED.load(Ordering::SeqCst) {
-            "paused"
-        } else {
-            "idle"
-        }
-        .to_string(),
+        status: if gate.paused() { "paused" } else { "idle" }.to_string(),
         error_message: None,
     })
 }

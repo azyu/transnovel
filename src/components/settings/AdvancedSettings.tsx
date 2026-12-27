@@ -6,6 +6,7 @@ import { useUIStore } from '../../stores/uiStore';
 import { useDebugStore } from '../../stores/debugStore';
 import { useCacheDeletionStore } from '../../stores/cacheDeletionStore';
 import { useSettingsMessages } from './useSettingsMessages';
+import { WebServerSettings } from './WebServerSettings';
 
 interface NovelCacheStats {
   novel_id: string;
@@ -198,6 +199,7 @@ export const AdvancedSettings: React.FC = () => {
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{settingsMessages.advanced.description}</p>
       </div>
 
+      <WebServerSettings />
       <div className={`p-6 rounded-xl border space-y-6 ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
         <div>
           <h3 className={`text-lg font-medium mb-2 ${isDark ? 'text-white' : 'text-slate-900'}`}>{settingsMessages.advanced.cache.title}</h3>
