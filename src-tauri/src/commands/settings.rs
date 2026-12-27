@@ -585,12 +585,11 @@ pub async fn clear_cache() -> Result<i64, String> {
     clear_cache_with_pool(get_pool()?).await
 }
 
-// The deletions below call `end_background_translations` before they delete and after.
-// The first call ends the background work that holds a result to write: its write sees
-// the call, or it is committed first and then deleted. The second call ends the work
-// that was requested while the deletion ran and may have read what was not deleted yet.
+// The deletions below end the background translations first and keep the returned guard
+// until they return. Background work that holds a result has stored it by then, and it
+// is deleted here. No background work starts or stores anything while a deletion runs.
 async fn clear_cache_with_pool(pool: &Pool<Sqlite>) -> Result<i64, String> {
-    end_background_translations();
+    let _ended = end_background_translations().await;
 
     let result = sqlx::query("DELETE FROM translation_cache")
         .execute(pool)
@@ -602,7 +601,6 @@ async fn clear_cache_with_pool(pool: &Pool<Sqlite>) -> Result<i64, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    end_background_translations();
     Ok(result.rows_affected() as i64)
 }
 
@@ -616,7 +614,15 @@ async fn clear_translation_cache_by_novel_with_pool(
     site: &str,
     novel_id: &str,
 ) -> Result<i64, String> {
-    end_background_translations();
+    let _ended = end_background_translations().await;
+    delete_translation_cache_by_novel(pool, site, novel_id).await
+}
+
+async fn delete_translation_cache_by_novel(
+    pool: &Pool<Sqlite>,
+    site: &str,
+    novel_id: &str,
+) -> Result<i64, String> {
     let result = sqlx::query("DELETE FROM translation_cache WHERE site = ? AND novel_id = ?")
         .bind(site)
         .bind(novel_id)
@@ -624,7 +630,6 @@ async fn clear_translation_cache_by_novel_with_pool(
         .await
         .map_err(|e| e.to_string())?;
 
-    end_background_translations();
     Ok(result.rows_affected() as i64)
 }
 
@@ -633,8 +638,8 @@ async fn clear_cache_by_novel_with_pool(
     site: &str,
     novel_id: &str,
 ) -> Result<i64, String> {
-    let deleted_rows =
-        clear_translation_cache_by_novel_with_pool(pool, site, novel_id).await?;
+    let _ended = end_background_translations().await;
+    let deleted_rows = delete_translation_cache_by_novel(pool, site, novel_id).await?;
 
     sqlx::query("DELETE FROM completed_chapters WHERE site = ? AND novel_id = ?")
         .bind(site)
@@ -643,7 +648,6 @@ async fn clear_cache_by_novel_with_pool(
         .await
         .map_err(|e| e.to_string())?;
 
-    end_background_translations();
     Ok(deleted_rows)
 }
 
@@ -663,7 +667,7 @@ pub(crate) async fn clear_translation_cache_by_novel_internal(
     clear_translation_cache_by_novel_with_pool(pool, site, novel_id).await
 }
 async fn reset_all_with_pool(pool: &Pool<Sqlite>) -> Result<(), String> {
-    end_background_translations();
+    let _ended = end_background_translations().await;
     sqlx::query("DELETE FROM translation_cache")
         .execute(pool)
         .await
@@ -689,7 +693,6 @@ async fn reset_all_with_pool(pool: &Pool<Sqlite>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    end_background_translations();
     Ok(())
 }
 
@@ -704,6 +707,7 @@ pub async fn reset_all(gate: tauri::State<'_, TranslationGate>) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::background_translation::StopMark;
     // Test helpers interpolate table names from test literals only.
     use sqlx::{sqlite::SqlitePoolOptions, AssertSqlSafe, Pool, Sqlite};
 
@@ -788,11 +792,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deletion_of_stored_translations_ends_background_work_before_and_after_it() {
-        use crate::services::background_translation::stop_request_count;
-
-        // The count only grows, so tests that run at the same time cannot make these
-        // comparisons fail. Two calls for each deletion: see `clear_cache_with_pool`.
+    async fn every_deletion_of_stored_translations_waits_for_a_store_step_and_ends_the_work_before_it(
+    ) {
         let pool = setup_test_pool().await;
         sqlx::query(include_str!(
             "../db/migrations/004_novel_character_dictionary.sql"
@@ -801,29 +802,82 @@ mod tests {
         .await
         .expect("apply character dictionary migration");
 
-        let before = stop_request_count();
-        clear_cache_with_pool(&pool).await.expect("clear the cache");
-        assert!(stop_request_count() >= before + 2);
+        for deletion in 0..4 {
+            // Another test can end the background work between the two steps.
+            let (requested, storing) = loop {
+                let requested = StopMark::now().await;
+                if let Some(storing) = requested.hold().await {
+                    break (requested, storing);
+                }
+            };
+            let task = tokio::spawn({
+                let pool = pool.clone();
+                async move {
+                    match deletion {
+                        0 => clear_cache_with_pool(&pool).await.map(drop),
+                        1 => clear_cache_by_novel_with_pool(&pool, "syosetu", "novel-1")
+                            .await
+                            .map(drop),
+                        2 => {
+                            clear_translation_cache_by_novel_with_pool(&pool, "syosetu", "novel-1")
+                                .await
+                                .map(drop)
+                        }
+                        _ => reset_all_with_pool(&pool).await,
+                    }
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!task.is_finished(), "deletion {deletion} did not wait");
 
-        let before = stop_request_count();
-        clear_cache_by_novel_with_pool(&pool, "syosetu", "novel-1")
-            .await
-            .expect("clear the cache of a work");
-        assert!(stop_request_count() >= before + 2);
-
-        let before = stop_request_count();
-        clear_translation_cache_by_novel_with_pool(&pool, "syosetu", "novel-1")
-            .await
-            .expect("clear the translation cache of a work");
-        assert!(stop_request_count() >= before + 2);
-
-        let before = stop_request_count();
-        reset_all_with_pool(&pool).await.expect("reset all data");
-        assert!(stop_request_count() >= before + 2);
+            drop(storing);
+            task.await.expect("deletion task").expect("deletion");
+            assert!(
+                requested.hold().await.is_none(),
+                "deletion {deletion} did not end the work"
+            );
+        }
     }
 
-    /// A database file with two connections, so that a deletion can run while a write
-    /// transaction is open.
+    #[tokio::test]
+    async fn a_deletion_waits_for_a_result_that_is_being_stored_and_then_deletes_it() {
+        let pool = setup_test_pool().await;
+        // Another test can end the background work between the two steps.
+        let (requested, storing) = loop {
+            let requested = StopMark::now().await;
+            if let Some(storing) = requested.hold().await {
+                break (requested, storing);
+            }
+        };
+
+        let deletion = tokio::spawn({
+            let pool = pool.clone();
+            async move { clear_cache_with_pool(&pool).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!deletion.is_finished());
+
+        sqlx::query(
+            "INSERT INTO translation_cache
+                (text_hash, site, novel_id, context_fingerprint, normalized_source,
+                 original_text, translated_text)
+             VALUES ('hash', 'syosetu', 'novel-1', 'fingerprint', '原文', '原文', '번역')",
+        )
+        .execute(&pool)
+        .await
+        .expect("store the result");
+        drop(storing);
+
+        let deleted = deletion
+            .await
+            .expect("deletion task")
+            .expect("clear the cache");
+        assert_eq!(deleted, 1);
+        assert!(requested.hold().await.is_none());
+    }
+
+    /// A database file with two connections, so that a deletion can wait for the write
+    /// lock that another connection holds.
     async fn setup_two_connection_pool() -> (Pool<Sqlite>, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
             "transnovel-deletion-race-{}.db",
@@ -844,125 +898,44 @@ mod tests {
         (pool, path)
     }
 
-    /// The stop check of a background write that started before a deletion. The write
-    /// calls it while it holds the write lock of the database. It reports that through
-    /// `holds_lock`, then waits for the stop signal of the deletion, which cannot delete
-    /// before this write ends. It gives up after two seconds, far below the five
-    /// seconds that the deletion waits for the lock.
-    fn stopped_by_a_deletion_that_waits(
-        holds_lock: std::sync::mpsc::Sender<()>,
-    ) -> impl Fn() -> bool {
-        use crate::services::background_translation::stop_request_count;
-
-        let requested = stop_request_count();
-        move || {
-            let _ = holds_lock.send(());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while stop_request_count() == requested && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            stop_request_count() != requested
-        }
-    }
-
-    async fn wait_for_the_write_lock(holds_lock: std::sync::mpsc::Receiver<()>) {
-        tokio::task::spawn_blocking(move || {
-            holds_lock.recv_timeout(std::time::Duration::from_secs(5))
-        })
-        .await
-        .expect("join")
-        .expect("the write reaches its stop check");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cache_write_that_is_open_when_a_deletion_starts_is_not_committed() {
-        use crate::services::cache::{
-            cache_translations_unless_stopped_with_pool, TranslationCacheContext,
-        };
-
+    #[tokio::test(flavor = "multi_thread")]
+    async fn background_work_that_is_requested_during_a_reset_starts_after_it() {
         let (pool, path) = setup_two_connection_pool().await;
-        let (holds_lock, lock_held) = std::sync::mpsc::channel();
-        let should_stop = stopped_by_a_deletion_that_waits(holds_lock);
-        let writer_pool = pool.clone();
-        let write = tokio::spawn(async move {
-            cache_translations_unless_stopped_with_pool(
-                &writer_pool,
-                &TranslationCacheContext::new("syosetu", "novel-1", "context"),
-                &[("原文".to_string(), "번역".to_string())],
-                should_stop,
-            )
-            .await
-        });
-        wait_for_the_write_lock(lock_held).await;
-
-        clear_cache_by_novel_with_pool(&pool, "syosetu", "novel-1")
-            .await
-            .expect("clear the cache of a work");
-
-        let written = write.await.expect("join").expect("cache write");
-        assert!(written.is_none(), "the write must see the deletion");
-        assert_eq!(count_all_rows(&pool, "translation_cache").await, 0);
-        pool.close().await;
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_chapter_write_that_is_open_when_a_deletion_starts_is_not_committed() {
-        use crate::services::chapter_persistence::{
-            persist_translations_unless_stopped_with_pool, upsert_chapter_with_pool, ChapterUpsert,
-            TranslationCompletion, TranslationPersistenceContext, TranslationWrite,
-            TranslationWriteMode,
-        };
-
-        let (pool, path) = setup_two_connection_pool().await;
-        sqlx::query(
-            "INSERT INTO novels (site, novel_id, title) VALUES ('syosetu', 'novel-1', '작품')",
-        )
+        sqlx::query(include_str!(
+            "../db/migrations/004_novel_character_dictionary.sql"
+        ))
         .execute(&pool)
         .await
-        .expect("insert novel");
-        let chapter = upsert_chapter_with_pool(
-            &pool,
-            ChapterUpsert {
-                site: "syosetu",
-                novel_id: "novel-1",
-                chapter_number: 1,
-                chapter_url: "https://example.invalid/1",
-                title: Some("題"),
-                subtitle: None,
-                original_content: "<p>本文</p>",
-            },
-        )
-        .await
-        .expect("insert chapter");
-        let (holds_lock, lock_held) = std::sync::mpsc::channel();
-        let should_stop = stopped_by_a_deletion_that_waits(holds_lock);
-        let writer_pool = pool.clone();
-        let write = tokio::spawn(async move {
-            persist_translations_unless_stopped_with_pool(
-                &writer_pool,
-                TranslationPersistenceContext {
-                    site: "syosetu",
-                    novel_id: "novel-1",
-                    chapter_number: 1,
-                    expected_content_hash: &chapter.content_hash,
-                    model_used: "model",
-                    completion: TranslationCompletion::MarkIfComplete,
-                },
-                TranslationWriteMode::Full { body_length: 1 },
-                &[TranslationWrite::success(0, "本文", "본문")],
-                should_stop,
-            )
+        .expect("apply character dictionary migration");
+        // Holds the write lock of the database, so the reset stops at its first DELETE.
+        let mut writer = pool.acquire().await.expect("acquire connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *writer)
             .await
+            .expect("take the write lock");
+
+        let reset = tokio::spawn({
+            let pool = pool.clone();
+            async move { reset_all_with_pool(&pool).await }
         });
-        wait_for_the_write_lock(lock_held).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let request = tokio::spawn(StopMark::now());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!reset.is_finished());
+        // A prefetch reads its setting only after this, so it reads what the reset left.
+        assert!(!request.is_finished());
 
-        clear_cache_with_pool(&pool).await.expect("clear the cache");
+        sqlx::query("COMMIT")
+            .execute(&mut *writer)
+            .await
+            .expect("release the write lock");
+        reset.await.expect("reset task").expect("reset all data");
+        tokio::time::timeout(std::time::Duration::from_secs(5), request)
+            .await
+            .expect("the request starts after the reset")
+            .expect("request task");
 
-        let written = write.await.expect("join").expect("chapter write");
-        assert!(written.is_none(), "the write must see the deletion");
-        assert_eq!(count_all_rows(&pool, "completed_chapters").await, 0);
-        assert_eq!(count_all_rows(&pool, "translations").await, 0);
+        drop(writer);
         pool.close().await;
         let _ = std::fs::remove_file(path);
     }

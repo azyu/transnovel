@@ -6,24 +6,26 @@
 
 use std::collections::HashSet;
 use std::future::{poll_fn, Future};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
 use regex::Regex;
 use sqlx::{Pool, Sqlite};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::commands::parser::fetch_chapter;
+use crate::commands::parser::{fetch_chapter, FetchedChapter};
 use crate::db::get_pool;
 use crate::parsers::ParsedUrl;
-use crate::services::cache::cache_translations_unless_stopped_with_pool;
+use crate::services::cache::cache_translations_with_pool;
 use crate::services::chapter_persistence::{
-    chapter_translation_texts, extract_chapter_paragraphs,
-    persist_translations_unless_stopped_with_pool, stored_chapter_revisions,
-    upsert_chapter_unless_stopped, SourceGuard, TranslationCompletion,
+    chapter_translation_texts, ensure_fetched_chapter_is_current_with_pool,
+    extract_chapter_paragraphs, persist_translations_with_pool, stored_chapter_revisions,
+    upsert_fetched_chapter_with_pool, StoredRevisions, TranslationCompletion,
     TranslationPersistenceContext,
 };
+use crate::services::novel_metadata::upsert_novel_metadata_with_pool;
+use crate::services::translation_control::{Control, Owner, TranslationGate};
 use crate::services::translator::{build_translation_writes, CacheWrite, TranslatorService};
 
 pub const PREFETCH_SETTING_KEY: &str = "prefetch_next_chapter_enabled";
@@ -85,36 +87,88 @@ async fn claim_unless_stopped<'a>(
     }
 }
 
-/// How often background work was told to end: once for each Stop, and once for each
-/// deletion of stored translations. Background work has no job of the `TranslationGate`,
-/// so it compares this count with the count it read when it was requested.
-static STOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
+/// Ends background work. The count goes up once for each Stop, and once for each
+/// deletion of stored translations: a cache clear, a reset, or a dictionary change that
+/// drops the cache of a work.
+///
+/// Background work reads the count when it is requested and holds a read guard while it
+/// stores its result. An end takes the write guard. A result is therefore stored
+/// completely before an end, or not at all. A deletion keeps the write guard until it
+/// returns, so no background work starts or stores anything while it deletes.
+pub(crate) struct EndSignal(RwLock<u64>);
 
-pub(crate) fn stop_request_count() -> u64 {
-    STOP_REQUESTS.load(Ordering::SeqCst)
-}
+static BACKGROUND_END: EndSignal = EndSignal(RwLock::const_new(0));
 
-/// Ends the background translations that were requested before this call. A command
-/// that deletes stored translations calls this before it deletes, so that work that
-/// started earlier cannot write them again.
-pub(crate) fn end_background_translations() {
-    STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
-}
+/// Keeps background work from starting and from storing until it is dropped.
+#[must_use]
+pub(crate) struct BackgroundEnd(#[allow(dead_code)] RwLockWriteGuard<'static, u64>);
 
-/// The count of `STOP_REQUESTS` when a background request arrived. A Stop after
-/// that ends the request, also while the request waits for something before it
-/// translates. So does a deletion of stored translations: a cache clear, a reset, or a
-/// dictionary change that drops the cache of a work.
-#[derive(Debug, Clone, Copy)]
-pub struct StopMark(u64);
-
-impl StopMark {
-    pub fn now() -> Self {
-        Self(stop_request_count())
+impl EndSignal {
+    async fn mark(&'static self) -> StopMark {
+        StopMark {
+            signal: self,
+            count: *self.0.read().await,
+        }
     }
 
-    fn stopped(self) -> bool {
-        stop_request_count() != self.0
+    async fn end(&'static self) -> BackgroundEnd {
+        let mut count = self.0.write().await;
+        *count += 1;
+        BackgroundEnd(count)
+    }
+
+    async fn stop_job(
+        &'static self,
+        gate: &TranslationGate,
+        owner: Owner,
+    ) -> Result<(), &'static str> {
+        let stopped = gate.control(owner, Control::Stop);
+        drop(self.end().await);
+        stopped
+    }
+}
+
+/// Ends the background translations that were requested before this call. It first
+/// waits for a result that is being stored. A deletion of stored translations keeps the
+/// returned guard until it has deleted; a Stop drops it at once.
+pub(crate) async fn end_background_translations() -> BackgroundEnd {
+    BACKGROUND_END.end().await
+}
+
+/// The Stop of the desktop and of the browser client. Stops the job of `owner`, and
+/// ends the background translations that were requested before: the job can be waiting
+/// for one of them, and that one must not go on to translate the chapter that the
+/// reader stopped.
+pub(crate) async fn stop_job(gate: &TranslationGate, owner: Owner) -> Result<(), &'static str> {
+    BACKGROUND_END.stop_job(gate, owner).await
+}
+
+/// The count of the end signal when a background request arrived. An end after that
+/// ends the request, also while the request waits for something before it translates.
+#[derive(Clone, Copy)]
+pub struct StopMark {
+    signal: &'static EndSignal,
+    count: u64,
+}
+
+impl StopMark {
+    /// Waits while stored translations are deleted, so the request starts after that.
+    pub async fn now() -> Self {
+        BACKGROUND_END.mark().await
+    }
+
+    /// An end that is in progress, or waits for its turn, counts as well.
+    pub(crate) fn stopped(self) -> bool {
+        self.signal
+            .0
+            .try_read()
+            .map_or(true, |count| *count != self.count)
+    }
+
+    /// Returns `None` after an end. Otherwise no end happens until the guard is dropped.
+    pub(crate) async fn hold(self) -> Option<RwLockReadGuard<'static, u64>> {
+        let count = self.signal.0.read().await;
+        (*count == self.count).then_some(count)
     }
 }
 
@@ -209,6 +263,10 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
 /// are in the translation cache are not sent to the provider. Concurrent calls for the
 /// same chapter run one after another, so the later call reads the cache.
 ///
+/// Nothing is stored before the translation is complete: not the fetched source, not
+/// the title of the work. A call that fails or is ended therefore leaves the chapter as
+/// it was, with the translation it had.
+///
 /// Returns whether the chapter is now stored as a completed chapter. That is false for
 /// a chapter with a body paragraph that the substitution rules reduce to nothing: its
 /// translations are cached and stored, but the chapter does not count as completed.
@@ -216,7 +274,7 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
 /// A Stop ends every call that was made before it. A call that translates is dropped
 /// with its provider request. A call that waits for its chapter, or still fetches, ends
 /// before it translates; a running fetch is not interrupted, but what it returns is not
-/// stored. Otherwise a chapter that the reader stopped would be translated, and paid
+/// used. Otherwise a chapter that the reader stopped would be translated, and paid
 /// for, as soon as its claim is free. A deletion of stored translations ends the call
 /// in the same way, so that the call cannot write again what was deleted.
 ///
@@ -233,8 +291,8 @@ pub async fn translate_chapter_in_background(
         .map_err(|error| redact_credentials(&error))
 }
 
-/// Removes API keys and tokens from an error text. The Gemini client puts the API key in
-/// the request URL, and a transport error prints that URL.
+/// Removes API keys and tokens from an error text. A transport error prints the request
+/// URL, and a provider can put a credential there or repeat one in its answer.
 pub(crate) fn redact_credentials(text: &str) -> String {
     const REDACTED: &str = "[redacted]";
     let rules = [
@@ -270,32 +328,19 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
     let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_chapter(url))
         .await
         .map_err(|_| "원문을 제한 시간 안에 가져오지 못했습니다.".to_string())??;
+    let site = fetched.parsed.site.as_str();
+    let novel_id = fetched.parsed.novel_id.as_str();
     let _chapter_claim = claim_unless_stopped(
         registry,
-        &chapter_key(
-            &fetched.parsed.site,
-            &fetched.parsed.novel_id,
-            fetched.chapter_number,
-        ),
+        &chapter_key(site, novel_id, fetched.chapter_number),
         stopped,
     )
     .await
     .ok_or_else(cancelled)?;
-    // The source is stored only now, with the chapter reserved, and not after a Stop:
-    // storing a changed source deletes the translations of the chapter.
-    fetched.persist_novel_metadata().await?;
-    let persisted = upsert_chapter_unless_stopped(
-        fetched.as_upsert(),
-        SourceGuard {
-            before_fetch: &before_fetch,
-            should_stop: stopped,
-        },
-    )
-    .await?
-    .ok_or_else(cancelled)?;
-    let fetched = fetched.into_persisted(persisted.content_hash);
-    let site = fetched.parsed.site.as_str();
-    let novel_id = fetched.parsed.novel_id.as_str();
+    // The check of the store step, made before the translation is paid for. While this
+    // call waited, the reader can have stored and translated a newer revision.
+    ensure_fetched_chapter_is_current_with_pool(get_pool()?, fetched.as_upsert(), &before_fetch)
+        .await?;
 
     let title = fetched.content.title.clone().unwrap_or_default();
     let subtitle = fetched.content.subtitle.clone().unwrap_or_default();
@@ -331,16 +376,11 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
 
     store_translation(
         get_pool()?,
-        stopped,
+        requested,
         FinishedTranslation {
-            context: TranslationPersistenceContext {
-                site,
-                novel_id,
-                chapter_number: fetched.chapter_number,
-                expected_content_hash: &fetched.content_hash,
-                model_used: translator.model_name(),
-                completion: TranslationCompletion::MarkIfComplete,
-            },
+            source: &fetched,
+            before_fetch: &before_fetch,
+            model_used: translator.model_name(),
             texts: &texts,
             translated: &translated,
             translatable: &translatable,
@@ -353,7 +393,10 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
 }
 
 struct FinishedTranslation<'a> {
-    context: TranslationPersistenceContext<'a>,
+    source: &'a FetchedChapter,
+    /// The revisions that were stored when the fetch of `source` began.
+    before_fetch: &'a StoredRevisions,
+    model_used: &'a str,
     texts: &'a [String],
     translated: &'a [String],
     translatable: &'a [bool],
@@ -361,35 +404,52 @@ struct FinishedTranslation<'a> {
     cache_write: Option<&'a CacheWrite>,
 }
 
-/// Writes a finished translation: first the translation cache, which is what the
-/// interactive flow reads, then the translations of the chapter and its completion
-/// marker. Returns `None` when `stopped` is true at one of the two writes; that write
-/// and what follows it are not made. Otherwise returns whether the chapter is now
-/// marked as completed.
+/// Stores a finished translation: the translation cache, which is what the interactive
+/// flow reads, then the fetched source, then the translations of the chapter and its
+/// completion marker. Returns `None`, with nothing stored, when the work was ended.
+/// Otherwise returns whether the chapter is now marked as completed.
 ///
-/// A cache write that fails is an error, so a chapter is never marked as completed
-/// while its translations cannot be read back.
+/// An end of the background work waits until this has returned. A Stop or a deletion
+/// therefore never finds a changed source without its translation, or a part of a
+/// translation that a deletion has just removed.
+///
+/// The cache is written first, and a cache write that fails is an error. So the source
+/// of a chapter is replaced only when the new translation can be read back, and a
+/// chapter is never marked as completed while it cannot.
 async fn store_translation(
     pool: &Pool<Sqlite>,
-    stopped: impl Fn() -> bool,
+    requested: StopMark,
     finished: FinishedTranslation<'_>,
 ) -> Result<Option<bool>, String> {
+    let Some(_not_ended) = requested.hold().await else {
+        return Ok(None);
+    };
     if let Some(cache_write) = finished.cache_write {
-        let cached = with_write_retries(|| {
-            cache_translations_unless_stopped_with_pool(
-                pool,
-                &cache_write.context,
-                &cache_write.pairs,
-                &stopped,
-            )
+        with_write_retries(|| {
+            cache_translations_with_pool(pool, &cache_write.context, &cache_write.pairs)
         })
         .await
         .map_err(|error| format!("번역 결과를 캐시에 저장하지 못했습니다: {error}"))?;
-        if cached.is_none() {
-            return Ok(None);
-        }
     }
     ensure_complete_translation(finished.translatable, finished.translated)?;
+
+    let source = finished.source;
+    let site = source.parsed.site.as_str();
+    let novel_id = source.parsed.novel_id.as_str();
+    // The chapter needs the row of its work. The title of the work is stored after the
+    // source: a source that is refused as older must not replace the title either.
+    upsert_novel_metadata_with_pool(pool, site, novel_id, None, None, None).await?;
+    let persisted =
+        upsert_fetched_chapter_with_pool(pool, source.as_upsert(), finished.before_fetch).await?;
+    upsert_novel_metadata_with_pool(
+        pool,
+        site,
+        novel_id,
+        source.content.novel_title.as_deref(),
+        None,
+        None,
+    )
+    .await?;
 
     let (mode, writes) = build_translation_writes(
         finished.texts,
@@ -397,8 +457,21 @@ async fn store_translation(
         finished.has_subtitle,
         None,
     );
-    persist_translations_unless_stopped_with_pool(pool, finished.context, mode, &writes, &stopped)
-        .await
+    persist_translations_with_pool(
+        pool,
+        TranslationPersistenceContext {
+            site,
+            novel_id,
+            chapter_number: source.chapter_number,
+            expected_content_hash: &persisted.content_hash,
+            model_used: finished.model_used,
+            completion: TranslationCompletion::MarkIfComplete,
+        },
+        mode,
+        &writes,
+    )
+    .await
+    .map(Some)
 }
 
 /// Runs `write` again when it fails, `WRITE_ATTEMPTS` times at most. What it stores is
@@ -439,15 +512,41 @@ mod tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
+    use crate::models::novel::ChapterContent;
     use crate::services::cache::TranslationCacheContext;
     use crate::services::chapter_persistence::{
-        upsert_chapter_with_pool, ChapterUpsert, PersistedChapter,
+        get_persisted_chapter_with_pool, stored_chapter_revisions_with_pool,
+        upsert_chapter_with_pool, PersistedChapter, TranslationWrite, TranslationWriteMode,
     };
     use std::sync::atomic::AtomicU32;
 
-    /// A database with one stored chapter: the title `題` and the body paragraphs of
-    /// `original_content`.
-    async fn pool_with_chapter(original_content: &str) -> (Pool<Sqlite>, PersistedChapter) {
+    /// An end signal of its own, so that the tests that run at the same time and end
+    /// the background work of the app do not end the work of this test.
+    fn end_signal() -> &'static EndSignal {
+        Box::leak(Box::new(EndSignal(RwLock::const_new(0))))
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_background_work_that_was_requested_before_it() {
+        // A signal of its own: other tests end the shared one at any time.
+        let signal = end_signal();
+        let gate = TranslationGate::default();
+        let job = gate.begin(Owner::Desktop).expect("begin the job");
+        let requested = signal.mark().await;
+
+        assert_eq!(signal.stop_job(&gate, Owner::Desktop).await, Ok(()));
+
+        assert!(gate.stopped());
+        assert!(requested.stopped());
+
+        // Without a job the Stop reports that, and still ends the background work.
+        drop(job);
+        let requested = signal.mark().await;
+        assert!(signal.stop_job(&gate, Owner::Desktop).await.is_err());
+        assert!(requested.stopped());
+    }
+
+    async fn empty_pool() -> Pool<Sqlite> {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -457,27 +556,78 @@ mod tests {
             .execute(&pool)
             .await
             .expect("apply initial migration");
-        sqlx::query(
-            "INSERT INTO novels (site, novel_id, title) VALUES ('syosetu', 'n1234', '작품')",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert novel");
-        let chapter = upsert_chapter_with_pool(
-            &pool,
-            ChapterUpsert {
+        pool
+    }
+
+    /// The chapter `syosetu/n1234/1` of the work `작품` as its site returns it: the
+    /// title `題` and the body paragraphs of `original_content`.
+    fn fetched(original_content: &str) -> FetchedChapter {
+        FetchedChapter {
+            parsed: ParsedUrl {
+                site: "syosetu".to_string(),
+                novel_id: "n1234".to_string(),
+                chapter: Some(1),
+            },
+            content: ChapterContent {
+                title: Some("題".to_string()),
+                subtitle: None,
+                content: original_content.to_string(),
+                author_note: None,
+                prev_url: None,
+                next_url: None,
+                novel_title: Some("작품".to_string()),
+                chapter_number: Some(1),
+            },
+            chapter_number: 1,
+            chapter_url: "https://example.invalid/1".to_string(),
+        }
+    }
+
+    /// Stores `source` with one translation for each body paragraph, as a reader does
+    /// who opens the chapter and translates it.
+    async fn store_completed(pool: &Pool<Sqlite>, source: &FetchedChapter, body: &[(&str, &str)]) {
+        upsert_novel_metadata_with_pool(pool, "syosetu", "n1234", Some("작품"), None, None)
+            .await
+            .expect("insert novel");
+        let chapter = upsert_chapter_with_pool(pool, source.as_upsert())
+            .await
+            .expect("insert chapter");
+        let writes: Vec<TranslationWrite> = body
+            .iter()
+            .enumerate()
+            .map(|(index, (original, text))| TranslationWrite::success(index, original, text))
+            .collect();
+        let completed = persist_translations_with_pool(
+            pool,
+            TranslationPersistenceContext {
                 site: "syosetu",
                 novel_id: "n1234",
                 chapter_number: 1,
-                chapter_url: "https://example.invalid/1",
-                title: Some("題"),
-                subtitle: None,
-                original_content,
+                expected_content_hash: &chapter.content_hash,
+                model_used: "model",
+                completion: TranslationCompletion::MarkIfComplete,
             },
+            TranslationWriteMode::Full {
+                body_length: body.len(),
+            },
+            &writes,
         )
         .await
-        .expect("insert chapter");
-        (pool, chapter)
+        .expect("persist translations");
+        assert!(completed);
+    }
+
+    async fn stored_chapter(pool: &Pool<Sqlite>) -> PersistedChapter {
+        get_persisted_chapter_with_pool(pool, "syosetu", "n1234", 1)
+            .await
+            .expect("read chapter")
+            .expect("chapter exists")
+    }
+
+    async fn stored_revisions(pool: &Pool<Sqlite>) -> StoredRevisions {
+        stored_chapter_revisions_with_pool(pool, "syosetu", "n1234")
+            .await
+            .expect("read stored revisions")
     }
 
     /// The translation of a chapter with the title `題`, as the background flow holds it
@@ -510,22 +660,18 @@ mod tests {
 
     async fn store(
         pool: &Pool<Sqlite>,
-        chapter: &PersistedChapter,
+        requested: StopMark,
+        source: &FetchedChapter,
+        before_fetch: &StoredRevisions,
         translation: &Translated,
-        stopped: impl Fn() -> bool,
     ) -> Result<Option<bool>, String> {
         store_translation(
             pool,
-            stopped,
+            requested,
             FinishedTranslation {
-                context: TranslationPersistenceContext {
-                    site: &chapter.site,
-                    novel_id: &chapter.novel_id,
-                    chapter_number: chapter.chapter_number,
-                    expected_content_hash: &chapter.content_hash,
-                    model_used: "model",
-                    completion: TranslationCompletion::MarkIfComplete,
-                },
+                source,
+                before_fetch,
+                model_used: "model",
                 texts: &translation.texts,
                 translated: &translation.translated,
                 translatable: &translation.translatable,
@@ -543,15 +689,33 @@ mod tests {
             .expect("count rows")
     }
 
-    #[tokio::test]
-    async fn a_finished_translation_is_cached_and_marks_its_chapter_as_completed() {
-        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
+    async fn novel_title(pool: &Pool<Sqlite>) -> Option<String> {
+        sqlx::query_scalar("SELECT title FROM novels WHERE site = 'syosetu' AND novel_id = 'n1234'")
+            .fetch_one(pool)
+            .await
+            .expect("read the title of the work")
+    }
 
-        let stored = store(&pool, &chapter, &translated(&[("本文", "본문")]), || false).await;
+    #[tokio::test]
+    async fn a_finished_translation_stores_its_source_and_marks_the_chapter_as_completed() {
+        // The chapter was never opened: neither it nor its work is stored.
+        let pool = empty_pool().await;
+        let requested = end_signal().mark().await;
+        let source = fetched("<p>本文</p>");
+
+        let stored = store(
+            &pool,
+            requested,
+            &source,
+            &StoredRevisions::new(),
+            &translated(&[("本文", "본문")]),
+        )
+        .await;
 
         assert_eq!(stored, Ok(Some(true)));
+        assert_eq!(novel_title(&pool).await.as_deref(), Some("작품"));
         assert_eq!(row_count(&pool, "translation_cache").await, 2);
-        assert_eq!(row_count(&pool, "translations").await, 1);
+        assert_eq!(stored_chapter(&pool).await.translations.len(), 1);
         assert_eq!(row_count(&pool, "completed_chapters").await, 1);
     }
 
@@ -560,13 +724,16 @@ mod tests {
         // The substitution rules reduce the paragraph `広告` to nothing. The chapter
         // store counts a chapter as completed only when every body paragraph has a
         // translation, so the result must say the same.
-        let (pool, chapter) = pool_with_chapter("<p>広告</p><p>本文</p>").await;
+        let pool = empty_pool().await;
+        let requested = end_signal().mark().await;
+        let source = fetched("<p>広告</p><p>本文</p>");
 
         let stored = store(
             &pool,
-            &chapter,
+            requested,
+            &source,
+            &StoredRevisions::new(),
             &translated(&[("広告", ""), ("本文", "본문")]),
-            || false,
         )
         .await;
 
@@ -577,41 +744,137 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_stored_once_the_work_was_ended() {
-        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
-
-        let stored = store(&pool, &chapter, &translated(&[("本文", "본문")]), || true).await;
-
-        assert_eq!(stored, Ok(None));
-        assert_eq!(row_count(&pool, "translation_cache").await, 0);
-        assert_eq!(row_count(&pool, "translations").await, 0);
-        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
-    }
-
-    #[tokio::test]
-    async fn work_that_is_ended_after_its_cache_write_does_not_mark_the_chapter() {
-        // A cache clear between the two writes: the clear deletes the cache rows that
-        // are committed, and the second write must not follow.
-        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
-        let checks = AtomicU32::new(0);
-        let ended_after_first_write = || checks.fetch_add(1, Ordering::SeqCst) > 0;
+    async fn work_that_was_ended_stores_nothing_and_keeps_the_translation_of_a_changed_source() {
+        // The chapter is stored with a translation, and its source changed on the site.
+        // A Stop, or a deletion, arrives before the new translation is stored.
+        let pool = empty_pool().await;
+        let old_source = fetched("<p>本文</p>");
+        store_completed(&pool, &old_source, &[("本文", "본문")]).await;
+        let before = stored_chapter(&pool).await;
+        let signal = end_signal();
+        let requested = signal.mark().await;
+        let new_source = FetchedChapter {
+            content: ChapterContent {
+                novel_title: Some("새 제목".to_string()),
+                ..fetched("<p>改稿</p>").content
+            },
+            ..fetched("<p>改稿</p>")
+        };
+        drop(signal.end().await);
 
         let stored = store(
             &pool,
-            &chapter,
-            &translated(&[("本文", "본문")]),
-            ended_after_first_write,
+            requested,
+            &new_source,
+            &stored_revisions(&pool).await,
+            &translated(&[("改稿", "개고")]),
         )
         .await;
 
         assert_eq!(stored, Ok(None));
-        assert_eq!(row_count(&pool, "translations").await, 0);
-        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.content_hash, before.content_hash);
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+        assert_eq!(row_count(&pool, "translation_cache").await, 0);
+        assert_eq!(novel_title(&pool).await.as_deref(), Some("작품"));
     }
 
     #[tokio::test]
-    async fn a_failed_cache_write_fails_the_translation_and_leaves_the_chapter_unmarked() {
-        let (pool, chapter) = pool_with_chapter("<p>本文</p>").await;
+    async fn a_changed_source_is_stored_together_with_its_translation() {
+        let pool = empty_pool().await;
+        store_completed(&pool, &fetched("<p>本文</p>"), &[("本文", "본문")]).await;
+        let requested = end_signal().mark().await;
+
+        let stored = store(
+            &pool,
+            requested,
+            &fetched("<p>改稿</p>"),
+            &stored_revisions(&pool).await,
+            &translated(&[("改稿", "개고")]),
+        )
+        .await;
+
+        assert_eq!(stored, Ok(Some(true)));
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(after.translations[0].translated_text, "개고");
+        assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_is_older_than_the_stored_one_replaces_neither_it_nor_the_title() {
+        let pool = empty_pool().await;
+        // The fetch began when the chapter was not stored yet.
+        let before_fetch = StoredRevisions::new();
+        // While it ran, the reader opened the chapter and translated a newer revision.
+        store_completed(&pool, &fetched("<p>本文</p>"), &[("本文", "본문")]).await;
+        let newer = stored_chapter(&pool).await;
+        let requested = end_signal().mark().await;
+        let older = FetchedChapter {
+            content: ChapterContent {
+                novel_title: Some("옛 제목".to_string()),
+                ..fetched("<p>旧稿</p>").content
+            },
+            ..fetched("<p>旧稿</p>")
+        };
+
+        let error = store(
+            &pool,
+            requested,
+            &older,
+            &before_fetch,
+            &translated(&[("旧稿", "구고")]),
+        )
+        .await
+        .expect_err("the older source must not replace the newer revision");
+
+        assert!(error.contains("덮어쓰지"), "{error}");
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.content_hash, newer.content_hash);
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+        assert_eq!(novel_title(&pool).await.as_deref(), Some("작품"));
+    }
+
+    #[tokio::test]
+    async fn an_end_waits_for_a_result_that_is_being_stored() {
+        let signal = end_signal();
+        let requested = signal.mark().await;
+        let storing = requested.hold().await.expect("the work was not ended");
+
+        let end = tokio::spawn(signal.end());
+        tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL / 2).await;
+        assert!(!end.is_finished());
+        // The end is on its way, so the work must not take another step.
+        assert!(requested.stopped());
+
+        drop(storing);
+        drop(end.await.expect("end task"));
+        assert!(requested.hold().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_request_starts_and_no_result_is_stored_until_a_deletion_has_returned() {
+        let signal = end_signal();
+        let deleting = signal.end().await;
+
+        let request = tokio::spawn(signal.mark());
+        tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL / 2).await;
+        assert!(!request.is_finished());
+
+        drop(deleting);
+        let requested = request.await.expect("request task");
+        // Requested after the deletion: the deletion does not end it.
+        assert!(!requested.stopped());
+        assert!(requested.hold().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_cache_write_fails_the_translation_and_leaves_the_chapter_as_it_was() {
+        let pool = empty_pool().await;
+        store_completed(&pool, &fetched("<p>本文</p>"), &[("本文", "본문")]).await;
+        let before = stored_chapter(&pool).await;
         sqlx::query(
             "CREATE TRIGGER fail_cache_write BEFORE INSERT ON translation_cache
              BEGIN SELECT RAISE(ABORT, 'forced cache failure'); END",
@@ -619,15 +882,51 @@ mod tests {
         .execute(&pool)
         .await
         .expect("create failing trigger");
+        let requested = end_signal().mark().await;
 
-        let error = store(&pool, &chapter, &translated(&[("本文", "본문")]), || false)
-            .await
-            .expect_err("a translation that cannot be read back is not a success");
+        let error = store(
+            &pool,
+            requested,
+            &fetched("<p>改稿</p>"),
+            &stored_revisions(&pool).await,
+            &translated(&[("改稿", "개고")]),
+        )
+        .await
+        .expect_err("a translation that cannot be read back is not a success");
 
         assert!(error.contains("캐시"), "{error}");
         assert_eq!(row_count(&pool, "translation_cache").await, 0);
-        assert_eq!(row_count(&pool, "translations").await, 0);
-        assert_eq!(row_count(&pool, "completed_chapters").await, 0);
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.content_hash, before.content_hash);
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_translation_leaves_the_chapter_as_it_was() {
+        let pool = empty_pool().await;
+        store_completed(&pool, &fetched("<p>本文</p>"), &[("本文", "본문")]).await;
+        let before = stored_chapter(&pool).await;
+        let requested = end_signal().mark().await;
+        // The provider answered without the second paragraph.
+        let mut incomplete = translated(&[("改稿", "개고"), ("続き", "")]);
+        incomplete.translatable = vec![true, true, true];
+
+        let error = store(
+            &pool,
+            requested,
+            &fetched("<p>改稿</p><p>続き</p>"),
+            &stored_revisions(&pool).await,
+            &incomplete,
+        )
+        .await
+        .expect_err("an incomplete translation is not stored as a chapter");
+
+        assert!(error.contains("완전하지"), "{error}");
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.content_hash, before.content_hash);
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 1);
     }
 
     #[tokio::test]

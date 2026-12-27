@@ -195,25 +195,8 @@ pub async fn cache_translations_with_pool(
     context: &TranslationCacheContext,
     pairs: &[(String, String)],
 ) -> Result<(), String> {
-    cache_translations_unless_stopped_with_pool(pool, context, pairs, || false)
-        .await
-        .map(|_| ())
-}
-
-/// Like `cache_translations`, but writes nothing and returns `None` when `should_stop` is
-/// true at the commit.
-///
-/// `should_stop` is read after the rows are written, while this transaction holds the
-/// write lock of the database. A deletion that raises the stop signal before it deletes
-/// is therefore either seen here, or it deletes what this transaction wrote.
-pub async fn cache_translations_unless_stopped_with_pool(
-    pool: &Pool<Sqlite>,
-    context: &TranslationCacheContext,
-    pairs: &[(String, String)],
-    should_stop: impl Fn() -> bool,
-) -> Result<Option<()>, String> {
     if pairs.is_empty() {
-        return Ok((!should_stop()).then_some(()));
+        return Ok(());
     }
 
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
@@ -244,11 +227,8 @@ pub async fn cache_translations_unless_stopped_with_pool(
         .map_err(|e| e.to_string())?;
     }
 
-    if should_stop() {
-        return Ok(None);
-    }
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(Some(()))
+    Ok(())
 }
 
 pub(crate) fn normalize_source(text: &str) -> String {
@@ -505,30 +485,5 @@ mod tests {
             }),
         ];
         assert!(variants.iter().all(|variant| variant != &baseline));
-    }
-
-    #[tokio::test]
-    async fn nothing_is_cached_once_the_writer_was_stopped() {
-        let pool = setup_test_pool().await;
-        let ctx = context("syosetu", "novel-1", "model-a");
-        let pairs = vec![("原文".to_string(), "번역".to_string())];
-
-        let stopped = cache_translations_unless_stopped_with_pool(&pool, &ctx, &pairs, || true)
-            .await
-            .expect("a stopped write is not an error");
-        assert!(stopped.is_none());
-        let cached = get_cached_translations_with_pool(&pool, &ctx, &["原文".to_string()])
-            .await
-            .expect("read cache");
-        assert_eq!(cached, vec![None]);
-
-        let written = cache_translations_unless_stopped_with_pool(&pool, &ctx, &pairs, || false)
-            .await
-            .expect("cache translation");
-        assert!(written.is_some());
-        let cached = get_cached_translations_with_pool(&pool, &ctx, &["原文".to_string()])
-            .await
-            .expect("read cache");
-        assert_eq!(cached, vec![Some("번역".to_string())]);
     }
 }

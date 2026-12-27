@@ -6,7 +6,7 @@ use tauri::{AppHandle, State};
 use crate::db::get_pool;
 use crate::models::novel::TranslationProgress;
 use crate::parsers::get_parser_for_url;
-use crate::services::background_translation::end_background_translations;
+use crate::services::background_translation::stop_job;
 use crate::services::chapter_persistence::{
     extract_chapter_paragraphs as extract_paragraphs, persist_translations, upsert_chapter,
     ChapterUpsert, TranslationCompletion, TranslationPersistenceContext, TranslationWrite,
@@ -286,10 +286,7 @@ pub async fn resume_translation(gate: State<'_, TranslationGate>) -> Result<(), 
 
 #[tauri::command]
 pub async fn stop_translation(gate: State<'_, TranslationGate>) -> Result<(), String> {
-    let stopped = gate.control(Owner::Desktop, Control::Stop);
-    // Also ends the background translation that the stopped job may be waiting for.
-    end_background_translations();
-    stopped.map_err(String::from)
+    stop_job(&gate, Owner::Desktop).await.map_err(String::from)
 }
 
 #[tauri::command]

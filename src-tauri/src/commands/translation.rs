@@ -223,8 +223,9 @@ pub(crate) async fn run_streaming_translation(
 /// Returns `false` without doing anything when the prefetch toggle is off.
 #[tauri::command]
 pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
-    // Taken first: a Stop while the setting is read must end this prefetch too.
-    let requested = StopMark::now();
+    // Taken first: a Stop while the setting is read must end this prefetch too. This
+    // waits while stored translations are deleted, so the setting is read after a reset.
+    let requested = StopMark::now().await;
     if !is_prefetch_enabled().await? {
         return Ok(false);
     }
