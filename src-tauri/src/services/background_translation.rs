@@ -20,11 +20,9 @@ use crate::parsers::ParsedUrl;
 use crate::services::cache::cache_translations_with_pool;
 use crate::services::chapter_persistence::{
     chapter_translation_texts, ensure_fetched_chapter_is_current_with_pool,
-    extract_chapter_paragraphs, persist_translations_with_pool, stored_chapter_revisions,
-    upsert_fetched_chapter_with_pool, StoredRevisions, TranslationCompletion,
-    TranslationPersistenceContext,
+    extract_chapter_paragraphs, store_fetched_chapter_translation_with_pool,
+    stored_chapter_revisions, FetchedChapterTranslation, StoredRevisions,
 };
-use crate::services::novel_metadata::upsert_novel_metadata_with_pool;
 use crate::services::translation_control::{Control, Owner, TranslationGate};
 use crate::services::translator::{build_translation_writes, CacheWrite, TranslatorService};
 
@@ -407,9 +405,10 @@ struct FinishedTranslation<'a> {
 }
 
 /// Stores a finished translation: the translation cache, which is what the interactive
-/// flow reads, then the fetched source, then the translations of the chapter and its
-/// completion marker. Returns `None`, with nothing stored, when the work was ended.
-/// Otherwise returns whether the chapter is now marked as completed.
+/// flow reads, and then, in one transaction, the fetched source, the title of the work,
+/// and the translations of the chapter with its completion marker. Returns `None`, with
+/// nothing stored, when the work was ended. Otherwise returns whether the chapter is now
+/// marked as completed.
 ///
 /// An end of the background work waits until this has returned. A Stop or a deletion
 /// therefore never finds a changed source without its translation, or a part of a
@@ -435,24 +434,6 @@ async fn store_translation(
     }
     ensure_complete_translation(finished.translatable, finished.translated)?;
 
-    let source = finished.source;
-    let site = source.parsed.site.as_str();
-    let novel_id = source.parsed.novel_id.as_str();
-    // The chapter needs the row of its work. The title of the work is stored after the
-    // source: a source that is refused as older must not replace the title either.
-    upsert_novel_metadata_with_pool(pool, site, novel_id, None, None, None).await?;
-    let persisted =
-        upsert_fetched_chapter_with_pool(pool, source.as_upsert(), finished.before_fetch).await?;
-    upsert_novel_metadata_with_pool(
-        pool,
-        site,
-        novel_id,
-        source.content.novel_title.as_deref(),
-        None,
-        None,
-    )
-    .await?;
-
     let (mode, writes) = build_translation_writes(
         finished.texts,
         finished.translated,
@@ -460,18 +441,16 @@ async fn store_translation(
         None,
         finished.translatable,
     );
-    persist_translations_with_pool(
+    store_fetched_chapter_translation_with_pool(
         pool,
-        TranslationPersistenceContext {
-            site,
-            novel_id,
-            chapter_number: source.chapter_number,
-            expected_content_hash: &persisted.content_hash,
+        FetchedChapterTranslation {
+            source: finished.source.as_upsert(),
+            before_fetch: finished.before_fetch,
+            novel_title: finished.source.content.novel_title.as_deref(),
             model_used: finished.model_used,
-            completion: TranslationCompletion::MarkIfComplete,
+            mode,
+            writes: &writes,
         },
-        mode,
-        &writes,
     )
     .await
     .map(Some)
@@ -518,9 +497,12 @@ mod tests {
     use crate::models::novel::ChapterContent;
     use crate::services::cache::TranslationCacheContext;
     use crate::services::chapter_persistence::{
-        get_persisted_chapter_with_pool, stored_chapter_revisions_with_pool,
-        upsert_chapter_with_pool, PersistedChapter, TranslationWrite, TranslationWriteMode,
+        get_persisted_chapter_with_pool, persist_translations_with_pool,
+        stored_chapter_revisions_with_pool, upsert_chapter_with_pool, PersistedChapter,
+        TranslationCompletion, TranslationPersistenceContext, TranslationWrite,
+        TranslationWriteMode,
     };
+    use crate::services::novel_metadata::upsert_novel_metadata_with_pool;
     use std::sync::atomic::AtomicU32;
 
     /// An end signal of its own, so that the tests that run at the same time and end
@@ -955,6 +937,50 @@ mod tests {
         assert_eq!(after.content_hash, before.content_hash);
         assert_eq!(after.translations.len(), 1);
         assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_of_the_translation_keeps_the_source_and_the_translation_that_were_stored(
+    ) {
+        // The chapter is stored with a translation, and its source changed on the site.
+        let pool = empty_pool().await;
+        store_completed(&pool, &fetched("<p>本文</p>"), &[("本文", "본문")]).await;
+        let before = stored_chapter(&pool).await;
+        // The changed source is written first, and the write of its translation fails.
+        sqlx::query(
+            "CREATE TRIGGER fail_translation_write BEFORE INSERT ON translations
+             BEGIN SELECT RAISE(ABORT, 'forced translation failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create failing trigger");
+        let requested = end_signal().mark().await;
+        let new_source = FetchedChapter {
+            content: ChapterContent {
+                novel_title: Some("새 제목".to_string()),
+                ..fetched("<p>改稿</p>").content
+            },
+            ..fetched("<p>改稿</p>")
+        };
+
+        let error = store(
+            &pool,
+            requested,
+            &new_source,
+            &stored_revisions(&pool).await,
+            &translated(&[("改稿", "개고")]),
+        )
+        .await
+        .expect_err("the translation was not written");
+
+        assert!(error.contains("forced translation failure"), "{error}");
+        let after = stored_chapter(&pool).await;
+        assert_eq!(after.content_hash, before.content_hash);
+        assert_eq!(after.translations, before.translations);
+        assert_eq!(row_count(&pool, "completed_chapters").await, 1);
+        assert_eq!(novel_title(&pool).await.as_deref(), Some("작품"));
+        // The translation is paid for. It stays in the cache for the next request.
+        assert_eq!(row_count(&pool, "translation_cache").await, 2);
     }
 
     #[tokio::test]
