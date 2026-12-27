@@ -94,12 +94,14 @@ impl StopMark {
     }
 }
 
-/// Runs `work` until it ends or `should_stop` turns true. `should_stop` is checked
-/// before and after every step of `work`: before it starts, and each time it continues
-/// after a wait. Work that reads the cache or prepares its request when a Stop arrives
-/// is therefore dropped before the HTTP client has a connection to send the request on.
-/// Running work is dropped at the next check, at most one poll interval later, which
-/// also drops its provider request.
+/// Runs `work` until it ends or `should_stop` turns true. The cancellation is
+/// cooperative. `should_stop` is checked before and after every step of `work` (before
+/// it starts, and each time it continues after a wait), and once per poll interval
+/// while the work waits. Work that reads the cache or prepares its request when a Stop
+/// arrives is dropped in that step, normally before the HTTP client has a connection to
+/// send the request on. A request that is on its way is dropped at the next check.
+/// There is no hard time limit: a Stop between a check and the hand-over to the HTTP
+/// client is seen only at the next check.
 async fn run_unless_stopped<T>(
     should_stop: impl Fn() -> bool,
     work: impl Future<Output = T>,
