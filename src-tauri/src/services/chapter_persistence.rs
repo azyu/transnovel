@@ -843,11 +843,11 @@ async fn write_chapter_in(
         .filter(|status| status != "awaiting_body")
         .unwrap_or_else(|| "pending".to_string());
     // A reader's store uses up its reservation. A background store takes the reservation
-    // of an older request only when it changes the body.
+    // of an older request, also when it confirms the stored body.
     let keep_reservations_from = match (before_fetch, request) {
         (None, _) => i64::MAX,
-        (Some(_), Some(request)) if content_changed => request.revision,
-        (Some(_), _) => 0,
+        (Some(_), Some(request)) => request.revision,
+        (Some(_), None) => 0,
     };
     let result = sqlx::query(
         "INSERT INTO chapters
@@ -2595,6 +2595,48 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_kakuyomu_reader_body_does_not_replace_a_stored_body_that_a_newer_background_fetch_confirmed(
+    ) {
+        let pool = setup_test_pool().await;
+        let catalog = kakuyomu_catalog(&[EPISODE_A]);
+        let first_reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, first_reader)
+            .await
+            .unwrap();
+        let current = kakuyomu_source(1, "<p>current</p>");
+        upsert_fetched_chapter(&pool, current, Some(first_reader))
+            .await
+            .unwrap();
+        let late_reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, late_reader)
+            .await
+            .unwrap();
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(&pool, &catalog, EPISODE_A, background)
+            .await
+            .unwrap();
+        let current = kakuyomu_source(1, "<p>current</p>");
+        assert!(store_background(&pool, current, background, &before_fetch)
+            .await
+            .unwrap());
+
+        let older = kakuyomu_source(1, "<p>older</p>");
+        upsert_fetched_chapter(&pool, older, Some(late_reader))
+            .await
+            .expect_err("a newer fetch confirmed the stored body");
+
+        let stored = chapter_for_translation(&pool, "kakuyomu", "42", 1, Some("100"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.original_content, "<p>current</p>");
+        assert_eq!(stored.translations[0].translated_text, "translated");
     }
 
     #[tokio::test]
