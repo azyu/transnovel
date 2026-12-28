@@ -1194,7 +1194,7 @@ mod tests {
                         }
                         _ => reset_all_with_pool(&FakeStore::default(), &pool)
                             .await
-                            .map(drop),
+                            .map(|outcome| assert_eq!(outcome, ResetAllOutcome::Completed)),
                     }
                 }
             });

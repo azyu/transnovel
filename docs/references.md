@@ -19,7 +19,7 @@ Browser → React UI → HTTP/NDJSON ─┴→ Rust Commands → Services → Ex
 3. TranslatorService: Substitution(Pre) → Cache Check → 작품별 고유명사 사전 주입 → LLM API Call → Substitution(Post) → Cache Save
 4. Successful body translations and the completion marker are transactionally persisted against the same source revision
 5. `TranslationEvents` sends each chunk to the desktop through Tauri events or to the requesting browser through its HTTP response. The frontend updates the paragraphs incrementally.
-6. The command returns `{ translated, success }` to its caller. Stopped translations return `success: false` even on a full cache hit. Every nonblank original needs a nonblank translation, including text erased by a substitution. Blank spacers do not count as failures.
+6. The command returns `{ translated, success }` to its caller. Stopped translations return `success: false` even on a full cache hit. Every nonblank body paragraph needs a nonblank translation, also one whose text a substitution erases. A title or a subtitle that a substitution erases, and a blank spacer, do not count as failures.
 7. Automatic dictionary review uses only a successful result for the chapter that started the request. Candidates wait for an open manual editor to close. Both editors retain the original site and novel ID. A work change discards the session and its pending responses.
 
 ## 2. Tech Stack
