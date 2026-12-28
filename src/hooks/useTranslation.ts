@@ -18,6 +18,7 @@ import type {
   WatchlistViewedUpdate,
 } from '../types';
 import { isResetAllRunning, resetSensitiveInvoke } from '../utils/resetAllGate';
+import { getKakuyomuWorkId } from '../utils/watchlist';
 import { syncKakuyomuWatchlist } from './useWatchlist';
 
 export const isUpdateInstallationActive = (status: AppUpdateStatus): boolean =>
@@ -64,10 +65,8 @@ const loadChapterContent = async (url: string) => {
     return await resetSensitiveInvoke<ChapterContent>('parse_chapter', { url });
   } catch (error) {
     // The catalog can commit before the body fetch fails. Keep the original fetch error.
-    if (!isResetAllRunning() && useSeriesStore.getState().watchlistItems.some((item) => item.site === 'kakuyomu')) {
-      const work = await invoke<Pick<ChapterContent, 'site' | 'novel_id'>>('parse_url', { url }).catch(() => null);
-      if (work?.site === 'kakuyomu') void syncKakuyomuWatchlist(work.novel_id);
-    }
+    const workId = getKakuyomuWorkId(url);
+    if (workId && !isResetAllRunning()) void syncKakuyomuWatchlist(workId);
     throw error;
   }
 };
