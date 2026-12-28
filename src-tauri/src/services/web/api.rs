@@ -4,6 +4,7 @@ use crate::commands::{
 };
 use crate::models::novel::WatchlistMoveDirection;
 use crate::parsers::{novel_url, ParsedUrl};
+use crate::services::background_translation::stop_job;
 use crate::services::character_dictionary::CharacterDictionaryEntry;
 use crate::services::translation_control::{Control, Owner, TranslationGate};
 use axum::{
@@ -65,6 +66,7 @@ pub(super) enum Command {
         site: String,
         novel_id: String,
         chapter_number: u32,
+        episode_id: Option<String>,
     },
     GetNovelCharacterDictionary {
         site: String,
@@ -203,7 +205,10 @@ async fn dispatch(state: &WebState, command: Command) -> Result<Response, ApiErr
             site,
             novel_id,
             chapter_number,
-        } => response(watchlist::mark_episode_viewed(site, novel_id, chapter_number).await),
+            episode_id,
+        } => response(
+            watchlist::mark_episode_viewed(site, novel_id, chapter_number, episode_id).await,
+        ),
         GetNovelCharacterDictionary { site, novel_id } => {
             response(character_dictionary::get_novel_character_dictionary(site, novel_id).await)
         }
@@ -211,9 +216,26 @@ async fn dispatch(state: &WebState, command: Command) -> Result<Response, ApiErr
             site,
             novel_id,
             entries,
-        } => response(
-            character_dictionary::save_novel_character_dictionary(site, novel_id, entries).await,
-        ),
+        } => {
+            // A reset that starts after this check either deletes the saved entries or has
+            // already deleted the work, which the save then refuses.
+            if state.gate.in_maintenance() {
+                return Err(conflict(
+                    "앱 관리 작업이 진행 중입니다. 잠시 후 다시 저장하세요.",
+                ));
+            }
+            match character_dictionary::save_stored_novel_character_dictionary(
+                site, novel_id, entries,
+            )
+            .await
+            .transpose()
+            {
+                Some(saved) => response(saved),
+                None => Err(conflict(
+                    "저장된 작품이 없어 사전을 저장하지 않았습니다. 작품을 다시 불러오세요.",
+                )),
+            }
+        }
         ExtractCharacterDictionaryCandidates { request } => {
             let job = state.gate.begin(Owner::Dictionary).map_err(conflict)?;
             response(character_dictionary::run_dictionary_extraction(job, request).await)
@@ -245,7 +267,12 @@ async fn dispatch(state: &WebState, command: Command) -> Result<Response, ApiErr
         }
         PauseTranslation { job_id } => control(&job_id, Control::Pause),
         ResumeTranslation { job_id } => control(&job_id, Control::Resume),
-        StopTranslation { job_id } => control(&job_id, Control::Stop),
+        StopTranslation { job_id } => {
+            stop_job(&state.gate, owner(&job_id)?)
+                .await
+                .map_err(conflict)?;
+            Ok(Json(()).into_response())
+        }
     }
 }
 
@@ -330,5 +357,101 @@ mod tests {
         ] {
             assert!(source(url.into()).is_err());
         }
+    }
+
+    #[test]
+    fn the_browser_sends_the_episode_id_of_a_viewed_chapter() {
+        let command = serde_json::from_value(json!({
+            "command": "mark_episode_viewed", "site": "kakuyomu", "novelId": "42",
+            "chapterNumber": 2, "episodeId": "99999999999999999999"
+        }))
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::MarkEpisodeViewed { episode_id: Some(id), .. } if id == "99999999999999999999"
+        ));
+    }
+
+    #[test]
+    fn the_browser_cannot_name_a_credential_or_reset_command() {
+        for command in [
+            "reset_all",
+            "set_setting",
+            "get_api_keys",
+            "add_api_key",
+            "remove_api_key",
+            "prepare_openai_oauth_login",
+            "start_openai_oauth",
+            "start_openai_oauth_draft",
+            "finish_openai_oauth_draft",
+            "check_openai_oauth_status",
+            "sign_out_openai_oauth",
+            "refresh_openai_token",
+            "fetch_gemini_models",
+            "get_api_logs",
+            "clear_cache",
+            "prefetch_chapter_translation",
+            "start_web_server",
+        ] {
+            assert!(
+                serde_json::from_value::<Command>(json!({ "command": command }))
+                    .is_err_and(|error| error.to_string().contains("unknown variant")),
+                "{command}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dictionary_save_needs_a_stored_work_and_no_running_maintenance() {
+        let pool = crate::db::shared_test_pool().await;
+        let state = WebState {
+            gate: TranslationGate::default(),
+            shutdown: CancellationToken::new(),
+        };
+        let novel_id = "web-dictionary-after-reset";
+        let save = |target: &str| {
+            let command = serde_json::from_value(json!({
+                "command": "save_novel_character_dictionary",
+                "site": "syosetu",
+                "novelId": novel_id,
+                "entries": [{ "source_text": "周", "target_name": target }],
+            }))
+            .unwrap();
+            dispatch(&state, command)
+        };
+        let stored = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT entries_json FROM novel_character_dictionary WHERE novel_id = ?",
+            )
+            .bind(novel_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+        };
+
+        // Reset All deleted the work while the page kept it open.
+        assert!(matches!(
+            save("아마네").await,
+            Err((StatusCode::CONFLICT, _))
+        ));
+        assert_eq!(stored().await, None);
+
+        sqlx::query("INSERT INTO novels (site, novel_id, title) VALUES ('syosetu', ?, 'Work')")
+            .bind(novel_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        save("아마네").await.unwrap();
+        assert!(stored().await.unwrap().contains("아마네"));
+
+        let maintenance = state.gate.begin(Owner::Maintenance).unwrap();
+        assert!(matches!(save("슈").await, Err((StatusCode::CONFLICT, _))));
+        assert!(stored().await.unwrap().contains("아마네"));
+        drop(maintenance);
+
+        // A running translation does not block a save.
+        let _job = state.gate.begin(Owner::Desktop).unwrap();
+        save("슈").await.unwrap();
+        assert!(stored().await.unwrap().contains("슈"));
     }
 }

@@ -129,7 +129,12 @@ async fn listener_checks_auth_before_parsing_and_rotates_access_on_restart() {
     let info = web.listen(addr, Router::new(), gate.clone()).await.unwrap();
     assert!(web.status().await.is_some());
     assert!(web.listen(addr, Router::new(), gate.clone()).await.is_err());
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    // An idle connection to the stopped server can still be in the pool after the restart.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
     let endpoint = format!("http://127.0.0.1:{}/api", info.listen);
     let post = |command: &str| {
         client

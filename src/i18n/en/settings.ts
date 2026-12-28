@@ -92,6 +92,12 @@ If an existing translated section is included, continue from the line after the 
     autoProperNounToggleLabel: 'Auto-extract proper nouns and suggest saving candidates',
     autoProperNounToggleDescription:
       'When enabled, only newly detected proper noun candidates with explicit ruby are extracted after each chapter translation and shown in the review modal. When disabled, the dictionary is managed manually only.',
+    prefetchNextChapterToggleLabel: 'Translate the next chapter ahead',
+    prefetchNextChapterToggleDescription:
+      'When enabled, the app translates one chapter ahead in the background after a chapter finishes, so the next chapter opens immediately. The next chapter costs API usage even if you do not read it.',
+    prefetchNextChapterUnsaved:
+      'This setting could not be saved. The next chapter is not translated ahead until it is saved, and after a restart the app uses the value that was saved before.',
+    prefetchNextChapterSaveAgain: 'Save again',
     translationNoteLabel: 'Translation note',
     translationNotePlaceholder: `Content inserted into {{note}} in the prompt. Add extra instructions or glossary rules.
 Example:
@@ -129,15 +135,21 @@ Example:
     clearNovelCacheFailed: (target: string, count: number, detail: string) =>
       `${target} (${count} translation cache ${entryNoun(count)} before the request)\n\nFailed to delete cache: ${detail}`,
     confirmResetAll:
-      'Reset all data?\n\nThis will delete:\n- Translation cache\n- Per-novel proper noun dictionaries\n- All settings\n- API keys\n\nThis action cannot be undone.',
+      'Reset all data?\n\nThis will delete:\n- Novels, chapters, and saved translations\n- Translation cache and chapter translation completion records\n- Per-novel proper noun dictionaries\n- Watchlist and viewed episode records\n- API logs\n- All settings, AI providers, and API keys\n- ChatGPT sign-in credentials in the system credential store\n- Recent URL input history\n\nExported files, config.yaml, and app log files are not deleted. If config.yaml exists, its AI providers, models, and API keys stay in effect after the reset.\nThis action cannot be undone.',
     confirmResetAllTitle: 'Reset all data',
     confirmResetAllFinal:
-      'Please confirm again. All data will be deleted. Do you want to continue?',
+      'Please confirm again. All data listed in the previous step will be deleted. Do you want to continue?',
     confirmResetAllFinalTitle: 'Final confirmation',
-    resetAllSuccess: 'Reset completed. Please restart the app.',
+    resetAllSuccess: 'Reset completed. The app will reload.',
+    resetAllSuccessHistoryKept:
+      'Reset completed, but the recent URL input history could not be cleared. The app will reload.',
     resetAllSuccessTitle: 'Done',
-    resetAllFailed: (detail: string) => `Failed to reset data: ${detail}`,
+    resetAllFailed: (detail: string) =>
+      `Failed to reset data: ${detail}\n\nThe listed data was not deleted. ChatGPT sign-in credentials may already be deleted, so you may need to sign in again. Try the reset again.`,
     resetAllFailedTitle: 'Error',
+    resetAllBusy:
+      'Reset did not start because a translation, chapter fetch, or watchlist add is still running. Nothing was deleted. Try again after it finishes.',
+    resetAllRunning: 'Reset all data is running. Try again after it finishes.',
     title: 'Advanced settings',
     description: 'Manage cache and application data.',
     cache: {
@@ -163,7 +175,7 @@ Example:
       title: 'Danger zone',
       resetAllTitle: 'Reset all data',
       resetAllDescription:
-        'Delete all settings, API keys, translation cache, and per-novel proper noun dictionaries, then return the app to its initial state. This action cannot be undone.',
+        'Delete novels, translations, cache, dictionaries, the watchlist, API logs, settings, API keys, and ChatGPT sign-in credentials, then return the app to its initial state. If config.yaml exists, its AI providers, models, and API keys stay in effect. This action cannot be undone.',
       resetAction: 'Reset',
     },
   },
@@ -234,6 +246,7 @@ Example:
           ? `Delete this AI provider?\n\nIts ${count} linked model(s) will also be deleted.`
           : 'Delete this AI provider?',
       deleteTitle: 'Delete AI provider',
+      saveFailed: 'Could not save the AI provider settings. The saved settings are unchanged.',
     },
     models: {
       title: 'Models',
@@ -318,8 +331,10 @@ Example:
       login: 'Sign in with ChatGPT',
       oauthDescription: 'Sign in with your ChatGPT account in the browser.',
       apiKeyLabel: 'API key',
+      apiKeySavedPlaceholder: 'Saved. Leave blank to keep it.',
       optional: 'Optional',
       baseUrlLabel: 'Base URL',
+      baseUrlSavedPlaceholder: 'Address hidden. Enter a new address to replace the key.',
     },
     modelModal: {
       addTitle: 'Add model',

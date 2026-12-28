@@ -74,6 +74,7 @@ Tauri 2.0 desktop app for translating Japanese web novels into Korean. The React
 - Return `Result<T, String>` from Tauri commands.
 - Use the existing `OnceLock` DB pool and `AtomicBool` control flags instead of introducing a new shared-state pattern.
 - Use `@tauri-apps/plugin-dialog` for dialogs (browser `alert`/`confirm`/`prompt` are blocked by ESLint `no-alert`).
+- The main window capability (`src-tauri/capabilities/default.json`) grants only the plugin commands the frontend sends. A new frontend call to a plugin or core API (`@tauri-apps/plugin-*`, `@tauri-apps/api/window`, `/path`, ...) fails at runtime with "not allowed" until its narrowest `allow-*` permission is added there and in `src-tauri/src/capability_tests.rs`. See `docs/references.md` section 7.
 
 ## Safety Boundaries
 
@@ -104,11 +105,13 @@ Tauri 2.0 desktop app for translating Japanese web novels into Korean. The React
   pnpm tsc --noEmit
   pnpm test
   node --test scripts/render-homebrew-cask.test.mjs
+  node --test scripts/check-advisories.test.mjs
   pnpm build
   cd src-tauri && cargo test
   cd src-tauri && cargo clippy --all-targets -- -D warnings
   ```
 - For docs-only changes, state that runtime verification was skipped because application behavior did not change.
+- Lockfile advisory checks run in `.github/workflows/advisories.yml`. Follow `docs/dependency-advisories.md` for the severity threshold and exceptions.
 
 ## After Code Changes
 

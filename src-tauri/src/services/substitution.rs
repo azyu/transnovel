@@ -56,6 +56,22 @@ impl SubstitutionService {
     pub fn apply_to_paragraphs(&self, paragraphs: &[String]) -> Vec<String> {
         paragraphs.iter().map(|p| self.apply(p)).collect()
     }
+
+    /// Like `apply_to_paragraphs`, for provider answers. A blank entry is a missing
+    /// translation and stays empty: a rule that matches the empty text must not turn
+    /// it into a translation.
+    pub fn apply_to_translations(&self, translations: &[String]) -> Vec<String> {
+        translations
+            .iter()
+            .map(|translation| {
+                if translation.trim().is_empty() {
+                    String::new()
+                } else {
+                    self.apply(translation)
+                }
+            })
+            .collect()
+    }
 }
 
 impl Default for SubstitutionService {
@@ -80,6 +96,20 @@ mod tests {
         let service = SubstitutionService::from_config("(철수)([은는이가을를])/영희$2");
         assert_eq!(service.apply("철수는 간다"), "영희는 간다");
         assert_eq!(service.apply("철수가 온다"), "영희가 온다");
+    }
+
+    #[test]
+    fn a_missing_translation_stays_empty_under_a_rule_that_matches_the_empty_text() {
+        let service = SubstitutionService::from_config("^$/(빈 문단)\n^/> ");
+        let translations = ["첫 문단".to_string(), String::new(), "  ".to_string()];
+
+        // The paragraph rules do turn the empty text into text.
+        assert_eq!(service.apply(""), "> (빈 문단)");
+
+        assert_eq!(
+            service.apply_to_translations(&translations),
+            ["> 첫 문단", "", ""]
+        );
     }
 
     #[test]

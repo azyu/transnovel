@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use super::translation_control::{TranslationEvents, TranslationGate};
-use crate::commands::settings::get_settings;
+use crate::commands::settings::load_settings;
 
 #[derive(Debug, Clone, Default)]
 pub struct TokenUsage {
@@ -14,7 +14,8 @@ pub struct TokenUsage {
 }
 
 type TranslateAttemptResult = (Vec<String>, Option<TokenUsage>);
-use crate::models::translation::TranslationResult;
+use crate::db::get_pool;
+use crate::models::translation::{StreamingTranslationResult, TranslationResult};
 use crate::services::cache::{
     cache_translations, get_cached_translations, normalize_source, translation_context_fingerprint,
     TranslationCacheContext, TranslationContextFingerprintInput,
@@ -31,18 +32,20 @@ use crate::services::gemini::GeminiClient;
 use crate::services::openai_compatible::OpenAICompatibleClient;
 use crate::services::paragraph::{decode_paragraph_id, encode_paragraph_id, TranslationChunk};
 use crate::services::substitution::SubstitutionService;
+use crate::services::work_lease::{begin_work, WorkLease};
 
 pub struct StreamingCacheWriter {
     cache_context: TranslationCacheContext,
     substitution: SubstitutionService,
     has_subtitle: bool,
     sources: HashMap<usize, String>,
-    persisted_indices: HashSet<usize>,
+    /// Processed text cached (and emitted) per paragraph index.
+    persisted_by_index: HashMap<usize, String>,
     persisted_translations: HashMap<String, String>,
 }
 
 impl StreamingCacheWriter {
-    fn new(
+    pub(super) fn new(
         cache_context: TranslationCacheContext,
         substitutions: &str,
         has_subtitle: bool,
@@ -53,7 +56,7 @@ impl StreamingCacheWriter {
             substitution: SubstitutionService::from_config(substitutions),
             has_subtitle,
             sources: sources.into_iter().collect(),
-            persisted_indices: HashSet::new(),
+            persisted_by_index: HashMap::new(),
             persisted_translations: HashMap::new(),
         }
     }
@@ -74,7 +77,11 @@ impl StreamingCacheWriter {
     }
 
     fn has_persisted(&self, index: usize) -> bool {
-        self.persisted_indices.contains(&index)
+        self.persisted_by_index.contains_key(&index)
+    }
+
+    fn persisted_text(&self, index: usize) -> Option<&str> {
+        self.persisted_by_index.get(&index).map(String::as_str)
     }
 
     fn has_persisted_value(&self, source: &str, translated: &str) -> bool {
@@ -84,20 +91,28 @@ impl StreamingCacheWriter {
             == Some(translated)
     }
 
-    pub async fn cache_completed_chunk(&mut self, chunk: &TranslationChunk) {
-        let Some((index, pair)) = self.pending_pair(chunk) else {
-            return;
-        };
+    /// Caches a streamed paragraph and returns it with the substituted text the cache now holds.
+    /// The UI counts an emitted chunk as done, so a paragraph that substitution empties or the
+    /// cache refuses is not returned; the final result emits it if the chunk completes.
+    pub async fn cache_completed_chunk(
+        &mut self,
+        chunk: &TranslationChunk,
+    ) -> Option<TranslationChunk> {
+        let (index, pair) = self.pending_pair(chunk)?;
 
         let normalized = normalize_source(&pair.0);
         let translated = pair.1.clone();
-        if cache_translations(&self.cache_context, &[pair])
+        cache_translations(&self.cache_context, &[pair])
             .await
-            .is_ok()
-        {
-            self.persisted_indices.insert(index);
-            self.persisted_translations.insert(normalized, translated);
-        }
+            .ok()?;
+        self.persisted_by_index.insert(index, translated.clone());
+        self.persisted_translations
+            .insert(normalized, translated.clone());
+        Some(TranslationChunk {
+            paragraph_id: chunk.paragraph_id.clone(),
+            text: translated,
+            is_complete: chunk.is_complete,
+        })
     }
 
     #[cfg(test)]
@@ -105,20 +120,22 @@ impl StreamingCacheWriter {
         &mut self,
         chunk: &TranslationChunk,
         pool: &sqlx::Pool<sqlx::Sqlite>,
-    ) {
-        let Some((index, pair)) = self.pending_pair(chunk) else {
-            return;
-        };
+    ) -> Option<TranslationChunk> {
+        let (index, pair) = self.pending_pair(chunk)?;
 
         let normalized = normalize_source(&pair.0);
         let translated = pair.1.clone();
-        if crate::services::cache::cache_translations_with_pool(pool, &self.cache_context, &[pair])
+        crate::services::cache::cache_translations_with_pool(pool, &self.cache_context, &[pair])
             .await
-            .is_ok()
-        {
-            self.persisted_indices.insert(index);
-            self.persisted_translations.insert(normalized, translated);
-        }
+            .ok()?;
+        self.persisted_by_index.insert(index, translated.clone());
+        self.persisted_translations
+            .insert(normalized, translated.clone());
+        Some(TranslationChunk {
+            paragraph_id: chunk.paragraph_id.clone(),
+            text: translated,
+            is_complete: chunk.is_complete,
+        })
     }
 }
 
@@ -167,36 +184,87 @@ fn cached_translation_chunks(
         .iter()
         .enumerate()
         .filter_map(|(index, text)| {
-            text.as_ref().map(|text| TranslationChunk {
-                paragraph_id: encode_paragraph_id(index, has_subtitle),
-                text: text.clone(),
-                is_complete: true,
-            })
+            text.as_ref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| TranslationChunk {
+                    paragraph_id: encode_paragraph_id(index, has_subtitle),
+                    text: text.clone(),
+                    is_complete: true,
+                })
         })
         .collect()
 }
 
-fn build_translation_writes(
+/// The indices of the paragraphs that still have no translation. Only the original tells a
+/// spacer from a missing translation: the substitution rules can reduce a source to nothing
+/// before the cache lookup. Such a body paragraph is reported, because it has no translation
+/// and the chapter cannot be complete. Such a title or subtitle is not: a chapter is complete
+/// without them. `translated` has the slots of the chapter; `translatable` follows `originals`.
+fn unfinished_translation_indices(
+    originals: &[String],
+    translated: &[String],
+    original_indices: Option<&[usize]>,
+    translatable: &[bool],
+    has_subtitle: bool,
+) -> Vec<usize> {
+    let body_offset = if has_subtitle { 2 } else { 1 };
+    originals
+        .iter()
+        .enumerate()
+        .filter_map(|(position, original)| {
+            let index = original_indices.map_or(position, |indices| indices[position]);
+            let expected = translatable[position] || index >= body_offset;
+            (expected && !original.trim().is_empty() && translated[index].trim().is_empty())
+                .then_some(index)
+        })
+        .collect()
+}
+
+/// The paragraphs that a retry sends, with their indices in the chapter. A paragraph that the
+/// substitution rules reduce to nothing is not sent: an answer to it would be stored as the
+/// translation of a text that has none.
+fn retry_requests(indices: Vec<usize>, preprocessed: &[String]) -> (Vec<usize>, Vec<String>) {
+    indices
+        .into_iter()
+        .zip(preprocessed)
+        .filter(|(_, paragraph)| !paragraph.trim().is_empty())
+        .map(|(index, paragraph)| (index, paragraph.clone()))
+        .unzip()
+}
+
+pub(crate) fn build_translation_writes(
     paragraphs: &[String],
     results: &[String],
     has_subtitle: bool,
     original_indices: Option<&[usize]>,
+    translatable: &[bool],
 ) -> (TranslationWriteMode, Vec<TranslationWrite>) {
     let body_offset = if has_subtitle { 2 } else { 1 };
+    // `position` is the place of the paragraph in `paragraphs`. `translatable` has the
+    // same order. It is false for a paragraph that the substitution rules reduce to
+    // nothing, and a missing entry counts as true.
+    let without_translation = |position: usize, body_index: usize, original_text: &str| {
+        if translatable.get(position) == Some(&false) {
+            TranslationWrite::untranslatable(body_index, original_text)
+        } else {
+            TranslationWrite::failed(body_index, original_text)
+        }
+    };
 
     if let Some(indices) = original_indices {
         let writes = indices
             .iter()
             .copied()
             .zip(paragraphs)
-            .filter(|(original_index, _)| *original_index >= body_offset)
-            .map(|(original_index, original_text)| {
+            .enumerate()
+            .filter(|(_, (original_index, _))| *original_index >= body_offset)
+            .map(|(position, (original_index, original_text))| {
                 let body_index = original_index - body_offset;
                 results
                     .get(original_index)
-                    .filter(|translation| !translation.is_empty())
+                    .filter(|translation| !translation.trim().is_empty())
                     .map_or_else(
-                        || TranslationWrite::failed(body_index, original_text),
+                        || without_translation(position, body_index, original_text),
                         |translation| {
                             TranslationWrite::success(body_index, original_text, translation)
                         },
@@ -214,9 +282,9 @@ fn build_translation_writes(
             let body_index = original_index - body_offset;
             results
                 .get(original_index)
-                .filter(|translation| !translation.is_empty())
+                .filter(|translation| !translation.trim().is_empty())
                 .map_or_else(
-                    || TranslationWrite::failed(body_index, original_text),
+                    || without_translation(original_index, body_index, original_text),
                     |translation| TranslationWrite::success(body_index, original_text, translation),
                 )
         })
@@ -227,6 +295,13 @@ fn build_translation_writes(
         },
         writes,
     )
+}
+
+/// The translations that the provider returned for one request and that are not in the
+/// translation cache yet.
+pub(crate) struct CacheWrite {
+    pub(crate) context: TranslationCacheContext,
+    pub(crate) pairs: Vec<(String, String)>,
 }
 
 pub struct StreamingTranslationRequest<'a> {
@@ -250,6 +325,8 @@ struct StreamingPersistenceContext<'a> {
     results: &'a [String],
     has_subtitle: bool,
     original_indices: Option<&'a [usize]>,
+    /// In the order of `paragraphs`: false for a paragraph without translatable text.
+    translatable: &'a [bool],
     model_used: &'a str,
     completion: TranslationCompletion,
 }
@@ -266,6 +343,7 @@ async fn persist_streaming_results(context: StreamingPersistenceContext<'_>) -> 
         context.results,
         context.has_subtitle,
         context.original_indices,
+        context.translatable,
     );
     persist_translations(
         TranslationPersistenceContext {
@@ -280,6 +358,37 @@ async fn persist_streaming_results(context: StreamingPersistenceContext<'_>) -> 
         &writes,
     )
     .await
+}
+
+/// A lookup that fails is an error and not a miss: a miss sends the paragraphs to the
+/// provider, also those whose translation is stored and paid for.
+async fn read_cached_translations(
+    context: &TranslationCacheContext,
+    originals: &[String],
+) -> Result<Vec<Option<String>>, String> {
+    get_cached_translations(context, originals)
+        .await
+        .map_err(|error| format!("번역 캐시를 읽지 못했습니다: {error}"))
+}
+
+/// The payload of the `translation-complete` event. A translation that a Stop ended is
+/// never reported as a success, also when the Stop arrived while its complete result was
+/// saved: the frontend starts follow-up work, such as the next-chapter prefetch, on a
+/// success.
+pub(crate) fn completion_payload(
+    total: usize,
+    failed_count: usize,
+    usage: &TokenUsage,
+    stopped: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "success": failed_count == 0 && !stopped,
+        "total": total,
+        "failed_count": failed_count,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "stopped": stopped
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -441,14 +550,7 @@ pub(crate) fn emit_translation_stopped(
 ) {
     let _ = events.emit(
         "translation-complete",
-        serde_json::json!({
-            "success": false,
-            "total": total,
-            "failed_count": 0,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "stopped": true
-        }),
+        completion_payload(total, 0, usage, true),
     );
 }
 
@@ -466,6 +568,8 @@ pub struct TranslatorService {
     substitutions: String,
     substitution: SubstitutionService,
     use_streaming: bool,
+    /// Makes Reset All report busy while this translation can still write to the database.
+    _work: WorkLease,
 }
 
 struct TranslationChunkAttemptContext<'a, E: TranslationEvents> {
@@ -519,6 +623,7 @@ struct CharacterDictionaryResponse {
 
 impl TranslatorService {
     pub async fn new() -> Result<Self, String> {
+        let work = begin_work(get_pool()?).await?;
         let settings = Self::load_settings().await?;
 
         let provider_identity = [
@@ -534,7 +639,7 @@ impl TranslatorService {
                 let key = settings.api_key.ok_or(
                     "Gemini API 키가 설정되지 않았습니다. 설정에서 API 키를 추가해주세요.",
                 )?;
-                ApiClient::Gemini(GeminiClient::new(vec![key], settings.model.clone()))
+                ApiClient::Gemini(GeminiClient::new(vec![key], settings.model.clone())?)
             }
             "openrouter" => {
                 let key = settings.api_key.ok_or(
@@ -579,10 +684,11 @@ impl TranslatorService {
             substitutions: settings.substitutions.clone(),
             substitution: SubstitutionService::from_config(&settings.substitutions),
             use_streaming: settings.use_streaming,
+            _work: work,
         })
     }
     async fn load_settings() -> Result<TranslatorSettings, String> {
-        let settings = get_settings().await?;
+        let settings = load_settings().await?;
         build_translator_settings_from_records(&settings)
     }
 
@@ -600,13 +706,13 @@ impl TranslatorService {
         novel_id: &str,
         additional_note: Option<&str>,
         has_subtitle: bool,
-    ) -> (String, TranslationCacheContext) {
-        let dictionary_note = get_novel_character_dictionary(site, novel_id)
+    ) -> Result<(String, TranslationCacheContext), String> {
+        // The dictionary is a part of the cache fingerprint. Without it every lookup
+        // misses, and the stored translations of the chapter are requested again.
+        let dictionary = get_novel_character_dictionary(site, novel_id)
             .await
-            .ok()
-            .map(|entries| format_character_dictionary_note(&entries))
-            .filter(|note| !note.is_empty())
-            .unwrap_or_default();
+            .map_err(|error| format!("캐릭터 사전을 읽지 못했습니다: {error}"))?;
+        let dictionary_note = format_character_dictionary_note(&dictionary);
         let additional_note = additional_note.unwrap_or_default();
         let full_note = compose_note(
             &self.translation_note,
@@ -626,10 +732,10 @@ impl TranslatorService {
                 substitutions: &self.substitutions,
                 has_subtitle,
             });
-        (
+        Ok((
             prompt,
             TranslationCacheContext::new(site, novel_id, &context_fingerprint),
-        )
+        ))
     }
 
     pub async fn translate_paragraphs(
@@ -640,18 +746,53 @@ impl TranslatorService {
         has_subtitle: bool,
         note: Option<&str>,
     ) -> Result<Vec<String>, String> {
+        let (results, cache_write) = self
+            .translate_paragraphs_without_caching(site, novel_id, paragraphs, has_subtitle, note)
+            .await?;
+        if let Some(cache_write) = cache_write {
+            cache_translations(&cache_write.context, &cache_write.pairs)
+                .await
+                .ok();
+        }
+        Ok(results)
+    }
+
+    /// The translations of `paragraphs` when the cache holds all of them. Sends nothing.
+    pub(crate) async fn fully_cached_translations(
+        &self,
+        site: &str,
+        novel_id: &str,
+        paragraphs: &[String],
+        has_subtitle: bool,
+    ) -> Result<Option<Vec<String>>, String> {
+        let preprocessed = self.substitution.apply_to_paragraphs(paragraphs);
+        let (_, cache_context) = self
+            .build_prompt_and_context(site, novel_id, None, has_subtitle)
+            .await?;
+        let cached = read_cached_translations(&cache_context, &preprocessed).await?;
+        Ok(cached.into_iter().collect())
+    }
+
+    /// `translate_paragraphs` without its cache write. The caller writes the returned
+    /// `CacheWrite`, so it can see a failed write and decide when the write is allowed.
+    pub(crate) async fn translate_paragraphs_without_caching(
+        &mut self,
+        site: &str,
+        novel_id: &str,
+        paragraphs: &[String],
+        has_subtitle: bool,
+        note: Option<&str>,
+    ) -> Result<(Vec<String>, Option<CacheWrite>), String> {
         if paragraphs.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         }
 
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
         let (prompt, cache_context) = self
             .build_prompt_and_context(site, novel_id, note, has_subtitle)
-            .await;
+            .await?;
 
-        let cached = get_cached_translations(&cache_context, &preprocessed)
-            .await
-            .unwrap_or_else(|_| vec![None; preprocessed.len()]);
+        let cached = read_cached_translations(&cache_context, &preprocessed).await?;
 
         let mut uncached_indices: Vec<usize> = Vec::new();
         let mut uncached_paragraphs: Vec<String> = Vec::new();
@@ -664,6 +805,7 @@ impl TranslatorService {
         }
 
         let mut results: Vec<String> = cached.into_iter().map(|c| c.unwrap_or_default()).collect();
+        let mut cache_write = None;
 
         if !uncached_paragraphs.is_empty() {
             let translated = match &mut self.client {
@@ -699,7 +841,7 @@ impl TranslatorService {
                 }
             };
 
-            let postprocessed: Vec<String> = self.substitution.apply_to_paragraphs(&translated);
+            let postprocessed = self.substitution.apply_to_translations(&translated);
 
             let mut pairs: Vec<(String, String)> = Vec::new();
             for (i, trans) in uncached_indices.iter().zip(postprocessed.iter()) {
@@ -711,10 +853,13 @@ impl TranslatorService {
                 ));
             }
 
-            cache_translations(&cache_context, &pairs).await.ok();
+            cache_write = Some(CacheWrite {
+                context: cache_context,
+                pairs,
+            });
         }
 
-        Ok(results)
+        Ok((results, cache_write))
     }
 
     pub async fn translate_text(
@@ -745,7 +890,7 @@ impl TranslatorService {
         request: StreamingTranslationRequest<'_>,
         events: &E,
         gate: &TranslationGate,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<StreamingTranslationResult, String> {
         let StreamingTranslationRequest {
             site,
             novel_id,
@@ -758,13 +903,20 @@ impl TranslatorService {
             canonical_result_length,
         } = request;
         if paragraphs.is_empty() {
-            return Ok(vec![]);
+            return Ok(StreamingTranslationResult {
+                translated: vec![],
+                success: !gate.stopped(),
+            });
         }
 
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
+        let translatable: Vec<bool> = preprocessed
+            .iter()
+            .map(|paragraph| !paragraph.trim().is_empty())
+            .collect();
         let (prompt, cache_context) = self
             .build_prompt_and_context(site, novel_id, note, has_subtitle)
-            .await;
+            .await?;
 
         let persistence_indices = original_indices.clone();
         // If original_indices provided (retry mode), skip cache and use provided indices
@@ -782,20 +934,18 @@ impl TranslatorService {
                 {
                     return Err("재시도 원본 색인이 유효하지 않습니다.".to_string());
                 }
-                let uncached = preprocessed.clone();
+                let (indices, uncached) = retry_requests(indices, &preprocessed);
                 let results = vec![String::new(); result_len];
                 (indices, uncached, results)
             } else {
                 // Normal mode: check cache
-                let cached = get_cached_translations(&cache_context, &preprocessed)
-                    .await
-                    .unwrap_or_else(|_| vec![None; preprocessed.len()]);
+                let cached = read_cached_translations(&cache_context, &preprocessed).await?;
 
                 let mut uncached_indices: Vec<usize> = Vec::new();
                 let mut uncached_paragraphs: Vec<String> = Vec::new();
 
                 for (i, (p, c)) in preprocessed.iter().zip(cached.iter()).enumerate() {
-                    let original_preview: String = p.chars().take(30).collect();
+                    let original_preview = format!("{} characters", p.chars().count());
                     let _ = events.emit(
                         "debug-cache",
                         DebugCacheEvent {
@@ -823,6 +973,9 @@ impl TranslatorService {
                 (uncached_indices, uncached_paragraphs, results)
             };
 
+        let mut unpersisted_chunks = Vec::new();
+        let mut stopped = false;
+        let mut total_usage = TokenUsage::default();
         if !uncached_paragraphs.is_empty() {
             // Dynamic chunk sizing: send all at once if small enough
             const MAX_SINGLE_BATCH_CHARS: usize = 50_000; // ~50KB threshold
@@ -835,9 +988,6 @@ impl TranslatorService {
                 FALLBACK_CHUNK_SIZE
             };
             let chunk_count = uncached_paragraphs.len().div_ceil(chunk_size);
-            let mut failed_indices: Vec<usize> = Vec::new();
-            let mut stopped = false;
-            let mut total_usage = TokenUsage::default();
 
             for chunk_idx in 0..chunk_count {
                 let start = chunk_idx * chunk_size;
@@ -996,6 +1146,12 @@ impl TranslatorService {
                     .await
                 };
 
+                // A provider may close or stop after sending usable rows. Later retries submit
+                // only the remaining indices, so the chapter must retain every delivery now.
+                for (&index, text) in &streaming_cache_writer.persisted_by_index {
+                    results[index].clone_from(text);
+                }
+
                 let translate_result = match retry_result {
                     Ok(Some(result)) => Ok(result),
                     Ok(None) => {
@@ -1011,10 +1167,9 @@ impl TranslatorService {
                             total_usage.input_tokens += u.input_tokens;
                             total_usage.output_tokens += u.output_tokens;
                         }
-                        let postprocessed: Vec<String> =
-                            self.substitution.apply_to_paragraphs(&translated);
-                        let mut chunk_failed_indices: Vec<usize> = Vec::new();
+                        let postprocessed = self.substitution.apply_to_translations(&translated);
                         let mut completed_pairs: Vec<(String, String)> = Vec::new();
+                        let mut final_chunks: Vec<(String, TranslationChunk)> = Vec::new();
 
                         if postprocessed.len() < chunk_indices.len() {
                             let missing_count = chunk_indices.len() - postprocessed.len();
@@ -1033,39 +1188,30 @@ impl TranslatorService {
                                 }));
                         }
 
-                        for (local_idx, &orig_idx) in chunk_indices.iter().enumerate() {
-                            if local_idx < postprocessed.len() {
-                                let trans = &postprocessed[local_idx];
+                        for ((&orig_idx, source), trans) in chunk_indices
+                            .iter()
+                            .zip(chunk_paragraphs)
+                            .zip(postprocessed)
+                        {
+                            if trans.trim().is_empty() {
+                                continue;
+                            }
+                            results[orig_idx] = trans.clone();
+                            completed_pairs.push((source.clone(), trans.clone()));
 
-                                if trans.is_empty() && !chunk_paragraphs[local_idx].is_empty() {
-                                    chunk_failed_indices.push(orig_idx);
-                                    eprintln!(
-                                            "[Translator] Empty result for paragraph {} (stream likely interrupted)",
-                                            encode_paragraph_id(orig_idx, has_subtitle)
-                                        );
-                                } else if !trans.is_empty() {
-                                    results[orig_idx] = trans.clone();
-                                    completed_pairs.push((
-                                        chunk_paragraphs[local_idx].clone(),
-                                        trans.clone(),
-                                    ));
-
-                                    if !self.use_streaming {
-                                        let _ = events.emit(
-                                            "translation-chunk",
-                                            TranslationChunk {
-                                                paragraph_id: encode_paragraph_id(
-                                                    orig_idx,
-                                                    has_subtitle,
-                                                ),
-                                                text: trans.clone(),
-                                                is_complete: true,
-                                            },
-                                        );
-                                    }
-                                }
-                            } else {
-                                chunk_failed_indices.push(orig_idx);
+                            // A failed streaming cache write leaves a completed paragraph
+                            // for final delivery alongside non-streaming results.
+                            if streaming_cache_writer.persisted_text(orig_idx)
+                                != Some(trans.as_str())
+                            {
+                                final_chunks.push((
+                                    source.clone(),
+                                    TranslationChunk {
+                                        paragraph_id: encode_paragraph_id(orig_idx, has_subtitle),
+                                        text: trans,
+                                        is_complete: true,
+                                    },
+                                ));
                             }
                         }
 
@@ -1074,12 +1220,34 @@ impl TranslatorService {
                             &streaming_cache_writer,
                             &completed_pairs,
                         );
-                        if !pairs.is_empty() {
-                            cache_translations(&cache_context, &pairs).await.ok();
-                        }
-
-                        if !chunk_failed_indices.is_empty() {
-                            failed_indices.extend(chunk_failed_indices);
+                        let written = !pairs.is_empty()
+                            && cache_translations(&cache_context, &pairs).await.is_ok();
+                        // The UI drops an emitted paragraph from its retry list, so a paragraph is
+                        // sent now only if the cache holds its exact text for its source. Pairs that
+                        // share a source collapse to one row, so that check is per paragraph; the
+                        // others wait for persistence.
+                        for (source, chunk) in final_chunks {
+                            let normalized = normalize_source(&source);
+                            let cached = match pairs.iter().find(|(written_source, _)| {
+                                normalize_source(written_source) == normalized
+                            }) {
+                                Some((_, written_text)) if written => *written_text == chunk.text,
+                                _ => {
+                                    streaming_cache_writer.has_persisted_value(&source, &chunk.text)
+                                }
+                            };
+                            if cached {
+                                let _ = events.emit("translation-chunk", chunk);
+                            } else if chapter_number.is_some()
+                                && chunk.paragraph_id.starts_with("p-")
+                            {
+                                unpersisted_chunks.push(chunk);
+                            } else if let Some(index) =
+                                decode_paragraph_id(&chunk.paragraph_id, has_subtitle)
+                            {
+                                // Chapter persistence has no rows for titles or subtitles.
+                                results[index].clear();
+                            }
                         }
                         success = true;
                     }
@@ -1097,7 +1265,6 @@ impl TranslatorService {
                         .clone()
                         .unwrap_or_else(|| "Unknown error".to_string());
                     eprintln!("[Translator] Chunk {} failed: {}", chunk_idx + 1, error_msg);
-                    failed_indices.extend(chunk_indices.iter().cloned());
 
                     let (error_type, title, message) = if error_msg.contains("input_tokens=0")
                         || error_msg.contains("\"input_tokens\": 0")
@@ -1114,19 +1281,7 @@ impl TranslatorService {
                         ("unknown", "번역 오류", error_msg.clone())
                     };
 
-                    let request_preview: String = chunk_paragraphs
-                        .iter()
-                        .take(3)
-                        .map(|p| {
-                            let preview: String = p.chars().take(50).collect();
-                            if p.len() > 50 {
-                                format!("{}...", preview)
-                            } else {
-                                preview
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ");
+                    let request_preview = format!("{} paragraphs", chunk_paragraphs.len());
 
                     let _ = events.emit(
                         "translation-error",
@@ -1140,100 +1295,69 @@ impl TranslatorService {
                     );
                 }
             }
+        }
 
-            let stopped = stopped || gate.stopped();
-            if stopped {
-                let model_used = self.provider_identity().1.to_string();
-                persist_streaming_results(StreamingPersistenceContext {
-                    site,
-                    novel_id,
-                    chapter_number,
-                    content_hash: chapter_content_hash,
-                    paragraphs,
-                    results: &results,
-                    has_subtitle,
-                    original_indices: persistence_indices.as_deref(),
-                    model_used: &model_used,
-                    completion: TranslationCompletion::Clear,
-                })
-                .await?;
-                emit_translation_stopped(events, paragraphs.len(), &total_usage);
-                return Ok(results);
-            }
-
-            if !failed_indices.is_empty() {
-                let _ = events.emit(
-                    "translation-failed-paragraphs",
-                    serde_json::json!({
-                        "failed_indices": failed_indices,
-                        "total": paragraphs.len()
-                    }),
-                );
-            }
-
-            let model_used = self.provider_identity().1.to_string();
-            persist_streaming_results(StreamingPersistenceContext {
-                site,
-                novel_id,
-                chapter_number,
-                content_hash: chapter_content_hash,
-                paragraphs,
-                results: &results,
-                has_subtitle,
-                original_indices: persistence_indices.as_deref(),
-                model_used: &model_used,
-                completion: if failed_indices.is_empty() {
-                    TranslationCompletion::MarkIfComplete
-                } else {
-                    TranslationCompletion::Clear
-                },
-            })
-            .await?;
-            let all_success = failed_indices.is_empty();
-            let _ = events.emit(
-                "translation-complete",
-                serde_json::json!({
-                    "success": all_success,
-                    "total": paragraphs.len(),
-                    "failed_count": failed_indices.len(),
-                    "input_tokens": total_usage.input_tokens,
-                    "output_tokens": total_usage.output_tokens
-                }),
-            );
+        let stopped = stopped || gate.stopped();
+        let failed_indices = if stopped {
+            Vec::new()
         } else {
-            let stopped = gate.stopped();
-            let model_used = self.provider_identity().1.to_string();
-            persist_streaming_results(StreamingPersistenceContext {
-                site,
-                novel_id,
-                chapter_number,
-                content_hash: chapter_content_hash,
+            unfinished_translation_indices(
                 paragraphs,
-                results: &results,
+                &results,
+                persistence_indices.as_deref(),
+                &translatable,
                 has_subtitle,
-                original_indices: persistence_indices.as_deref(),
-                model_used: &model_used,
-                completion: if stopped {
-                    TranslationCompletion::Clear
-                } else {
-                    TranslationCompletion::MarkIfComplete
-                },
-            })
-            .await?;
+            )
+        };
+        if !failed_indices.is_empty() {
             let _ = events.emit(
-                "translation-complete",
+                "translation-failed-paragraphs",
                 serde_json::json!({
-                    "success": !stopped,
-                    "total": paragraphs.len(),
-                    "failed_count": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "stopped": stopped
+                    "failed_indices": failed_indices,
+                    "total": paragraphs.len()
                 }),
             );
         }
 
-        Ok(results)
+        let model_used = self.provider_identity().1.to_string();
+        persist_streaming_results(StreamingPersistenceContext {
+            site,
+            novel_id,
+            chapter_number,
+            content_hash: chapter_content_hash,
+            paragraphs,
+            results: &results,
+            has_subtitle,
+            original_indices: persistence_indices.as_deref(),
+            translatable: &translatable,
+            model_used: &model_used,
+            completion: if !stopped && failed_indices.is_empty() {
+                TranslationCompletion::MarkIfComplete
+            } else {
+                TranslationCompletion::Clear
+            },
+        })
+        .await?;
+        for chunk in unpersisted_chunks {
+            let _ = events.emit("translation-chunk", chunk);
+        }
+
+        // Also counts a Stop that arrived while the result was saved.
+        let stopped = stopped || gate.stopped();
+        let _ = events.emit(
+            "translation-complete",
+            completion_payload(
+                paragraphs.len(),
+                failed_indices.len(),
+                &total_usage,
+                stopped,
+            ),
+        );
+
+        Ok(StreamingTranslationResult {
+            translated: results,
+            success: !stopped && failed_indices.is_empty(),
+        })
     }
 
     pub async fn translate_chapter(
@@ -1246,6 +1370,12 @@ impl TranslatorService {
             translated: vec![],
             model_used: "gemini-2.0-flash".to_string(),
         })
+    }
+
+    /// False when `text` is blank after the substitution rules, so no translation of it
+    /// is ever requested.
+    pub(crate) fn has_translatable_text(&self, text: &str) -> bool {
+        !self.substitution.apply(text).trim().is_empty()
     }
 
     pub fn model_name(&self) -> &str {
@@ -1482,9 +1612,11 @@ fn parse_character_dictionary_candidates(
         return Ok(sanitize_character_dictionary_candidates(entries));
     }
 
+    // The response is not previewed: provider output can echo a credential,
+    // and this error reaches the frontend. The API log keeps the redacted body.
     Err(format!(
-        "고유명사 후보 추출 응답을 파싱하지 못했습니다: {}",
-        normalized.chars().take(200).collect::<String>()
+        "고유명사 후보 추출 응답을 파싱하지 못했습니다 (응답 {}자).",
+        normalized.chars().count()
     ))
 }
 
@@ -1515,6 +1647,7 @@ mod tests {
             Some("stored subtitle -> unchanged".to_string()),
             None,
             Some("stored body text".to_string()),
+            Some("  ".to_string()),
         ];
 
         let chunks = cached_translation_chunks(&cached, true);
@@ -1529,6 +1662,60 @@ mod tests {
         assert_eq!(chunks[2].paragraph_id, "p-2");
         assert_eq!(chunks[2].text, "stored body text");
         assert!(chunks[2].is_complete);
+    }
+
+    #[test]
+    fn unfinished_retry_indices_use_the_original_slots_and_ignore_spacers() {
+        let originals = ["原文四", "  ", "原文一"].map(str::to_string);
+        let translated = ["", "번역", "", "", " "].map(str::to_string);
+        assert_eq!(
+            unfinished_translation_indices(
+                &originals,
+                &translated,
+                Some(&[4, 2, 1]),
+                &[true; 3],
+                false
+            ),
+            [4]
+        );
+    }
+
+    #[test]
+    fn substitutions_preserve_missing_translations_for_cache_and_persistence() {
+        let rules = "^$/대체\n완료/번역됨";
+        let response = r#"<p id="title">제목</p><p id="p-1">완료</p><p id="p-2">미완성"#;
+        let parsed = crate::services::paragraph::parse_translated_paragraphs_by_indices(
+            response,
+            &[0, 1, 2],
+            false,
+        )
+        .unwrap();
+        let results = SubstitutionService::from_config(rules).apply_to_translations(&parsed);
+        assert_eq!(results, ["제목", "번역됨", ""]);
+
+        let originals = ["title", "first", "last"].map(str::to_string);
+        let (_, writes) = build_translation_writes(&originals, &results, false, None, &[true; 3]);
+        assert_eq!(
+            writes,
+            [
+                TranslationWrite::success(0, "first", "번역됨"),
+                TranslationWrite::failed(1, "last"),
+            ]
+        );
+
+        let writer = StreamingCacheWriter::new(
+            TranslationCacheContext::new("syosetu", "novel-1", "model-a"),
+            rules,
+            false,
+            [],
+        );
+        let pairs: Vec<_> = originals.into_iter().zip(results).collect();
+        for streaming in [false, true] {
+            assert_eq!(
+                build_final_cache_pairs(streaming, &writer, &pairs),
+                pairs[..2]
+            );
+        }
     }
 
     #[test]
@@ -1906,12 +2093,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_translation_is_never_reported_as_a_success() {
+        let usage = TokenUsage::default();
+        // A Stop while the complete result was saved: no failed paragraph, but stopped.
+        let stopped = completion_payload(3, 0, &usage, true);
+        assert_eq!(stopped["success"], false);
+        assert_eq!(stopped["stopped"], true);
+
+        let complete = completion_payload(3, 0, &usage, false);
+        assert_eq!(complete["success"], true);
+        assert_eq!(complete["stopped"], false);
+
+        let failed = completion_payload(3, 1, &usage, false);
+        assert_eq!(failed["success"], false);
+        assert_eq!(failed["failed_count"], 1);
+    }
+
+    #[test]
     fn full_persistence_mapping_excludes_title_and_optional_subtitle() {
         let with_subtitle = build_translation_writes(
             &["제목", "부제", "본문 1", "본문 2"].map(str::to_string),
             &["title", "subtitle", "body 1", "body 2"].map(str::to_string),
             true,
             None,
+            &[],
         );
         assert_eq!(
             with_subtitle,
@@ -1929,6 +2134,7 @@ mod tests {
             &["title", "body 1"].map(str::to_string),
             false,
             None,
+            &[],
         );
         assert_eq!(
             without_subtitle,
@@ -1952,6 +2158,7 @@ mod tests {
             ],
             true,
             Some(&[0, 3, 4]),
+            &[],
         );
 
         assert_eq!(
@@ -1963,6 +2170,124 @@ mod tests {
                     TranslationWrite::failed(2, "원래 본문 3"),
                 ],
             )
+        );
+    }
+
+    /// What a retry sends, and the indices that it reports as failed when the provider
+    /// answers everything that was sent.
+    fn retry_plan(
+        indices: Vec<usize>,
+        preprocessed: &[String],
+        has_subtitle: bool,
+    ) -> (Vec<usize>, Vec<String>, Vec<usize>) {
+        let (sent, paragraphs) = retry_requests(indices.clone(), preprocessed);
+        let mut translated = vec![String::new(); indices.iter().max().unwrap() + 1];
+        for index in &sent {
+            translated[*index] = "번역".to_string();
+        }
+        let translatable: Vec<bool> = preprocessed
+            .iter()
+            .map(|paragraph| !paragraph.trim().is_empty())
+            .collect();
+        let originals = vec!["原文".to_string(); indices.len()];
+        let reported = unfinished_translation_indices(
+            &originals,
+            &translated,
+            Some(&indices),
+            &translatable,
+            has_subtitle,
+        );
+        (sent, paragraphs, reported)
+    }
+
+    #[test]
+    fn a_retry_does_not_send_a_paragraph_that_the_rules_reduce_to_nothing() {
+        // The retried paragraphs after the substitution rules, with their indices in the
+        // chapter. A rule that was added since the first run removes the second one.
+        let (indices, paragraphs, left_out) = retry_plan(
+            vec![4, 9, 7],
+            &["本文".to_string(), " ".to_string(), "続き".to_string()],
+            false,
+        );
+
+        assert_eq!(indices, vec![4, 7]);
+        assert_eq!(paragraphs, vec!["本文".to_string(), "続き".to_string()]);
+        // It is reported as not translated, so that the reader can retry it again.
+        assert_eq!(left_out, vec![9]);
+    }
+
+    #[test]
+    fn a_retry_reports_every_paragraph_when_the_rules_leave_nothing_to_send() {
+        let (indices, paragraphs, left_out) =
+            retry_plan(vec![3, 5], &[String::new(), "\u{3000}".to_string()], true);
+
+        assert!(indices.is_empty());
+        assert!(paragraphs.is_empty());
+        assert_eq!(left_out, vec![3, 5]);
+    }
+
+    #[test]
+    fn a_retry_without_a_removed_paragraph_reports_none() {
+        let (indices, paragraphs, left_out) =
+            retry_plan(vec![2, 6], &["本文".to_string(), "続き".to_string()], true);
+
+        assert_eq!(indices, vec![2, 6]);
+        assert_eq!(paragraphs, vec!["本文".to_string(), "続き".to_string()]);
+        assert!(left_out.is_empty());
+    }
+
+    #[test]
+    fn a_retry_does_not_report_a_title_or_a_subtitle_that_the_rules_remove() {
+        // The first run does not report them either, and they have no body row: a
+        // chapter is complete without them.
+        let removed = [String::new(), String::new(), "本文".to_string()];
+
+        let (indices, _, left_out) = retry_plan(vec![0, 1, 5], &removed, true);
+        assert_eq!(indices, vec![5]);
+        assert!(left_out.is_empty());
+
+        // Without a subtitle, index 1 is the first body paragraph.
+        let (indices, _, left_out) = retry_plan(vec![0, 1, 5], &removed, false);
+        assert_eq!(indices, vec![5]);
+        assert_eq!(left_out, vec![1]);
+    }
+
+    #[test]
+    fn a_paragraph_without_translatable_text_is_mapped_to_its_own_write() {
+        let paragraphs = ["제목", "広告", "본문", "실패"].map(str::to_string);
+        // `translatable` follows `paragraphs`. Only the second entry has no text left.
+        let translatable = [true, false, true, true];
+        let full = build_translation_writes(
+            &paragraphs,
+            &["title", "", "body", ""].map(str::to_string),
+            false,
+            None,
+            &translatable,
+        );
+        assert_eq!(
+            full.1,
+            vec![
+                TranslationWrite::untranslatable(0, "広告"),
+                TranslationWrite::success(1, "본문", "body"),
+                TranslationWrite::failed(2, "실패"),
+            ]
+        );
+
+        // A retry sends a part of the chapter: the flags follow the sent paragraphs,
+        // not the indices of the chapter.
+        let retry = build_translation_writes(
+            &["広告", "실패"].map(str::to_string),
+            &vec![String::new(); 4],
+            false,
+            Some(&[1, 3]),
+            &[false, true],
+        );
+        assert_eq!(
+            retry.1,
+            vec![
+                TranslationWrite::untranslatable(0, "広告"),
+                TranslationWrite::failed(2, "실패"),
+            ]
         );
     }
 
@@ -2327,5 +2652,1619 @@ mod tests {
         let error =
             build_translator_settings_from_records(&settings).expect_err("malformed providers");
         assert!(error.contains("llm_providers"));
+    }
+
+    #[tokio::test]
+    async fn dictionary_parse_error_never_previews_an_echoed_key() {
+        use crate::services::api_logger::{get_api_log_detail_with_pool, get_api_logs_with_pool};
+        use crate::services::mock_http::{
+            json_escaped, json_reveals, mixed_json_escaped, reveals, serve_once,
+        };
+        const FAKE_KEY: &str = "AIzaFakeDictionaryKey-153";
+        let pool = crate::db::shared_test_pool().await;
+
+        let wrap = |text: String| {
+            serde_json::json!({
+                "candidates": [{ "content": { "parts": [{ "text": text }] } }]
+            })
+            .to_string()
+        };
+        let bodies = [
+            wrap(format!("not json {FAKE_KEY}")),
+            // Serializing a literal `A` escape doubles its backslash.
+            wrap(format!("not json {}", json_escaped(FAKE_KEY))),
+            wrap(format!("{}{FAKE_KEY}", "x".repeat(190))),
+            format!(
+                r#"{{"candidates":[{{"content":{{"parts":[{{"text":"not json {}"}}]}}}}]}}"#,
+                mixed_json_escaped(FAKE_KEY)
+            ),
+        ];
+        for (index, body) in bodies.iter().enumerate() {
+            let model = format!("issue153-dictionary-{index}");
+            let (base_url, _request) = serve_once(200, "application/json", body).await;
+            let mut service = TranslatorService {
+                client: ApiClient::Gemini(GeminiClient::with_base_url(
+                    vec![FAKE_KEY.to_string()],
+                    &model,
+                    base_url,
+                )),
+                provider_identity: String::new(),
+                system_prompt: String::new(),
+                translation_note: String::new(),
+                substitutions: String::new(),
+                substitution: SubstitutionService::from_config(""),
+                use_streaming: false,
+                _work: WorkLease::none(),
+            };
+
+            let error = service
+                .extract_character_dictionary_candidates(
+                    "syosetu",
+                    "n1234",
+                    1,
+                    "제목",
+                    None,
+                    &["周は笑った。".to_string()],
+                    &["아마네는 웃었다.".to_string()],
+                )
+                .await
+                .expect_err("unparseable dictionary response");
+
+            assert!(!reveals(&error, FAKE_KEY), "error reveals the key: {error}");
+            assert!(
+                !error.contains(&FAKE_KEY[..8]),
+                "error holds part of the key: {error}"
+            );
+            assert!(
+                error.contains("고유명사 후보 추출 응답을 파싱하지 못했습니다"),
+                "error lost its meaning: {error}"
+            );
+
+            let mut stored = None;
+            for _ in 0..200 {
+                let logs = get_api_logs_with_pool(pool, "all", 1_000, 0)
+                    .await
+                    .expect("list api logs");
+                if let Some(log) = logs.iter().find(|log| log.model.as_deref() == Some(&model)) {
+                    stored = Some(
+                        get_api_log_detail_with_pool(pool, &log.id)
+                            .await
+                            .expect("api log detail"),
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stored = stored.unwrap_or_else(|| panic!("no api log stored for {model}"));
+            let response = stored.response_body.expect("stored response body");
+            serde_json::from_str::<serde_json::Value>(&response)
+                .unwrap_or_else(|e| panic!("stored response is not JSON ({e}): {response}"));
+            assert!(
+                !json_reveals(&response, FAKE_KEY),
+                "stored response {index} reveals the key: {response}"
+            );
+            assert!(
+                response.contains("not json") || response.contains("xxxx"),
+                "stored response lost its content: {response}"
+            );
+        }
+    }
+
+    mod retry_stream_contract {
+        use super::*;
+        use crate::services::mock_http::serve_once;
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+
+        const SITE: &str = "syosetu";
+
+        fn gemini_response(text: &str) -> String {
+            serde_json::json!({
+                "candidates": [{ "content": { "parts": [{ "text": text }] } }]
+            })
+            .to_string()
+        }
+
+        fn sse(text: &str) -> String {
+            format!("data: {}\r\n\r\n", gemini_response(text))
+        }
+
+        fn streaming_service(base_url: String, substitutions: &str) -> TranslatorService {
+            TranslatorService {
+                client: ApiClient::Gemini(GeminiClient::with_base_url(
+                    vec!["AIzaFakeRetryKey-156".to_string()],
+                    "issue156-model",
+                    base_url,
+                )),
+                provider_identity: "gemini".to_string(),
+                system_prompt: String::new(),
+                translation_note: String::new(),
+                substitutions: substitutions.to_string(),
+                substitution: SubstitutionService::from_config(substitutions),
+                use_streaming: true,
+                _work: WorkLease::none(),
+            }
+        }
+
+        fn capture(
+            app: &tauri::App<tauri::test::MockRuntime>,
+            event: &str,
+        ) -> Arc<Mutex<Vec<serde_json::Value>>> {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            app.listen_any(event, move |event| {
+                sink.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(event.payload()).expect("event payload"));
+            });
+            seen
+        }
+
+        /// Last text the UI received for each paragraph id, in arrival order.
+        fn displayed(chunks: &Arc<Mutex<Vec<serde_json::Value>>>) -> Vec<(String, String)> {
+            let mut shown: Vec<(String, String)> = Vec::new();
+            for chunk in chunks.lock().unwrap().iter() {
+                let id = chunk["paragraph_id"].as_str().unwrap().to_string();
+                let text = chunk["text"].as_str().unwrap().to_string();
+                match shown.iter_mut().find(|(seen, _)| *seen == id) {
+                    Some(entry) => entry.1 = text,
+                    None => shown.push((id, text)),
+                }
+            }
+            shown
+        }
+
+        fn full_request<'a>(
+            novel_id: &'a str,
+            paragraphs: &'a [String],
+        ) -> StreamingTranslationRequest<'a> {
+            StreamingTranslationRequest {
+                site: SITE,
+                novel_id,
+                paragraphs,
+                has_subtitle: false,
+                note: None,
+                original_indices: None,
+                chapter_number: None,
+                content_hash: None,
+                canonical_result_length: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn streaming_result_preserves_slots_and_reports_a_partial_response() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let response = sse(r#"<p id="title">제목</p></main>"#);
+            let (base_url, _request) = serve_once(200, "text/event-stream", &response).await;
+            let mut service = streaming_service(base_url, "");
+            let app = tauri::test::mock_app();
+            let paragraphs = ["原題", "", "原文"].map(str::to_string);
+
+            let result = service
+                .translate_paragraphs_streaming(
+                    full_request("issue162-partial", &paragraphs),
+                    app.handle(),
+                    &gate,
+                )
+                .await
+                .expect("partial command result");
+
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::json!({ "translated": ["제목", "", ""], "success": false })
+            );
+        }
+
+        #[tokio::test]
+        async fn source_erased_by_substitution_remains_unfinished_with_or_without_cached_title() {
+            use crate::commands::series::get_completed_chapters;
+
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            let novel_id = "issue162-erased";
+            insert_chapter(novel_id, &["原文"]).await;
+            let response = sse(r#"<p id="title">제목</p></main>"#);
+            let (base_url, _request) = serve_once(200, "text/event-stream", &response).await;
+            let mut service = streaming_service(base_url, "^原文$/");
+            let app = tauri::test::mock_app();
+            let cache = capture(&app, "debug-cache");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let paragraphs = ["原題", "原文"].map(str::to_string);
+
+            for cached_title in [false, true] {
+                // A failed write keeps an earlier translation of the same source. Its presence
+                // must not let this attempt mark the chapter complete.
+                persist_streaming_results(StreamingPersistenceContext {
+                    site: SITE,
+                    novel_id,
+                    chapter_number: Some(2),
+                    content_hash: Some("hash-issue156"),
+                    paragraphs: &paragraphs,
+                    results: &["제목".into(), "이전 번역".into()],
+                    has_subtitle: false,
+                    original_indices: None,
+                    translatable: &[],
+                    model_used: "previous-model",
+                    completion: TranslationCompletion::MarkIfComplete,
+                })
+                .await
+                .expect("persist a prior complete chapter");
+                assert_eq!(
+                    get_completed_chapters(SITE.into(), novel_id.into())
+                        .await
+                        .unwrap(),
+                    [2]
+                );
+                let request = StreamingTranslationRequest {
+                    chapter_number: Some(2),
+                    content_hash: Some("hash-issue156"),
+                    canonical_result_length: Some(paragraphs.len()),
+                    ..full_request(novel_id, &paragraphs)
+                };
+                let result = service
+                    .translate_paragraphs_streaming(request, app.handle(), &gate)
+                    .await
+                    .expect("only the title is translated");
+
+                assert_eq!(cache.lock().unwrap()[0]["cache_hit"], cached_title);
+                cache.lock().unwrap().clear();
+                assert_eq!(result.translated, ["제목", ""]);
+                assert!(!result.success);
+                assert_eq!(
+                    failed.lock().unwrap().pop().unwrap(),
+                    serde_json::json!({ "failed_indices": [1], "total": 2 })
+                );
+                let event = complete.lock().unwrap().pop().unwrap();
+                assert_eq!(event["success"], false);
+                assert_eq!(event["failed_count"], 1);
+                assert!(get_completed_chapters(SITE.into(), novel_id.into())
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+
+            let spacers = ["原題", "", "  "].map(str::to_string);
+            let result = service
+                .translate_paragraphs_streaming(
+                    full_request(novel_id, &spacers),
+                    app.handle(),
+                    &gate,
+                )
+                .await
+                .expect("blank spacers need no translation");
+            assert!(result.success);
+            assert_eq!(result.translated, ["제목", "", ""]);
+            assert!(failed.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn retry_rejects_provider_text_for_a_source_erased_by_substitution() {
+            use crate::commands::series::get_completed_chapters;
+
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            let novel_id = "issue162-erased-retry";
+            insert_chapter(novel_id, &["原文", "続き"]).await;
+            let paragraphs = ["原題", "原文", "続き"].map(str::to_string);
+            persist_streaming_results(StreamingPersistenceContext {
+                site: SITE,
+                novel_id,
+                chapter_number: Some(2),
+                content_hash: Some("hash-issue156"),
+                paragraphs: &paragraphs,
+                results: &["제목".into(), "이전 번역".into(), "뒤".into()],
+                has_subtitle: false,
+                original_indices: None,
+                translatable: &[],
+                model_used: "previous-model",
+                completion: TranslationCompletion::MarkIfComplete,
+            })
+            .await
+            .unwrap();
+
+            let response = sse(r#"<p id="p-1">임의 응답</p><p id="p-2">계속</p></main>"#);
+            for indices in [vec![1, 2], vec![1]] {
+                let (base, request) = serve_once(200, "text/event-stream", &response).await;
+                let mut service = streaming_service(base, "^原文$/");
+                let app = tauri::test::mock_app();
+                let chunks = capture(&app, "translation-chunk");
+                let failed = capture(&app, "translation-failed-paragraphs");
+                let retry = StreamingTranslationRequest {
+                    chapter_number: Some(2),
+                    content_hash: Some("hash-issue156"),
+                    canonical_result_length: Some(paragraphs.len()),
+                    original_indices: Some(indices.clone()),
+                    ..full_request(novel_id, &paragraphs[1..=indices.len()])
+                };
+                let result = service
+                    .translate_paragraphs_streaming(retry, app.handle(), &gate)
+                    .await
+                    .unwrap();
+                assert!(!result.success);
+                assert!(result.translated[1].is_empty());
+                assert_eq!(
+                    failed.lock().unwrap()[0]["failed_indices"],
+                    serde_json::json!([1])
+                );
+                if indices.len() == 2 {
+                    assert_eq!(ids(&chunks), ["p-2"]);
+                    assert_eq!(result.translated[2], "계속");
+                } else {
+                    assert!(ids(&chunks).is_empty());
+                    assert!(!request.is_finished());
+                    request.abort();
+                }
+                // The rules leave no text of this paragraph, so its earlier translation is
+                // removed: a later retry of the rest must not count it as translated.
+                assert_eq!(stored_translation(novel_id, 0).await, None);
+                assert_eq!(
+                    stored_translation(novel_id, 1).await.as_deref(),
+                    Some("계속")
+                );
+                assert!(get_completed_chapters(SITE.into(), novel_id.into())
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn streaming_result_reports_a_stop_before_uncached_work() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let mut service =
+                streaming_service(crate::services::mock_http::refused_base_url().await, "");
+            let app = tauri::test::mock_app();
+            let complete = capture(&app, "translation-complete");
+            let paragraphs = ["原題", "原文"].map(str::to_string);
+            gate.control(Owner::Desktop, Control::Stop).unwrap();
+            let result = service
+                .translate_paragraphs_streaming(
+                    full_request("issue162-stopped", &paragraphs),
+                    app.handle(),
+                    &gate,
+                )
+                .await;
+
+            let result = result.expect("stopped command result");
+            assert!(!result.success);
+            assert_eq!(result.translated, ["", ""]);
+            assert_eq!(complete.lock().unwrap()[0]["stopped"], true);
+        }
+
+        #[tokio::test]
+        async fn streaming_result_marks_a_full_cache_hit_successful_unless_stopped() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let novel_id = "issue162-cached";
+            let mut service =
+                streaming_service(crate::services::mock_http::refused_base_url().await, "");
+            let (_, context) = service
+                .build_prompt_and_context(SITE, novel_id, None, false)
+                .await
+                .unwrap();
+            let paragraphs = ["原題", "原文"].map(str::to_string);
+            cache_translations(
+                &context,
+                &[
+                    (paragraphs[0].clone(), "제목".to_string()),
+                    (paragraphs[1].clone(), "본문".to_string()),
+                ],
+            )
+            .await
+            .expect("seed both cache entries");
+            let app = tauri::test::mock_app();
+            let complete = capture(&app, "translation-complete");
+
+            for stopped in [false, true] {
+                if stopped {
+                    gate.control(Owner::Desktop, Control::Stop).unwrap();
+                }
+                let result = service
+                    .translate_paragraphs_streaming(
+                        full_request(novel_id, &paragraphs),
+                        app.handle(),
+                        &gate,
+                    )
+                    .await;
+
+                let result = result.expect("cached command result");
+                assert_eq!(result.translated, ["제목", "본문"]);
+                assert_eq!(result.success, !stopped);
+                let event = complete.lock().unwrap().pop().expect("completion event");
+                assert_eq!(event["stopped"], stopped);
+                assert_eq!(event["success"], result.success);
+            }
+        }
+
+        #[tokio::test]
+        async fn retry_chunks_carry_only_usable_processed_text_when_persistence_rejects() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let novel_id = "issue156-erased";
+            let response = sse(
+                "<p id=\"title\">제목 번역</p>\n<p id=\"p-2\">번역2</p>\n<p id=\"p-4\">번역4</p>\n</main>",
+            );
+            let (base_url, _request) = serve_once(200, "text/event-stream", &response).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let mut service = streaming_service(base_url, "^번역2$/");
+            let sources = [
+                "原題".to_string(),
+                "原文二".to_string(),
+                "原文四".to_string(),
+            ];
+
+            let result = service
+                .translate_paragraphs_streaming(
+                    StreamingTranslationRequest {
+                        site: SITE,
+                        novel_id,
+                        paragraphs: &sources,
+                        has_subtitle: false,
+                        note: None,
+                        original_indices: Some(vec![0, 2, 4]),
+                        // No chapter row exists, so the final persistence step rejects the command.
+                        chapter_number: Some(2),
+                        content_hash: Some("hash-issue156"),
+                        canonical_result_length: Some(5),
+                    },
+                    app.handle(),
+                    &gate,
+                )
+                .await;
+
+            assert_eq!(result.unwrap_err(), "저장할 챕터를 찾을 수 없습니다.");
+            assert_eq!(
+                displayed(&chunks),
+                vec![
+                    ("title".to_string(), "제목 번역".to_string()),
+                    ("p-4".to_string(), "번역4".to_string()),
+                ]
+            );
+            assert_eq!(
+                failed.lock().unwrap().clone(),
+                vec![serde_json::json!({ "failed_indices": [2], "total": 3 })]
+            );
+            let (_, cache_context) = service
+                .build_prompt_and_context(SITE, novel_id, None, false)
+                .await
+                .unwrap();
+            let cached = get_cached_translations(&cache_context, &sources)
+                .await
+                .expect("read cache");
+            assert_eq!(
+                cached,
+                vec![
+                    Some("제목 번역".to_string()),
+                    None,
+                    Some("번역4".to_string())
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn unterminated_final_paragraph_keeps_its_original_retry_index_with_a_subtitle() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let response = sse(
+                "<p id=\"subtitle\">부제 번역</p>\n<p id=\"p-2\">번역2</p>\n<p id=\"p-4\">번역4",
+            );
+            let (base_url, _request) = serve_once(200, "text/event-stream", &response).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let mut service = streaming_service(base_url, "");
+            let sources = [
+                "副題".to_string(),
+                "原文二".to_string(),
+                "原文四".to_string(),
+            ];
+
+            let results = service
+                .translate_paragraphs_streaming(
+                    StreamingTranslationRequest {
+                        site: SITE,
+                        novel_id: "issue156-unterminated",
+                        paragraphs: &sources,
+                        has_subtitle: true,
+                        note: None,
+                        original_indices: Some(vec![1, 3, 5]),
+                        chapter_number: None,
+                        content_hash: None,
+                        canonical_result_length: Some(6),
+                    },
+                    app.handle(),
+                    &gate,
+                )
+                .await
+                .expect("clean end of stream");
+
+            assert!(!results.success);
+            assert_eq!(results.translated[5], "");
+            assert_eq!(
+                failed.lock().unwrap().as_slice(),
+                &[serde_json::json!({ "failed_indices": [5], "total": 3 })]
+            );
+            assert_eq!(complete.lock().unwrap()[0]["success"], false);
+            assert_eq!(
+                displayed(&chunks),
+                vec![
+                    ("subtitle".to_string(), "부제 번역".to_string()),
+                    ("p-2".to_string(), "번역2".to_string()),
+                ]
+            );
+        }
+
+        const CACHE_FAIL_MARK: &str = "#cache-fail";
+
+        /// Makes every cache write of a source ending in CACHE_FAIL_MARK fail; other rows are unaffected.
+        async fn install_cache_failure() {
+            sqlx::query(
+                "CREATE TRIGGER IF NOT EXISTS issue156_reject_marked_cache
+                 BEFORE INSERT ON translation_cache
+                 WHEN NEW.original_text LIKE '%#cache-fail'
+                 BEGIN SELECT RAISE(ABORT, 'injected cache failure'); END",
+            )
+            .execute(crate::db::shared_test_pool().await)
+            .await
+            .expect("install cache failure trigger");
+        }
+
+        /// Stores chapter 2 so that persistence accepts body writes of `body`.
+        async fn insert_chapter(novel_id: &str, body: &[&str]) {
+            let pool = crate::db::shared_test_pool().await;
+            let novel_row =
+                sqlx::query("INSERT INTO novels (site, novel_id, title) VALUES (?, ?, 'Work')")
+                    .bind(SITE)
+                    .bind(novel_id)
+                    .execute(pool)
+                    .await
+                    .expect("insert novel")
+                    .last_insert_rowid();
+            let html: String = body.iter().map(|text| format!("<p>{text}</p>")).collect();
+            sqlx::query(
+                "INSERT INTO chapters (novel_id, chapter_number, chapter_url, original_content, content_hash)
+                 VALUES (?, 2, 'https://example.com/2', ?, 'hash-issue156')",
+            )
+            .bind(novel_row)
+            .bind(html)
+            .execute(pool)
+            .await
+            .expect("insert chapter");
+        }
+
+        async fn stored_translation(novel_id: &str, body_index: i64) -> Option<String> {
+            sqlx::query_scalar(
+                "SELECT translations.translated_text FROM translations
+                 JOIN chapters ON chapters.id = translations.chapter_id
+                 JOIN novels ON novels.id = chapters.novel_id
+                 WHERE novels.novel_id = ? AND translations.paragraph_index = ?",
+            )
+            .bind(novel_id)
+            .bind(body_index)
+            .fetch_optional(crate::db::shared_test_pool().await)
+            .await
+            .expect("read translation")
+        }
+
+        fn gemini_service(base_url: String, substitutions: &str) -> TranslatorService {
+            streaming_service(base_url, substitutions)
+        }
+
+        fn openai_service(base_url: String, substitutions: &str) -> TranslatorService {
+            TranslatorService {
+                client: ApiClient::OpenAICompatible(OpenAICompatibleClient::new_with_base_url(
+                    "sk-fake-issue156".to_string(),
+                    Some("issue156-openai".to_string()),
+                    Some(base_url),
+                    "Custom".to_string(),
+                    "custom".to_string(),
+                )),
+                ..streaming_service(String::new(), substitutions)
+            }
+        }
+
+        async fn openai_response(text: &str, streaming: bool) -> TranslatorService {
+            let (content_type, body) = if streaming {
+                let delta = serde_json::json!({ "choices": [{ "delta": { "content": text } }] });
+                (
+                    "text/event-stream",
+                    format!("data: {delta}\r\n\r\ndata: [DONE]\r\n\r\n"),
+                )
+            } else {
+                let body = serde_json::json!({ "choices": [{ "message": { "content": text } }] });
+                ("application/json", body.to_string())
+            };
+            let (base_url, _request) = serve_once(200, content_type, &body).await;
+            TranslatorService {
+                use_streaming: streaming,
+                ..openai_service(base_url, "^$/대체\n^번역됨$/이중 치환\n^완료$/번역됨")
+            }
+        }
+
+        #[tokio::test]
+        async fn unfinished_tail_stays_out_of_display_cache_and_chapter_completion() {
+            use crate::commands::series::get_completed_chapters;
+
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            for (streaming, novel_id) in [(true, "issue161-sse"), (false, "issue161-json")] {
+                insert_chapter(novel_id, &["原文一", "原文二"]).await;
+                let sources = ["原題", "原文一", "原文二"].map(str::to_string);
+                let request = || StreamingTranslationRequest {
+                    site: SITE,
+                    novel_id,
+                    paragraphs: &sources,
+                    has_subtitle: false,
+                    note: None,
+                    original_indices: None,
+                    chapter_number: Some(2),
+                    content_hash: Some("hash-issue156"),
+                    canonical_result_length: Some(sources.len()),
+                };
+                let app = tauri::test::mock_app();
+                let chunks = capture(&app, "translation-chunk");
+                let failed = capture(&app, "translation-failed-paragraphs");
+                let complete = capture(&app, "translation-complete");
+                let mut service = openai_response(
+                    r#"<p id="title">제목<p id="p-1">완료</p><p id="p-2">미완성</ma"#,
+                    streaming,
+                )
+                .await;
+                let result = service
+                    .translate_paragraphs_streaming(request(), app.handle(), &gate)
+                    .await
+                    .expect("provider ended normally");
+
+                assert!(!result.success);
+                assert_eq!(result.translated, ["제목", "번역됨", ""]);
+                assert_eq!(ids(&chunks), ["title", "p-1"]);
+                assert_eq!(displayed(&chunks)[1].1, "번역됨");
+                assert_eq!(
+                    failed.lock().unwrap().as_slice(),
+                    &[serde_json::json!({ "failed_indices": [2], "total": 3 })]
+                );
+                assert_eq!(complete.lock().unwrap()[0]["success"], false);
+                assert_eq!(complete.lock().unwrap()[0]["failed_count"], 1);
+                let (_, context) = service
+                    .build_prompt_and_context(SITE, novel_id, None, false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    get_cached_translations(&context, &sources).await.unwrap(),
+                    [Some("제목".to_string()), Some("번역됨".to_string()), None]
+                );
+                assert_eq!(
+                    stored_translation(novel_id, 0).await.as_deref(),
+                    Some("번역됨")
+                );
+                assert_eq!(stored_translation(novel_id, 1).await, None);
+                assert!(get_completed_chapters(SITE.into(), novel_id.into())
+                    .await
+                    .unwrap()
+                    .is_empty());
+
+                // A later request can reuse the two completed cache entries verbatim.
+                let mut service = openai_response(r#"<p id="p-2">마지막</main>"#, streaming).await;
+                let result = service
+                    .translate_paragraphs_streaming(request(), app.handle(), &gate)
+                    .await
+                    .expect("complete the remaining paragraph");
+                assert!(result.success);
+                assert_eq!(result.translated, ["제목", "번역됨", "마지막"]);
+                assert_eq!(ids(&chunks), ["title", "p-1", "title", "p-1", "p-2"]);
+                assert_eq!(failed.lock().unwrap().len(), 1);
+                assert_eq!(complete.lock().unwrap()[1]["success"], true);
+                assert_eq!(
+                    stored_translation(novel_id, 1).await.as_deref(),
+                    Some("마지막")
+                );
+                assert_eq!(
+                    get_completed_chapters(SITE.into(), novel_id.into())
+                        .await
+                        .unwrap(),
+                    [2]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn mixed_quotes_leave_an_empty_slot_out_of_the_stream_and_cache() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            let novel_id = "issue161-mixed-quotes";
+            insert_chapter(novel_id, &["原文一", "原文二"]).await;
+            let sources = ["原題", "原文一", "原文二"].map(str::to_string);
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let mut service = openai_response(
+                r#"<p id="title">제목</p><p id="p-1"><p id='p-2'>둘</p><p id="p-2">둘</p>"#,
+                true,
+            )
+            .await;
+            service
+                .translate_paragraphs_streaming(
+                    StreamingTranslationRequest {
+                        site: SITE,
+                        novel_id,
+                        paragraphs: &sources,
+                        has_subtitle: false,
+                        note: None,
+                        original_indices: None,
+                        chapter_number: Some(2),
+                        content_hash: Some("hash-issue156"),
+                        canonical_result_length: Some(sources.len()),
+                    },
+                    app.handle(),
+                    &gate,
+                )
+                .await
+                .unwrap();
+            assert_eq!(ids(&chunks), ["title", "p-2"]);
+            assert_eq!(
+                failed.lock().unwrap()[0]["failed_indices"],
+                serde_json::json!([1])
+            );
+            assert_eq!(complete.lock().unwrap()[0]["success"], false);
+            let (_, context) = service
+                .build_prompt_and_context(SITE, novel_id, None, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                get_cached_translations(&context, &sources).await.unwrap(),
+                [Some("제목".to_string()), None, Some("둘".to_string())]
+            );
+            assert_eq!(stored_translation(novel_id, 0).await, None);
+            assert_eq!(stored_translation(novel_id, 1).await.as_deref(), Some("둘"));
+        }
+
+        #[tokio::test]
+        async fn direct_translation_keeps_missing_and_unfinished_slots_out_of_the_cache() {
+            crate::db::shared_test_pool().await;
+            let novel_id = "issue161-direct";
+            let sources = ["原題", "原文一", "原文二", "原文三"].map(str::to_string);
+            let mut service = openai_response(
+                r#"<p id="title">제목</p><p id="p-2"></p><p id="p-02">완료</p><p id="p-2">중복</p><p id="p-3">미완성"#,
+                false,
+            )
+            .await;
+            let result = service
+                .translate_paragraphs(SITE, novel_id, &sources, false, None)
+                .await
+                .expect("only the requested complete paragraphs");
+            assert_eq!(result, ["제목", "", "번역됨", ""]);
+            let (_, context) = service
+                .build_prompt_and_context(SITE, novel_id, None, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                get_cached_translations(&context, &sources).await.unwrap(),
+                [
+                    Some("제목".to_string()),
+                    None,
+                    Some("번역됨".to_string()),
+                    None
+                ]
+            );
+        }
+
+        /// Retry request for indices 0, 2, 4 of a chapter without a subtitle.
+        async fn run_retry(
+            service: &mut TranslatorService,
+            app: &tauri::App<tauri::test::MockRuntime>,
+            gate: &TranslationGate,
+            novel_id: &str,
+            sources: &[String],
+            chapter_number: Option<u32>,
+        ) -> Result<Vec<String>, String> {
+            run_indexed(
+                service,
+                app,
+                gate,
+                novel_id,
+                sources,
+                &[0, 2, 4],
+                chapter_number,
+            )
+            .await
+        }
+
+        /// Retry request for `indices` of a five-item chapter without a subtitle.
+        async fn run_indexed(
+            service: &mut TranslatorService,
+            app: &tauri::App<tauri::test::MockRuntime>,
+            gate: &TranslationGate,
+            novel_id: &str,
+            sources: &[String],
+            indices: &[usize],
+            chapter_number: Option<u32>,
+        ) -> Result<Vec<String>, String> {
+            service
+                .translate_paragraphs_streaming(
+                    StreamingTranslationRequest {
+                        site: SITE,
+                        novel_id,
+                        paragraphs: sources,
+                        has_subtitle: false,
+                        note: None,
+                        original_indices: Some(indices.to_vec()),
+                        chapter_number,
+                        content_hash: chapter_number.map(|_| "hash-issue156"),
+                        canonical_result_length: Some(5),
+                    },
+                    app.handle(),
+                    gate,
+                )
+                .await
+                .map(|result| result.translated)
+        }
+
+        fn ids(events: &Arc<Mutex<Vec<serde_json::Value>>>) -> Vec<String> {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|chunk| chunk["paragraph_id"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        fn sources(last: &str) -> Vec<String> {
+            vec!["原題".to_string(), "原文二".to_string(), last.to_string()]
+        }
+
+        const COMPLETE_RETRY: &str =
+            "<p id=\"title\">제목 번역</p>\n<p id=\"p-2\">번역2</p>\n<p id=\"p-4\">번역4</p>";
+
+        #[tokio::test]
+        async fn final_only_paragraph_is_not_acknowledged_when_both_writes_fail() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            install_cache_failure().await;
+            let (base_url, _request) =
+                serve_once(200, "text/event-stream", &sse(COMPLETE_RETRY)).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let mut service = gemini_service(base_url, "");
+            let sources = sources(&format!("原文四{CACHE_FAIL_MARK}"));
+
+            // No chapter row: persistence rejects after the final cache write failed.
+            let result = run_retry(
+                &mut service,
+                &app,
+                &gate,
+                "issue156-both-fail",
+                &sources,
+                Some(2),
+            )
+            .await;
+
+            assert_eq!(result, Err("저장할 챕터를 찾을 수 없습니다.".to_string()));
+            assert_eq!(ids(&chunks), vec!["title", "p-2"]);
+        }
+
+        #[tokio::test]
+        async fn final_only_paragraph_is_acknowledged_once_after_its_cache_write() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let (base_url, _request) =
+                serve_once(200, "application/json", &gemini_response(COMPLETE_RETRY)).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let mut service = TranslatorService {
+                use_streaming: false,
+                ..gemini_service(base_url, "")
+            };
+
+            let result = run_retry(
+                &mut service,
+                &app,
+                &gate,
+                "issue156-cache-only",
+                &sources("原文四"),
+                Some(2),
+            )
+            .await;
+
+            assert_eq!(result, Err("저장할 챕터를 찾을 수 없습니다.".to_string()));
+            assert_eq!(ids(&chunks), vec!["title", "p-2", "p-4"]);
+            assert_eq!(
+                displayed(&chunks)[2],
+                ("p-4".to_string(), "번역4".to_string())
+            );
+        }
+
+        #[tokio::test]
+        async fn final_only_paragraph_is_acknowledged_after_persistence_when_its_cache_write_fails()
+        {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            install_cache_failure().await;
+            let novel_id = "issue156-persist-only";
+            let last = format!("原文四{CACHE_FAIL_MARK}");
+            insert_chapter(novel_id, &["原文一", "原文二", "原文三", &last]).await;
+            let (base_url, _request) =
+                serve_once(200, "text/event-stream", &sse(COMPLETE_RETRY)).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let complete = capture(&app, "translation-complete");
+            let mut service = gemini_service(base_url, "");
+
+            let results = run_retry(
+                &mut service,
+                &app,
+                &gate,
+                novel_id,
+                &sources(&last),
+                Some(2),
+            )
+            .await
+            .expect("persistence succeeds");
+
+            assert_eq!(results[4], "번역4");
+            assert_eq!(
+                stored_translation(novel_id, 3).await.as_deref(),
+                Some("번역4")
+            );
+            assert_eq!(ids(&chunks), vec!["title", "p-2", "p-4"]);
+            assert_eq!(complete.lock().unwrap()[0]["success"], true);
+        }
+
+        #[tokio::test]
+        async fn whitespace_only_processed_text_is_a_failure_and_never_emitted() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let (base_url, _request) = serve_once(
+                200,
+                "text/event-stream",
+                &sse("<p id=\"title\">제목 번역</p>\n<p id=\"p-2\">번역2</p>\n<p id=\"p-4\">번역4</p>\n</main>"),
+            )
+            .await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let mut service = gemini_service(base_url, "^번역2$/ ");
+
+            let results = run_retry(
+                &mut service,
+                &app,
+                &gate,
+                "issue156-whitespace",
+                &sources("原文四"),
+                None,
+            )
+            .await
+            .expect("command result");
+
+            assert_eq!(results[2], "");
+            assert_eq!(ids(&chunks), vec!["title", "p-4"]);
+            assert_eq!(
+                failed.lock().unwrap().clone(),
+                vec![serde_json::json!({ "failed_indices": [2], "total": 3 })]
+            );
+            assert_eq!(complete.lock().unwrap()[0]["success"], false);
+        }
+
+        #[tokio::test]
+        async fn openai_compatible_stream_follows_the_same_chunk_contract() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let delta = |text: &str| {
+                format!(
+                    "data: {}\r\n\r\n",
+                    serde_json::json!({ "choices": [{ "delta": { "content": text } }] })
+                )
+            };
+            let body = format!(
+                "{}{}{}data: [DONE]\r\n\r\n",
+                delta("<p id=\"title\">제목 번역</p>\n"),
+                delta("<p id=\"p-2\">번역2</p>\n"),
+                delta("<p id=\"p-4\">번역4</p>"),
+            );
+            let (base_url, _request) = serve_once(200, "text/event-stream", &body).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let mut service = openai_service(base_url, "^번역2$/");
+
+            run_retry(
+                &mut service,
+                &app,
+                &gate,
+                "issue156-openai",
+                &sources("原文四"),
+                None,
+            )
+            .await
+            .expect("command result");
+
+            assert_eq!(ids(&chunks), vec!["title", "p-4"]);
+            assert_eq!(
+                displayed(&chunks),
+                vec![
+                    ("title".to_string(), "제목 번역".to_string()),
+                    ("p-4".to_string(), "번역4".to_string()),
+                ]
+            );
+            assert_eq!(
+                failed.lock().unwrap().clone(),
+                vec![serde_json::json!({ "failed_indices": [2], "total": 3 })]
+            );
+        }
+
+        #[tokio::test]
+        async fn codex_stream_follows_the_same_chunk_contract() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let event = |value: serde_json::Value| format!("data: {value}\r\n\r\n");
+            let delta = |text: &str| {
+                event(serde_json::json!({ "type": "response.output_text.delta", "delta": text }))
+            };
+            let body = format!(
+                "{}{}{}{}",
+                delta("<p id=\"title\">제목 번역</p>\n"),
+                delta("<p id=\"p-2\">번역2</p>\n"),
+                delta("<p id=\"p-4\">번역4</main>"),
+                event(serde_json::json!({ "type": "response.completed", "response": {} })),
+            );
+            let (base_url, _request) = serve_once(200, "text/event-stream", &body).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let mut service = TranslatorService {
+                client: ApiClient::Codex(CodexClient::with_base_url(
+                    "fake-codex-token-issue156".to_string(),
+                    &base_url,
+                )),
+                ..streaming_service(String::new(), "^번역2$/")
+            };
+
+            run_retry(
+                &mut service,
+                &app,
+                &gate,
+                "issue156-codex",
+                &sources("原文四"),
+                None,
+            )
+            .await
+            .expect("command result");
+
+            assert_eq!(ids(&chunks), vec!["title", "p-4"]);
+            assert_eq!(
+                displayed(&chunks),
+                vec![
+                    ("title".to_string(), "제목 번역".to_string()),
+                    ("p-4".to_string(), "번역4".to_string()),
+                ]
+            );
+            assert_eq!(
+                failed.lock().unwrap().clone(),
+                vec![serde_json::json!({ "failed_indices": [2], "total": 3 })]
+            );
+        }
+
+        /// Two retried paragraphs share one normalized source, so the cache can hold only one
+        /// of their texts. Returns the chunk ids and the cached text for that source.
+        async fn same_source_retry(
+            novel_id: &str,
+            second_source: &str,
+            stream: &str,
+            chapter_body: Option<&[&str]>,
+        ) -> (
+            Result<Vec<String>, String>,
+            Vec<(String, String)>,
+            Option<String>,
+        ) {
+            if let Some(body) = chapter_body {
+                insert_chapter(novel_id, body).await;
+            }
+            // Once B is cached, force the next complete paragraph through final delivery.
+            // Both paragraphs share the same cache key, so only B has a durable copy.
+            sqlx::query(
+                "CREATE TRIGGER IF NOT EXISTS issue156_hold_cached_b
+                 BEFORE UPDATE OF translated_text ON translation_cache
+                 WHEN OLD.novel_id LIKE 'issue156-%' AND OLD.normalized_source = '同文'
+                   AND OLD.translated_text = 'B'
+                 BEGIN SELECT RAISE(ABORT, 'injected cache replacement failure'); END",
+            )
+            .execute(crate::db::shared_test_pool().await)
+            .await
+            .expect("install cache replacement failure trigger");
+            let (base_url, _request) = serve_once(200, "text/event-stream", &sse(stream)).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            let mut service = gemini_service(base_url, "");
+            let sources = vec!["同文".to_string(), second_source.to_string()];
+
+            let result = run_indexed(
+                &mut service,
+                &app,
+                &gate,
+                novel_id,
+                &sources,
+                &[2, 4],
+                Some(2),
+            )
+            .await;
+
+            let (_, cache_context) = service
+                .build_prompt_and_context(SITE, novel_id, None, false)
+                .await
+                .unwrap();
+            let cached = get_cached_translations(&cache_context, &sources[..1])
+                .await
+                .expect("read cache")
+                .remove(0);
+            (result, displayed(&chunks), cached)
+        }
+
+        #[tokio::test]
+        async fn final_candidate_whose_pair_collapsed_away_waits_for_persistence() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+
+            let (result, shown, cached) = same_source_retry(
+                "issue156-collapse-reject",
+                // The trailing space normalizes away, so both rows share one cache key.
+                "同文 ",
+                "<p id=\"p-4\">B</p>\n<p id=\"p-2\">A</p>",
+                None,
+            )
+            .await;
+
+            assert_eq!(result, Err("저장할 챕터를 찾을 수 없습니다.".to_string()));
+            assert_eq!(shown, vec![("p-4".to_string(), "B".to_string())]);
+            assert_eq!(cached.as_deref(), Some("B"));
+        }
+
+        #[tokio::test]
+        async fn final_candidate_whose_pair_collapsed_away_is_sent_after_persistence() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let novel_id = "issue156-collapse-persist";
+
+            let (result, shown, _) = same_source_retry(
+                novel_id,
+                "同文",
+                "<p id=\"p-4\">B</p>\n<p id=\"p-2\">A</p>",
+                Some(&["原文一", "同文", "原文三", "同文"]),
+            )
+            .await;
+
+            result.expect("persistence succeeds");
+            assert_eq!(
+                shown,
+                vec![
+                    ("p-4".to_string(), "B".to_string()),
+                    ("p-2".to_string(), "A".to_string()),
+                ]
+            );
+            assert_eq!(stored_translation(novel_id, 1).await.as_deref(), Some("A"));
+            assert_eq!(stored_translation(novel_id, 3).await.as_deref(), Some("B"));
+        }
+
+        #[tokio::test]
+        async fn final_candidate_with_the_cached_pair_is_sent_without_persistence() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+
+            let (result, shown, cached) = same_source_retry(
+                "issue156-same-text",
+                "同文",
+                "<p id=\"p-4\">B</p>\n<p id=\"p-2\">B</p>",
+                None,
+            )
+            .await;
+
+            assert_eq!(result, Err("저장할 챕터를 찾을 수 없습니다.".to_string()));
+            assert_eq!(
+                shown,
+                vec![
+                    ("p-4".to_string(), "B".to_string()),
+                    ("p-2".to_string(), "B".to_string()),
+                ]
+            );
+            assert_eq!(cached.as_deref(), Some("B"));
+        }
+
+        #[tokio::test]
+        async fn reversed_order_delivers_both_successful_streaming_writes() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+
+            let (result, shown, cached) = same_source_retry(
+                "issue156-collapse-reversed",
+                "同文",
+                "<p id=\"p-2\">A</p>\n<p id=\"p-4\">B</p>",
+                None,
+            )
+            .await;
+
+            assert_eq!(result, Err("저장할 챕터를 찾을 수 없습니다.".to_string()));
+            assert_eq!(
+                shown,
+                vec![
+                    ("p-2".to_string(), "A".to_string()),
+                    ("p-4".to_string(), "B".to_string()),
+                ]
+            );
+            assert_eq!(cached.as_deref(), Some("B"));
+        }
+
+        #[tokio::test]
+        async fn written_collapsed_batch_sends_only_the_pairs_it_cached() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let body = gemini_response(
+                "<p id=\"p-2\">A</p>\n<p id=\"p-3\">C</p>\n<p id=\"p-4\">B</p>\n</main>",
+            );
+            let (base_url, _request) = serve_once(200, "application/json", &body).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let mut service = TranslatorService {
+                use_streaming: false,
+                ..gemini_service(base_url, "")
+            };
+            let sources = vec!["同文".to_string(), "別文".to_string(), "同文".to_string()];
+
+            let result = run_indexed(
+                &mut service,
+                &app,
+                &gate,
+                "issue156-collapse-batch",
+                &sources,
+                &[2, 3, 4],
+                Some(2),
+            )
+            .await;
+
+            assert_eq!(result, Err("저장할 챕터를 찾을 수 없습니다.".to_string()));
+            assert_eq!(
+                displayed(&chunks),
+                vec![
+                    ("p-3".to_string(), "C".to_string()),
+                    ("p-4".to_string(), "B".to_string()),
+                ]
+            );
+        }
+
+        /// Sends a partial response, then disconnects early or waits for the client to cancel.
+        async fn serve_interrupted_stream(first: String, disconnect: bool) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept request");
+                let mut received = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let read = socket.read(&mut buffer).await.expect("read request");
+                    received.extend_from_slice(&buffer[..read]);
+                    let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&received[..end]).into_owned();
+                    let length = crate::services::mock_http::header_value(&head, "content-length")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if received.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    first.len() + 1
+                );
+                socket
+                    .write_all(format!("{head}{first}").as_bytes())
+                    .await
+                    .expect("write first part");
+                if disconnect {
+                    socket.shutdown().await.unwrap();
+                    return;
+                }
+                while socket
+                    .read(&mut buffer)
+                    .await
+                    .map(|read| read > 0)
+                    .unwrap_or(false)
+                {}
+            });
+            base_url
+        }
+
+        async fn interrupted_retry_preserves_deliveries(novel_id: &str, disconnect: bool) {
+            let gate = TranslationGate::default();
+            let job = gate.begin(Owner::Desktop).unwrap();
+            insert_chapter(novel_id, &["一", "二"]).await;
+            let url = serve_interrupted_stream(sse(r#"<p id="p-1">하나</p>"#), disconnect).await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let mut service = gemini_service(url, "");
+            let sources = ["一".into(), "二".into()];
+            let first = run_indexed(
+                &mut service,
+                &app,
+                &gate,
+                novel_id,
+                &sources,
+                &[1, 2],
+                Some(2),
+            );
+            if disconnect {
+                first.await.unwrap();
+            } else {
+                let stop = async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while chunks.lock().unwrap().is_empty() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("first delivery");
+                    gate.control(Owner::Desktop, Control::Stop).unwrap();
+                };
+                let (result, ()) = tokio::join!(first, stop);
+                result.unwrap();
+            }
+            assert_eq!(ids(&chunks), ["p-1"]);
+            assert_eq!(complete.lock().unwrap()[0]["success"], false);
+            assert_eq!(
+                stored_translation(novel_id, 0).await.as_deref(),
+                Some("하나")
+            );
+            assert_eq!(stored_translation(novel_id, 1).await, None);
+            if disconnect {
+                assert_eq!(
+                    failed.lock().unwrap()[0]["failed_indices"],
+                    serde_json::json!([2])
+                );
+            }
+            let completed =
+                || crate::commands::series::get_completed_chapters(SITE.into(), novel_id.into());
+            assert!(completed().await.unwrap().is_empty());
+            let (url, _) = serve_once(
+                200,
+                "text/event-stream",
+                &sse(r#"<p id="p-2">둘</p></main>"#),
+            )
+            .await;
+            let mut next = gemini_service(url, "");
+            drop(job);
+            let _next_job = gate.begin(Owner::Desktop).unwrap();
+            run_indexed(
+                &mut next,
+                &app,
+                &gate,
+                novel_id,
+                &sources[1..],
+                &[2],
+                Some(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ids(&chunks), ["p-1", "p-2"]);
+            assert_eq!(
+                stored_translation(novel_id, 0).await.as_deref(),
+                Some("하나")
+            );
+            assert_eq!(stored_translation(novel_id, 1).await.as_deref(), Some("둘"));
+            assert_eq!(completed().await.unwrap(), [2]);
+        }
+
+        #[tokio::test]
+        async fn stopped_retry_persists_delivered_rows_for_the_remaining_retry() {
+            interrupted_retry_preserves_deliveries("issue156-saved-stop", false).await;
+        }
+
+        #[tokio::test]
+        async fn disconnected_retry_persists_delivered_rows_for_the_remaining_retry() {
+            interrupted_retry_preserves_deliveries("issue156-saved-disconnect", true).await;
+        }
+
+        #[tokio::test]
+        async fn substitution_cannot_fabricate_a_missing_retry_result() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            let novel_id = "issue156-absent";
+            insert_chapter(novel_id, &["一", "二"]).await;
+            let (url, _) = serve_once(
+                200,
+                "text/event-stream",
+                &sse(r#"<p id="p-1">하나</p></main>"#),
+            )
+            .await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let mut service = gemini_service(url, "^$/fabricated");
+            let sources = ["一".into(), "二".into()];
+            run_indexed(
+                &mut service,
+                &app,
+                &gate,
+                novel_id,
+                &sources,
+                &[1, 2],
+                Some(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ids(&chunks), ["p-1"]);
+            assert_eq!(
+                failed.lock().unwrap()[0]["failed_indices"],
+                serde_json::json!([2])
+            );
+            assert_eq!(stored_translation(novel_id, 1).await, None);
+            let (_, context) = service
+                .build_prompt_and_context(SITE, novel_id, None, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                get_cached_translations(&context, &sources).await.unwrap()[1],
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn uncacheable_title_does_not_count_as_a_persisted_body_row() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            install_cache_failure().await;
+            let novel_id = "issue156-uncached-title";
+            insert_chapter(novel_id, &["一"]).await;
+            let (url, _) = serve_once(
+                200,
+                "text/event-stream",
+                &sse(r#"<p id="title">제목</p></main>"#),
+            )
+            .await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let mut service = gemini_service(url, "");
+            let source = format!("題{CACHE_FAIL_MARK}");
+            run_indexed(
+                &mut service,
+                &app,
+                &gate,
+                novel_id,
+                &[source],
+                &[0],
+                Some(2),
+            )
+            .await
+            .unwrap();
+            assert!(ids(&chunks).is_empty());
+            assert_eq!(
+                failed.lock().unwrap()[0]["failed_indices"],
+                serde_json::json!([0])
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_succeeds_without_a_chunk_for_a_title_that_the_rules_remove() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            let novel_id = "erased-title-retry";
+            insert_chapter(novel_id, &["一"]).await;
+            let (url, _) = serve_once(
+                200,
+                "text/event-stream",
+                &sse(r#"<p id="p-1">하나</p></main>"#),
+            )
+            .await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let mut service = gemini_service(url, "^原題$/");
+            let paragraphs = ["原題", "一"].map(str::to_string);
+            run_indexed(
+                &mut service,
+                &app,
+                &gate,
+                novel_id,
+                &paragraphs,
+                &[0, 1],
+                Some(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ids(&chunks), ["p-1"]);
+            assert!(failed.lock().unwrap().is_empty());
+            assert_eq!(complete.lock().unwrap()[0]["success"], true);
+        }
+
+        #[tokio::test]
+        async fn stop_after_usable_progress_keeps_only_cached_paragraphs_acknowledged() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            crate::db::shared_test_pool().await;
+            let base_url = serve_interrupted_stream(
+                sse("<p id=\"title\">제목 번역</p>\n<p id=\"p-2\">번역2</p>\n"),
+                false,
+            )
+            .await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let mut service = gemini_service(base_url, "");
+            let sources = sources("原文四");
+
+            let stopper = async {
+                for _ in 0..500 {
+                    if chunks.lock().unwrap().len() >= 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                gate.control(Owner::Desktop, Control::Stop).unwrap();
+            };
+            let (result, ()) = tokio::join!(
+                run_retry(&mut service, &app, &gate, "issue156-stop", &sources, None),
+                stopper
+            );
+
+            result.expect("stopped command result");
+            assert_eq!(ids(&chunks), vec!["title", "p-2"]);
+            assert!(failed.lock().unwrap().is_empty());
+            assert_eq!(
+                complete.lock().unwrap()[0],
+                serde_json::json!({
+                    "success": false,
+                    "total": 3,
+                    "failed_count": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "stopped": true
+                })
+            );
+            let (_, cache_context) = service
+                .build_prompt_and_context(SITE, "issue156-stop", None, false)
+                .await
+                .unwrap();
+            let cached = get_cached_translations(&cache_context, &sources)
+                .await
+                .expect("read cache");
+            assert_eq!(
+                cached,
+                vec![
+                    Some("제목 번역".to_string()),
+                    Some("번역2".to_string()),
+                    None
+                ]
+            );
+        }
     }
 }

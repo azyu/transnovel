@@ -237,7 +237,7 @@ fn default_use_streaming() -> bool {
 const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api";
 const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com";
+pub(crate) const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com";
 
 fn upsert_setting(settings: &mut Vec<Setting>, key: &str, value: String) {
     if let Some(existing) = settings.iter_mut().find(|setting| setting.key == key) {

@@ -34,4 +34,43 @@ describe('Button', () => {
     expect(spinner).toHaveAttribute('aria-hidden', 'true');
     expect(button?.textContent).toContain('저장');
   });
+
+  const renderGhost = async (theme: 'light' | 'dark') => {
+    useUIStore.setState({ theme });
+    await act(async () => {
+      root.render(<Button variant="ghost" disabled>취소</Button>);
+    });
+    return container.querySelector('button');
+  };
+
+  it('gives the ghost variant dark text and a light hover surface in the light theme', async () => {
+    const button = await renderGhost('light');
+
+    expect(button).toHaveClass(
+      'text-slate-700', 'hover:bg-slate-200', 'hover:text-slate-900',
+      'focus:ring-slate-500', 'focus:ring-offset-slate-50', 'disabled:opacity-50',
+    );
+    expect(button).not.toHaveClass('text-slate-300');
+    expect(button).not.toHaveClass('hover:bg-slate-800');
+    expect(button).not.toHaveClass('hover:text-white');
+  });
+
+  it('gives the ghost variant light text and a dark hover surface in the dark theme', async () => {
+    const button = await renderGhost('dark');
+
+    expect(button).toHaveClass(
+      'text-slate-300', 'hover:bg-slate-800', 'hover:text-white',
+      'focus:ring-slate-500', 'disabled:opacity-50',
+    );
+    expect(button).not.toHaveClass('text-slate-700');
+    expect(button).not.toHaveClass('focus:ring-offset-slate-50');
+  });
+
+  it('restyles a mounted ghost button when the theme changes', async () => {
+    const button = await renderGhost('dark');
+    act(() => useUIStore.setState({ theme: 'light' }));
+
+    expect(button).toHaveClass('text-slate-700');
+    expect(button).not.toHaveClass('text-slate-300');
+  });
 });

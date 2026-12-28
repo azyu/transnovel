@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { isUILanguage, type UILanguage } from '../i18n';
-import type { TabType } from '../types';
+import type { SettingsTab, TabType } from '../types';
 import { isWeb } from '../platform/runtime';
 import { readLocal } from '../utils/storage';
 
@@ -13,6 +13,9 @@ interface ToastData {
 interface UIState {
   currentTab: TabType;
   setTab: (tab: TabType) => void;
+
+  settingsTab: SettingsTab;
+  setSettingsTab: (tab: SettingsTab) => void;
 
   theme: 'dark' | 'light';
   setTheme: (theme: 'dark' | 'light') => void;
@@ -40,6 +43,9 @@ function initialLanguage(): UILanguage {
 export const useUIStore = create<UIState>((set) => ({
   currentTab: 'translation',
   setTab: (tab) => set({ currentTab: tab }),
+
+  settingsTab: 'llm',
+  setSettingsTab: (tab) => set({ settingsTab: tab }),
 
   theme: isWeb && readLocal('transnovel.theme') === 'light' ? 'light' : 'dark',
   setTheme: (theme) => set({ theme }),

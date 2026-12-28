@@ -227,8 +227,8 @@ impl OpenAICompatibleClient {
             return Err(format!("API 오류 ({}): {}", status, response_text));
         }
 
-        let openrouter_response: OpenRouterResponse = serde_json::from_str(&response_text)
-            .map_err(|e| format!("응답 파싱 실패: {}", e))?;
+        let openrouter_response: OpenRouterResponse =
+            serde_json::from_str(&response_text).map_err(|e| format!("응답 파싱 실패: {}", e))?;
 
         if let Some(ref usage) = openrouter_response.usage {
             log_entry.input_tokens = usage.prompt_tokens;
@@ -287,13 +287,14 @@ impl OpenAICompatibleClient {
 
         let start = Instant::now();
 
-        let response = match self.with_provider_headers(self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-        )
+        let response = match self
+            .with_provider_headers(
+                self.client
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .header("Content-Type", "application/json")
+                    .json(&request),
+            )
             .send()
             .await
         {
@@ -334,8 +335,8 @@ impl OpenAICompatibleClient {
             return Err(format!("API 오류 ({}): {}", status, response_text));
         }
 
-        let openrouter_response: OpenRouterResponse = serde_json::from_str(&response_text)
-            .map_err(|e| format!("응답 파싱 실패: {}", e))?;
+        let openrouter_response: OpenRouterResponse =
+            serde_json::from_str(&response_text).map_err(|e| format!("응답 파싱 실패: {}", e))?;
 
         if let Some(ref usage) = openrouter_response.usage {
             log_entry.input_tokens = usage.prompt_tokens;
@@ -406,13 +407,14 @@ impl OpenAICompatibleClient {
 
         let start = Instant::now();
 
-        let response = match self.with_provider_headers(self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-        )
+        let response = match self
+            .with_provider_headers(
+                self.client
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .header("Content-Type", "application/json")
+                    .json(&request),
+            )
             .send()
             .await
         {
@@ -609,8 +611,9 @@ async fn apply_openai_compatible_delta<E: TranslationEvents>(
             if let Some(chunk) =
                 accept_streamed_chunk(chunk, original_indices, has_subtitle, emitted_indices)
             {
-                cache_writer.cache_completed_chunk(&chunk).await;
-                let _ = events.emit("translation-chunk", chunk);
+                if let Some(chunk) = cache_writer.cache_completed_chunk(&chunk).await {
+                    let _ = events.emit("translation-chunk", chunk);
+                }
             }
         }
     }
