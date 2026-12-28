@@ -274,6 +274,39 @@ pub fn get_pool() -> Result<&'static Pool<Sqlite>, String> {
         .ok_or_else(|| "DB not initialized".to_string())
 }
 
+/// Installs a disposable in-memory database as the global pool for tests that
+/// exercise code paths calling `get_pool()`. Pooled connections can close with
+/// the runtime of the test that opened them; the keeper connection holds the
+/// shared in-memory database open until the test process exits.
+#[cfg(test)]
+pub(crate) async fn shared_test_pool() -> &'static Pool<Sqlite> {
+    use sqlx::ConnectOptions;
+
+    static KEEPER: OnceLock<std::sync::Mutex<sqlx::SqliteConnection>> = OnceLock::new();
+    static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    READY
+        .get_or_init(|| async {
+            let options = sqlite_connect_options("sqlite::memory:").expect("SQLite options");
+            let keeper = options.connect().await.expect("keeper connection");
+            if KEEPER.set(std::sync::Mutex::new(keeper)).is_err() {
+                panic!("keeper connection is only set by shared_test_pool");
+            }
+            let pool = SqlitePoolOptions::new()
+                .max_connections(5)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .connect_lazy_with(options);
+            initialize_database(&pool)
+                .await
+                .expect("initialize shared test database");
+            DB_POOL
+                .set(pool)
+                .expect("global pool is only set by shared_test_pool in tests");
+        })
+        .await;
+    get_pool().expect("shared test pool")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

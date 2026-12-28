@@ -441,11 +441,12 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
     .ok_or_else(cancelled)
 }
 
-/// The texts that a background translation of `content` sends, and whether they have a
-/// subtitle entry. A chapter without a body paragraph is an error. A parser can find the
+/// The texts that the background and the batch translation of `content` send, and whether
+/// they have a subtitle entry. The interactive flow sends the same, so it reads their
+/// results from the cache. A chapter without a body paragraph is an error. A parser can find the
 /// body element of a page and still return no paragraph, and a store of that would
 /// replace the stored chapter, delete its translations, and mark the chapter as completed.
-fn chapter_texts(content: &ChapterContent) -> Result<(Vec<String>, bool), String> {
+pub(crate) fn chapter_texts(content: &ChapterContent) -> Result<(Vec<String>, bool), String> {
     let body = extract_chapter_paragraphs(&content.content);
     if body.is_empty() {
         return Err("챕터 본문이 비어 있어 미리 번역하지 않았습니다.".to_string());
