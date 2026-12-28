@@ -6,6 +6,9 @@ import { getResetRevision, runSettingsSave } from '../utils/resetAllGate';
 
 type SettingEntry = { key: string; value: string };
 
+// One queue for every user of the hook, so that writes keep the order of the choices.
+let languageSave: Promise<void> = Promise.resolve();
+
 export const loadUILanguageFlow = async (
   invokeFn: typeof invoke,
   setLanguage: (language: UILanguage) => void,
@@ -26,14 +29,19 @@ export const saveUILanguageFlow = async (
   invokeFn: typeof invoke,
   language: UILanguage,
 ) =>
-  runSettingsSave('ui-language', async () => {
-    // The header can outlive a reset in another instance. The choice belongs to this click.
-    const settings = await invokeFn<SettingEntry[]>('get_settings');
-    await invokeFn('set_setting', {
-      resetRevision: getResetRevision(settings),
-      key: 'ui_language',
-      value: language,
+  // The queue is inside the gate, so a save that Reset All held and then resumed is ordered too.
+  runSettingsSave('ui-language', () => {
+    const save = languageSave.then(async () => {
+      // The header can outlive a reset in another instance. The choice belongs to this click.
+      const settings = await invokeFn<SettingEntry[]>('get_settings');
+      await invokeFn('set_setting', {
+        resetRevision: getResetRevision(settings),
+        key: 'ui_language',
+        value: language,
+      });
     });
+    languageSave = save.catch(() => undefined);
+    return save;
   });
 
 export const useUILanguage = () => {
