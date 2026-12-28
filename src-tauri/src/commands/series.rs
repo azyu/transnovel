@@ -6,11 +6,11 @@ use tauri::{AppHandle, State};
 use crate::db::get_pool;
 use crate::models::novel::TranslationProgress;
 use crate::parsers::get_parser_for_url;
-use crate::services::background_translation::stop_job;
+use crate::services::background_translation::{claim_unfinished_chapter, stop_job};
 use crate::services::chapter_persistence::{
-    extract_chapter_paragraphs as extract_paragraphs, persist_translations, upsert_chapter,
-    ChapterUpsert, TranslationCompletion, TranslationPersistenceContext, TranslationWrite,
-    TranslationWriteMode,
+    extract_chapter_paragraphs as extract_paragraphs, persist_translations,
+    stored_chapter_revisions, upsert_chapter, ChapterUpsert, TranslationCompletion,
+    TranslationPersistenceContext, TranslationWrite, TranslationWriteMode,
 };
 use crate::services::novel_metadata::upsert_novel_metadata;
 use crate::services::translation_control::{
@@ -161,9 +161,26 @@ async fn translate_single_chapter(
     url: &str,
 ) -> Result<Vec<String>, String> {
     let parser = get_parser_for_url(url).ok_or("지원하지 않는 사이트입니다.")?;
-    let content = parser.get_chapter(url).await?;
     let parsed = crate::parsers::ParsedUrl::from_url(url).ok_or("지원하지 않는 URL 형식입니다.")?;
+    let before_fetch = stored_chapter_revisions(&parsed.site, novel_id).await?;
+    let content = parser.get_chapter(url).await?;
     let resolved_chapter_number = content.chapter_number.unwrap_or(chapter_number);
+    let source = ChapterUpsert {
+        site: &parsed.site,
+        novel_id,
+        chapter_number: resolved_chapter_number,
+        chapter_url: url,
+        title: content.title.as_deref(),
+        subtitle: content.subtitle.as_deref(),
+        original_content: &content.content,
+    };
+    // A prefetch may be translating this chapter right now. Wait for its result instead
+    // of paying for the chapter twice.
+    let Some(_chapter_claim) =
+        claim_unfinished_chapter(get_pool()?, source, &before_fetch, || job.gate.stopped()).await?
+    else {
+        return Ok(Vec::new());
+    };
     upsert_novel_metadata(
         &parsed.site,
         novel_id,
@@ -172,16 +189,7 @@ async fn translate_single_chapter(
         None,
     )
     .await?;
-    let persisted_chapter = upsert_chapter(ChapterUpsert {
-        site: &parsed.site,
-        novel_id,
-        chapter_number: resolved_chapter_number,
-        chapter_url: url,
-        title: content.title.as_deref(),
-        subtitle: content.subtitle.as_deref(),
-        original_content: &content.content,
-    })
-    .await?;
+    let persisted_chapter = upsert_chapter(source).await?;
 
     if job.gate.stopped() {
         return Ok(Vec::new());
