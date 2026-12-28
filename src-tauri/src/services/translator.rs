@@ -729,6 +729,22 @@ impl TranslatorService {
         Ok(results)
     }
 
+    /// The translations of `paragraphs` when the cache holds all of them. Sends nothing.
+    pub(crate) async fn fully_cached_translations(
+        &self,
+        site: &str,
+        novel_id: &str,
+        paragraphs: &[String],
+        has_subtitle: bool,
+    ) -> Result<Option<Vec<String>>, String> {
+        let preprocessed = self.substitution.apply_to_paragraphs(paragraphs);
+        let (_, cache_context) = self
+            .build_prompt_and_context(site, novel_id, None, has_subtitle)
+            .await?;
+        let cached = read_cached_translations(&cache_context, &preprocessed).await?;
+        Ok(cached.into_iter().collect())
+    }
+
     /// `translate_paragraphs` without its cache write. The caller writes the returned
     /// `CacheWrite`, so it can see a failed write and decide when the write is allowed.
     pub(crate) async fn translate_paragraphs_without_caching(
