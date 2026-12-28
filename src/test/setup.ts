@@ -1,5 +1,5 @@
 /// <reference types="vitest/jsdom" />
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 import { vi } from 'vitest';
 
 vi.mock('../platform/runtime', () => ({ isWeb: false }));
