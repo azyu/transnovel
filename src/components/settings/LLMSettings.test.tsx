@@ -544,6 +544,47 @@ describe('LLMSettings', () => {
     });
   });
 
+  it.each(['closes', 'closes before the older status arrives'])(
+    'shows the account of a sign-in in the provider modal after the modal %s',
+    async (order) => {
+      const statuses: ((email: string) => void)[] = [];
+      invokeMock.mockImplementation(async (command: string) => {
+        if (command === 'get_settings') {
+          return [{
+            key: 'llm_providers',
+            value: JSON.stringify([{ id: 'p-oauth', type: 'openai-oauth', name: 'Codex', baseUrl: '' }]),
+          }];
+        }
+        if (command === 'check_openai_oauth_status') {
+          return new Promise((resolve) => {
+            statuses.push((email) => resolve({ authenticated: true, email }));
+          });
+        }
+        return undefined;
+      });
+      await act(async () => {
+        root.render(<LLMSettings />);
+      });
+      expect(statuses).toHaveLength(1);
+      if (order === 'closes') await act(async () => statuses[0]('a@example.com'));
+
+      await act(async () => {
+        (container.querySelector('button[aria-label="Codex 수정"]') as HTMLButtonElement).click();
+      });
+      expect(providerModalProps?.isOpen).toBe(true);
+      // The sign-in is stored when it completes, so closing without a save also changes the account.
+      await act(async () => {
+        (providerModalProps as unknown as { onClose: () => void }).onClose();
+      });
+      expect(statuses).toHaveLength(2);
+      await act(async () => statuses[1]('b@example.com'));
+      await act(async () => statuses[0]('a@example.com'));
+
+      expect(container.textContent).toContain('b@example.com');
+      expect(container.textContent).not.toContain('a@example.com');
+    },
+  );
+
   it('saves the loaded provider view without inventing a key', async () => {
     vi.useFakeTimers();
     const viewProviders = [

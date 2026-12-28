@@ -351,6 +351,7 @@ export const LLMSettings: React.FC = () => {
           onEdit={handleEditProvider}
           onDelete={handleDeleteProvider}
           disabled={isLocked}
+          editing={providerModalOpen}
         />
       </div>
 

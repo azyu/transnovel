@@ -9,6 +9,8 @@ interface ProviderListProps {
   onEdit: (provider: ProviderConfig) => void;
   onDelete: (id: string) => void;
   disabled?: boolean;
+  /** While the provider modal is open. A sign-in there can change the account of a provider. */
+  editing?: boolean;
 }
 
 const EditIcon = () => (
@@ -23,7 +25,7 @@ const DeleteIcon = () => (
   </svg>
 );
 
-const OAuthStatusBadge: React.FC<{ providerId: string }> = ({ providerId }) => {
+const OAuthStatusBadge: React.FC<{ providerId: string; editing: boolean }> = ({ providerId, editing }) => {
   const isDark = useUIStore((state) => state.theme) === 'dark';
   const settingsMessages = useSettingsMessages();
   const oauthMessages = settingsMessages.llm.providerList.oauth;
@@ -32,17 +34,24 @@ const OAuthStatusBadge: React.FC<{ providerId: string }> = ({ providerId }) => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
+    if (editing) return;
+    let active = true;
     invoke<{ authenticated: boolean; email: string | null }>('check_openai_oauth_status', { providerId })
       .then((r) => {
+        if (!active) return;
         setStatus(r.authenticated ? 'authenticated' : 'expired');
         setEmail(r.email ?? null);
         setErrorMessage(null);
       })
       .catch((error) => {
+        if (!active) return;
         setStatus('error');
         setErrorMessage(error instanceof Error ? error.message : String(error));
       });
-  }, [providerId]);
+    return () => {
+      active = false;
+    };
+  }, [providerId, editing]);
 
   if (status === 'checking') {
     return <span className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>{oauthMessages.checking}</span>;
@@ -75,6 +84,7 @@ export const ProviderList: React.FC<ProviderListProps> = ({
   onEdit,
   onDelete,
   disabled = false,
+  editing = false,
 }) => {
   const isDark = useUIStore((state) => state.theme) === 'dark';
   const settingsMessages = useSettingsMessages();
@@ -129,7 +139,7 @@ export const ProviderList: React.FC<ProviderListProps> = ({
               
               <span className={`text-xs truncate ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
                 {provider.type === 'openai-oauth' ? (
-                  <OAuthStatusBadge providerId={provider.id} />
+                  <OAuthStatusBadge providerId={provider.id} editing={editing} />
                 ) : (
                   keyStatus(provider)
                 )}
