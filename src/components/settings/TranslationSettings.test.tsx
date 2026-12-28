@@ -98,9 +98,9 @@ describe('TranslationSettings', () => {
         ([command, args]) => command === 'set_setting' && (args as { key: string }).key === key,
       );
 
-    const renderWithStoredValue = async (value: 'true' | 'false') => {
+    const renderWithStoredValue = async (value: 'true' | 'false', others: { key: string; value: string }[] = []) => {
       invokeMock.mockImplementation((async (command: string, args?: { key: string }) => {
-        if (command === 'get_settings') return [{ key, value }];
+        if (command === 'get_settings') return [{ key, value }, ...others];
         if (command === 'set_setting' && args?.key === key) {
           return new Promise<void>((resolve) => {
             finishSave = resolve;
@@ -149,6 +149,14 @@ describe('TranslationSettings', () => {
       await clickPrefetchToggle();
 
       expect(keySaves()).toEqual([['set_setting', { key, value: 'false' }]]);
+    });
+
+    it('sends the reset revision of the loaded settings, without which the backend refuses the save', async () => {
+      await renderWithStoredValue('true', [{ key: 'reset_revision', value: '7' }]);
+
+      await clickPrefetchToggle();
+
+      expect(keySaves()).toEqual([['set_setting', { key, value: 'false', resetRevision: '7' }]]);
     });
 
     it('leaves the key out of the debounced save', async () => {

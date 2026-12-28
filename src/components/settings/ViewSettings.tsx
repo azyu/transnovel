@@ -6,6 +6,7 @@ import { Input } from '../common/Input';
 import { NumberStepper } from '../common/NumberStepper';
 import { Toggle } from '../common/Toggle';
 import { useUIStore } from '../../stores/uiStore';
+import { getResetRevision, runSettingsSave } from '../../utils/resetAllGate';
 import { useSettingsMessages } from './useSettingsMessages';
 
 type DisplayLayout = 'sideBySide' | 'stacked';
@@ -45,6 +46,7 @@ const DEFAULT_CONFIG: ViewConfig = {
 export const ViewSettings: React.FC = () => {
   const { ask, confirmation } = useConfirmation();
   const [isLoaded, setIsLoaded] = useState(false);
+  const [resetRevision, setResetRevision] = useState<string>();
   const [config, setConfig] = useState<ViewConfig>(DEFAULT_CONFIG);
   const loadFailedRef = useRef(false);
   const hasUserEditedRef = useRef(false);
@@ -76,6 +78,7 @@ export const ViewSettings: React.FC = () => {
     const loadSettings = async () => {
       try {
         const settings = await invoke<{ key: string; value: string }[]>('get_settings');
+        setResetRevision(getResetRevision(settings));
         const viewConfig = settings.find(s => s.key === 'view_config');
         if (viewConfig) {
           setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(viewConfig.value) });
@@ -90,7 +93,7 @@ export const ViewSettings: React.FC = () => {
     loadSettings();
   }, []);
 
-  const pendingSaveRef = useRef<(() => void) | null>(null);
+  const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -99,7 +102,7 @@ export const ViewSettings: React.FC = () => {
     if (loadFailedRef.current && !hasUserEditedRef.current) return;
     const save = async () => {
       try {
-        await invoke('set_setting', { key: 'view_config', value: JSON.stringify(config) });
+        await invoke('set_setting', { resetRevision, key: 'view_config', value: JSON.stringify(config) });
         bumpViewConfigVersion();
       } catch (error) {
         console.error('Failed to save view settings:', error);
@@ -107,13 +110,16 @@ export const ViewSettings: React.FC = () => {
     };
     pendingSaveRef.current = save;
     const t = setTimeout(() => {
-      save();
+      void runSettingsSave('view', save);
       pendingSaveRef.current = null;
     }, 300);
     return () => clearTimeout(t);
-  }, [config, isLoaded, bumpViewConfigVersion]);
+  }, [config, isLoaded, bumpViewConfigVersion, resetRevision]);
   useEffect(() => {
-    return () => { pendingSaveRef.current?.(); };
+    return () => {
+      const save = pendingSaveRef.current;
+      if (save) void runSettingsSave('view', save);
+    };
   }, []);
 
   const handleReset = async () => {

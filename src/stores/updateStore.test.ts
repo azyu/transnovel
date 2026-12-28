@@ -82,6 +82,44 @@ describe('useUpdateStore', () => {
     expect(useUpdateStore.getState().status).toBe('installing');
   });
 
+  it('tracks download progress from the install_update channel', async () => {
+    const progress: unknown[] = [];
+    invokeMock.mockImplementation(async (command, args) => {
+      expect(command).toBe('install_update');
+      const { onEvent } = args as {
+        onEvent: { onmessage?: (message: unknown) => void };
+      };
+      const send = (message: unknown) => {
+        onEvent.onmessage?.(message);
+        const { status, downloadedBytes, totalBytes } = useUpdateStore.getState();
+        progress.push({ status, downloadedBytes, totalBytes });
+      };
+      send({ event: 'Started', data: { contentLength: 100 } });
+      send({ event: 'Progress', data: { chunkLength: 40 } });
+      send({ event: 'Progress', data: { chunkLength: 60 } });
+      send({ event: 'Finished' });
+    });
+    useUpdateStore.setState({
+      status: 'available',
+      update: {
+        currentVersion: '0.1.3',
+        version: '0.1.4',
+        body: null,
+      },
+      isDialogOpen: true,
+    });
+
+    await useUpdateStore.getState().installUpdate();
+
+    expect(progress).toEqual([
+      { status: 'downloading', downloadedBytes: 0, totalBytes: 100 },
+      { status: 'downloading', downloadedBytes: 40, totalBytes: 100 },
+      { status: 'downloading', downloadedBytes: 100, totalBytes: 100 },
+      { status: 'installing', downloadedBytes: 100, totalBytes: 100 },
+    ]);
+    expect(useUpdateStore.getState().status).toBe('installing');
+  });
+
   it('does not start installing while translation work is active', async () => {
     useUpdateStore.setState({
       status: 'available',

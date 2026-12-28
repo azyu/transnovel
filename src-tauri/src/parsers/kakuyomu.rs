@@ -3,26 +3,33 @@ use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use super::{fetch_html, NovelParser, ParsedUrl};
 use crate::models::novel::{ChapterContent, ChapterInfo, SeriesInfo};
 
-pub struct KakuyomuParser {
-    url_pattern: Regex,
+static WORK_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https?://kakuyomu\.jp/works/([0-9]+)(?:/episodes/([0-9]+))?/?(?:[?#].*)?$")
+        .expect("static Kakuyomu URL pattern")
+});
+
+pub(crate) fn episode_id<'a>(url: &'a str, novel_id: &str) -> Option<&'a str> {
+    let caps = WORK_URL.captures(url)?;
+    if caps.get(1)?.as_str() != novel_id {
+        return None;
+    }
+    Some(caps.get(2)?.as_str())
 }
+
+pub struct KakuyomuParser;
 
 impl KakuyomuParser {
     pub fn new() -> Self {
-        Self {
-            url_pattern: Regex::new(r"https?://kakuyomu\.jp/works/(\d+)(?:/episodes/(\d+))?/?")
-                .unwrap(),
-        }
+        Self
     }
 
     pub fn parse_url_static(url: &str) -> Option<ParsedUrl> {
-        let pattern =
-            Regex::new(r"https?://kakuyomu\.jp/works/(\d+)(?:/episodes/(\d+))?/?").unwrap();
-        let caps = pattern.captures(url)?;
+        let caps = WORK_URL.captures(url)?;
 
         Some(ParsedUrl {
             site: "kakuyomu".to_string(),
@@ -126,8 +133,13 @@ impl KakuyomuParser {
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| episode_ref.trim_start_matches("Episode:"));
-                if episode_id.is_empty() || !episode_ids.insert(episode_id.to_string()) {
-                    return Err("Kakuyomu 목차에 중복되거나 빈 에피소드 ID가 있습니다.".to_string());
+                if episode_id.is_empty()
+                    || !episode_id.bytes().all(|byte| byte.is_ascii_digit())
+                    || !episode_ids.insert(episode_id.to_string())
+                {
+                    return Err(
+                        "Kakuyomu 목차에 중복되거나 잘못된 에피소드 ID가 있습니다.".to_string()
+                    );
                 }
 
                 let episode_title = episode
@@ -167,7 +179,7 @@ impl KakuyomuParser {
 #[async_trait]
 impl NovelParser for KakuyomuParser {
     fn matches_url(&self, url: &str) -> bool {
-        self.url_pattern.is_match(url)
+        WORK_URL.is_match(url)
     }
 
     async fn get_chapter(&self, url: &str) -> Result<ChapterContent, String> {
@@ -241,6 +253,22 @@ impl NovelParser for KakuyomuParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn episode_identity_requires_a_complete_same_work_url_and_keeps_all_digits() {
+        let id = "99999999999999999999";
+        let url = format!("https://kakuyomu.jp/works/42/episodes/{id}/?ref=list#part");
+        assert_eq!(episode_id(&url, "42"), Some(id));
+        assert_eq!(episode_id(&url, "43"), None);
+        for invalid in [
+            "https://kakuyomu.jp/works/42?next=/episodes/1",
+            "https://example.org/https://kakuyomu.jp/works/42/episodes/1",
+            "https://kakuyomu.jp/works/42/episodes/123abc",
+            "https://kakuyomu.jp/works/42/episodes/1/extra",
+        ] {
+            assert_eq!(episode_id(invalid, "42"), None);
+        }
+    }
 
     #[test]
     fn test_parse_url_with_episode() {
@@ -408,8 +436,8 @@ mod tests {
                     { "__ref": "Episode:2" }
                 ]
             },
-            "Episode:1": { "id": "same", "title": "첫 화" },
-            "Episode:2": { "id": "same", "title": "둘째 화" }
+            "Episode:1": { "id": "10", "title": "첫 화" },
+            "Episode:2": { "id": "10", "title": "둘째 화" }
         });
 
         let error = KakuyomuParser::build_series_info_from_apollo_state(

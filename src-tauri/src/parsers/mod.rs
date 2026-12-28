@@ -23,6 +23,11 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
+    pub(crate) fn has_explicit_chapter(&self, url: &str) -> bool {
+        self.chapter.is_some()
+            || (self.site == "kakuyomu" && kakuyomu::episode_id(url, &self.novel_id).is_some())
+    }
+
     pub fn from_url(url: &str) -> Option<Self> {
         if let Some(parsed) = syosetu::SyosetuParser::parse_url_static(url) {
             return Some(parsed);

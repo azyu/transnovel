@@ -66,6 +66,7 @@ pub(super) enum Command {
         site: String,
         novel_id: String,
         chapter_number: u32,
+        episode_id: Option<String>,
     },
     GetNovelCharacterDictionary {
         site: String,
@@ -204,7 +205,10 @@ async fn dispatch(state: &WebState, command: Command) -> Result<Response, ApiErr
             site,
             novel_id,
             chapter_number,
-        } => response(watchlist::mark_episode_viewed(site, novel_id, chapter_number).await),
+            episode_id,
+        } => response(
+            watchlist::mark_episode_viewed(site, novel_id, chapter_number, episode_id).await,
+        ),
         GetNovelCharacterDictionary { site, novel_id } => {
             response(character_dictionary::get_novel_character_dictionary(site, novel_id).await)
         }
@@ -335,6 +339,48 @@ mod tests {
             "file:///tmp/novels.db",
         ] {
             assert!(source(url.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn the_browser_sends_the_episode_id_of_a_viewed_chapter() {
+        let command = serde_json::from_value(json!({
+            "command": "mark_episode_viewed", "site": "kakuyomu", "novelId": "42",
+            "chapterNumber": 2, "episodeId": "99999999999999999999"
+        }))
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::MarkEpisodeViewed { episode_id: Some(id), .. } if id == "99999999999999999999"
+        ));
+    }
+
+    #[test]
+    fn the_browser_cannot_name_a_credential_or_reset_command() {
+        for command in [
+            "reset_all",
+            "set_setting",
+            "get_api_keys",
+            "add_api_key",
+            "remove_api_key",
+            "prepare_openai_oauth_login",
+            "start_openai_oauth",
+            "start_openai_oauth_draft",
+            "finish_openai_oauth_draft",
+            "check_openai_oauth_status",
+            "sign_out_openai_oauth",
+            "refresh_openai_token",
+            "fetch_gemini_models",
+            "get_api_logs",
+            "clear_cache",
+            "prefetch_chapter_translation",
+            "start_web_server",
+        ] {
+            assert!(
+                serde_json::from_value::<Command>(json!({ "command": command }))
+                    .is_err_and(|error| error.to_string().contains("unknown variant")),
+                "{command}"
+            );
         }
     }
 }

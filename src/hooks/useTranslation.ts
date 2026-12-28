@@ -17,6 +17,8 @@ import type {
   TranslationChunk,
   WatchlistViewedUpdate,
 } from '../types';
+import { isResetAllRunning, resetSensitiveInvoke } from '../utils/resetAllGate';
+import { syncKakuyomuWatchlist } from './useWatchlist';
 
 export const isUpdateInstallationActive = (status: AppUpdateStatus): boolean =>
   status === 'downloading' || status === 'installing';
@@ -26,8 +28,9 @@ export const markViewedChapter = async (
   site: string,
   novelId: string,
   chapterNumber?: number,
+  episodeId?: string,
 ): Promise<WatchlistViewedUpdate | null> => {
-  if (!chapterNumber || chapterNumber < 1) {
+  if (!chapterNumber || chapterNumber < 1 || (site === 'kakuyomu' && !episodeId)) {
     return null;
   }
 
@@ -35,6 +38,7 @@ export const markViewedChapter = async (
     site,
     novelId,
     chapterNumber,
+    ...(episodeId && { episodeId }),
   });
 };
 
@@ -46,13 +50,32 @@ export const markViewedChapter = async (
 export const requestChapterPrefetch = async (
   invokeFn: typeof invoke,
   nextUrl: string | null | undefined,
-  after: { site: string; novelId: string; chapterNumber: number },
+  after: { site: string; novelId: string; chapterNumber: number; episodeId?: string },
 ): Promise<boolean> => {
   if (!nextUrl) {
     return false;
   }
 
   return invokeFn<boolean>('prefetch_chapter_translation', { url: nextUrl, after });
+};
+
+const loadChapterContent = async (url: string) => {
+  try {
+    return await resetSensitiveInvoke<ChapterContent>('parse_chapter', { url });
+  } catch (error) {
+    // The catalog can commit before the body fetch fails. Keep the original fetch error.
+    if (!isResetAllRunning() && useSeriesStore.getState().watchlistItems.some((item) => item.site === 'kakuyomu')) {
+      const work = await invoke<Pick<ChapterContent, 'site' | 'novel_id'>>('parse_url', { url }).catch(() => null);
+      if (work?.site === 'kakuyomu') void syncKakuyomuWatchlist(work.novel_id);
+    }
+    throw error;
+  }
+};
+
+const getChapterList = async (url: string, content: ChapterContent) => {
+  const list = await resetSensitiveInvoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+  if (content.site === 'kakuyomu') void syncKakuyomuWatchlist(content.novel_id);
+  return list;
 };
 
 const formatTokenCount = (count: number): string => {
@@ -124,79 +147,10 @@ export const mergeCharacterDictionaryEntries = (
   return mergedEntries;
 };
 
-export interface CharacterDictionaryReviewContent {
-  site: string;
-  novel_id: string;
-  chapter_number: number;
-  title: string;
-  subtitle: string;
-  translatedTitle?: string;
-  translatedSubtitle?: string;
-  paragraphs: Array<{
-    original: string;
-    translated?: string;
-  }>;
+interface StreamingTranslationResult {
+  translated: string[];
+  success: boolean;
 }
-
-export const createCharacterDictionaryReviewContent = (
-  content: ChapterContent,
-): CharacterDictionaryReviewContent => ({
-  site: content.site,
-  novel_id: content.novel_id,
-  chapter_number: content.chapter_number,
-  title: content.title,
-  subtitle: content.subtitle,
-  translatedTitle: '',
-  translatedSubtitle: '',
-  paragraphs: content.paragraphs.map((paragraph) => ({
-    original: paragraph,
-    translated: '',
-  })),
-});
-
-export const applyTranslationChunkToReviewContent = (
-  content: CharacterDictionaryReviewContent,
-  chunk: TranslationChunk,
-): void => {
-  if (chunk.paragraph_id === 'title') {
-    content.translatedTitle = chunk.text;
-    return;
-  }
-
-  if (chunk.paragraph_id === 'subtitle') {
-    content.translatedSubtitle = chunk.text;
-    return;
-  }
-
-  if (!chunk.paragraph_id.startsWith('p-')) {
-    return;
-  }
-
-  const paragraphNumber = Number.parseInt(chunk.paragraph_id.slice(2), 10);
-  if (!Number.isFinite(paragraphNumber) || paragraphNumber < 1) {
-    return;
-  }
-
-  const paragraph = content.paragraphs[paragraphNumber - 1];
-  if (paragraph) {
-    paragraph.translated = chunk.text;
-  }
-};
-
-export const buildCharacterDictionaryReviewTexts = (
-  content: CharacterDictionaryReviewContent,
-): { originals: string[]; translateds: string[] } => ({
-  originals: [
-    content.title,
-    ...(content.subtitle ? [content.subtitle] : []),
-    ...content.paragraphs.map((paragraph) => paragraph.original),
-  ],
-  translateds: [
-    content.translatedTitle || '',
-    ...(content.subtitle ? [content.translatedSubtitle || ''] : []),
-    ...content.paragraphs.map((paragraph) => paragraph.translated || ''),
-  ],
-});
 
 export const resolveCharacterDictionaryTarget = (
   dictionaryMode: 'review' | 'manual',
@@ -264,7 +218,7 @@ export const useTranslation = () => {
     novelId: string,
     entries: CharacterDictionaryEntry[],
   ) => {
-    return invoke<{ cleared_cache: boolean }>('save_novel_character_dictionary', {
+    return resetSensitiveInvoke<{ cleared_cache: boolean }>('save_novel_character_dictionary', {
       site,
       novelId,
       entries,
@@ -272,52 +226,55 @@ export const useTranslation = () => {
   }, []);
 
   const maybePrepareCharacterDictionaryReview = useCallback(async (
-    content: CharacterDictionaryReviewContent,
+    chapter: ReturnType<typeof useTranslationStore.getState>['chapter'],
+    originals: string[],
+    translateds: string[],
   ) => {
-    if (!(await isAutoProperNounDictionaryEnabled())) {
+    const isCurrentChapter = () => useTranslationStore.getState().chapter === chapter;
+    if (!chapter || chapter.chapterNumber <= 0 || !isCurrentChapter()
+      || translateds.length !== originals.length || translateds.every((text) => !text.trim())
+      || originals.some((text, index) => text.trim() !== '' && !translateds[index].trim())) {
       return;
     }
+    if (!(await isAutoProperNounDictionaryEnabled()) || !isCurrentChapter()) return;
 
-    const existingEntries = await getCharacterDictionary(content.site, content.novel_id);
-    const { originals, translateds } = buildCharacterDictionaryReviewTexts(content);
-
-    if (translateds.every((text) => !text.trim())) {
-      return;
-    }
+    const existingEntries = await getCharacterDictionary(chapter.site, chapter.novelId);
+    if (!isCurrentChapter()) return;
 
     const extractedEntries = await invoke<CharacterDictionaryEntry[]>('extract_character_dictionary_candidates', {
       request: {
-        site: content.site,
-        novelId: content.novel_id,
-        chapterNumber: content.chapter_number,
-        title: content.title,
-        subtitle: content.subtitle || null,
+        site: chapter.site,
+        novelId: chapter.novelId,
+        chapterNumber: chapter.chapterNumber,
+        title: chapter.title,
+        subtitle: chapter.subtitle || null,
         originals,
         translateds,
       },
     });
 
     const entries = filterNewProperNounEntries(existingEntries, extractedEntries);
-    if (entries.length === 0) {
+    if (entries.length === 0 || !isCurrentChapter()) {
       return;
     }
 
     setPendingCharacterDictionaryReview({
-      site: content.site,
-      novel_id: content.novel_id,
-      chapter_number: content.chapter_number,
+      site: chapter.site,
+      novel_id: chapter.novelId,
+      chapter_number: chapter.chapterNumber,
       entries,
     });
     showToast(`새 고유명사 후보 ${entries.length}개를 확인해주세요.`);
   }, [getCharacterDictionary, setPendingCharacterDictionaryReview, showToast]);
 
   const refreshCompletedChapters = useCallback(async (site: string, novelId: string) => {
+    const previousChapterList = useSeriesStore.getState().chapterList;
     const completedChapters = await invoke<number[]>('get_completed_chapters', { site, novelId });
-    // The reader can have opened another work, with its own list, during the read.
+    // The reader can have opened another work, or loaded a newer list, during the read.
     const current = useTranslationStore.getState().chapter;
     const isSameWork = current?.site === site && current.novelId === novelId;
     const currentChapterList = useSeriesStore.getState().chapterList;
-    if (isSameWork && currentChapterList.length > 0) {
+    if (isSameWork && currentChapterList === previousChapterList && currentChapterList.length > 0) {
       setChapterList(currentChapterList.map((ch: Chapter) => ({
         ...ch,
         status: completedChapters.includes(ch.number) ? 'completed' as const : ch.status,
@@ -332,6 +289,7 @@ export const useTranslation = () => {
     site: string,
     novelId: string,
     chapterNumber: number,
+    episodeId: string | undefined,
     nextUrl: string | null,
   ) => {
     if (
@@ -344,7 +302,12 @@ export const useTranslation = () => {
       return;
     }
 
-    void requestChapterPrefetch(invoke, nextUrl, { site, novelId, chapterNumber })
+    void requestChapterPrefetch(invoke, nextUrl, {
+      site,
+      novelId,
+      chapterNumber,
+      ...(episodeId && { episodeId }),
+    })
       .then(async (prefetched) => {
         if (!prefetched) {
           return;
@@ -408,7 +371,7 @@ export const useTranslation = () => {
       }
       // Claim first: the store update runs the subscribers again.
       useTranslationStore.setState({ prefetchRequestedLoadId: loadId });
-      prefetchNextChapter(site, novelId, completedChapter.chapterNumber, nextUrl);
+      prefetchNextChapter(site, novelId, completedChapter.chapterNumber, completedChapter.episodeId, nextUrl);
       return true;
     };
     if (!prefetchWhenReviewIsClosed(useTranslationStore.getState())) {
@@ -420,6 +383,22 @@ export const useTranslation = () => {
     }
   }, [addDebugLog, prefetchNextChapter, refreshCompletedChapters]);
 
+  const markChapterViewed = useCallback(async (content: ChapterContent) => {
+    try {
+      const update = await markViewedChapter(
+        resetSensitiveInvoke, content.site, content.novel_id, content.chapter_number, content.episode_id,
+      );
+      if (update) {
+        markWatchlistEpisodeViewed(
+          update.site, update.novelId, update.chapterNumber, update.remainingNewEpisodeCount, content.episode_id,
+        );
+      }
+    } finally {
+      // Parsing commits a catalog before the separate chapter-list request can finish or fail.
+      if (content.site === 'kakuyomu') void syncKakuyomuWatchlist(content.novel_id);
+    }
+  }, [markWatchlistEpisodeViewed]);
+
   const parseChapter = useCallback(async (url: string) => {
     const loadId = beginChapterLoad();
     ownLoadIdRef.current = loadId;
@@ -428,13 +407,14 @@ export const useTranslation = () => {
     setLoading(true);
     setError(null);
     try {
-      const content = await invoke<ChapterContent>('parse_chapter', { url });
+      const content = await loadChapterContent(url);
       if (isSuperseded()) return;
       setChapterContent({
         site: content.site,
         novel_id: content.novel_id,
         novel_title: content.novel_title,
         chapter_number: content.chapter_number,
+        episode_id: content.episode_id,
         content_hash: content.content_hash,
         title: content.title,
         subtitle: content.subtitle,
@@ -449,24 +429,11 @@ export const useTranslation = () => {
         load_id: loadId,
       });
 
-      const viewedUpdate = await markViewedChapter(
-        invoke,
-        content.site,
-        content.novel_id,
-        content.chapter_number,
-      );
+      await markChapterViewed(content);
       if (isSuperseded()) return;
-      if (viewedUpdate) {
-        markWatchlistEpisodeViewed(
-          viewedUpdate.site,
-          viewedUpdate.novelId,
-          viewedUpdate.chapterNumber,
-          viewedUpdate.remainingNewEpisodeCount,
-        );
-      }
 
       try {
-         const list = await invoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+         const list = await getChapterList(url, content);
          if (isSuperseded()) return;
          const completedChapters = await invoke<number[]>('get_completed_chapters', { site: content.site, novelId: content.novel_id });
          const chaptersWithStatus = list.chapters.map(ch => ({
@@ -488,7 +455,7 @@ export const useTranslation = () => {
     } finally {
       if (ownLoadIdRef.current === loadId) setLoading(false);
     }
-  }, [beginChapterLoad, markWatchlistEpisodeViewed, setChapterContent, setChapterList, showError]);
+  }, [beginChapterLoad, markChapterViewed, setChapterContent, setChapterList, showError]);
 
   const parseAndTranslate = useCallback(async (url: string) => {
     if (useTranslationStore.getState().isTranslating) {
@@ -528,7 +495,7 @@ export const useTranslation = () => {
     setError(null);
     
     try {
-      const content = await invoke<ChapterContent>('parse_chapter', { url });
+      const content = await loadChapterContent(url);
       if (mustAbandon()) return;
       const paragraphs = content.paragraphs.map((p, index) => ({
         id: `p-${index + 1}`,
@@ -541,6 +508,7 @@ export const useTranslation = () => {
         novel_id: content.novel_id,
         novel_title: content.novel_title,
         chapter_number: content.chapter_number,
+        episode_id: content.episode_id,
         content_hash: content.content_hash,
         title: content.title,
         subtitle: content.subtitle,
@@ -551,25 +519,13 @@ export const useTranslation = () => {
         load_id: loadId,
       });
 
-      const viewedUpdate = await markViewedChapter(
-        invoke,
-        content.site,
-        content.novel_id,
-        content.chapter_number,
-      );
+      const loadedChapter = useTranslationStore.getState().chapter;
+      await markChapterViewed(content);
       if (mustAbandon()) return;
-      if (viewedUpdate) {
-        markWatchlistEpisodeViewed(
-          viewedUpdate.site,
-          viewedUpdate.novelId,
-          viewedUpdate.chapterNumber,
-          viewedUpdate.remainingNewEpisodeCount,
-        );
-      }
 
       let list: { chapters: Chapter[] } | undefined;
       try {
-        list = await invoke<{ chapters: Chapter[] }>('get_chapter_list', { url });
+        list = await getChapterList(url, content);
       } catch (e) {
         console.log("Could not fetch chapter list", e);
       }
@@ -580,31 +536,26 @@ export const useTranslation = () => {
       setBatchProgress(null);
       beginUnsentTranslation();
       ownsTranslation = true;
-      const reviewContent = createCharacterDictionaryReviewContent(content);
       
+      // The completion event arrives before the command result, which the review needs.
+      let finishReview: () => void = () => {};
+      const reviewed = new Promise<void>((resolve) => {
+        finishReview = resolve;
+      });
+
       const unlistenChunk = await listen<TranslationChunk>('translation-chunk', (event) => {
         const paragraphId = event.payload.paragraph_id;
-        const translatedPreview = event.payload.text.slice(0, 40) + (event.payload.text.length > 40 ? '...' : '');
-        applyTranslationChunkToReviewContent(reviewContent, event.payload);
+        addDebugLog('chunk', `[${paragraphId}] ${event.payload.text.length} characters`);
         
         if (event.payload.text.trim() === '') {
           addDebugLog('warn', `Empty translation received for [${paragraphId}]`);
         }
         
         if (paragraphId === 'title') {
-          const originalPreview = content.title.slice(0, 30) + (content.title.length > 30 ? '...' : '');
-          addDebugLog('chunk', `[${paragraphId}] title: "${originalPreview}" → "${translatedPreview}"`);
           updateTitleTranslation(event.payload.text, undefined);
         } else if (paragraphId === 'subtitle') {
-          const originalPreview = (content.subtitle ?? '').slice(0, 30) + ((content.subtitle?.length ?? 0) > 30 ? '...' : '');
-          addDebugLog('chunk', `[${paragraphId}] subtitle: "${originalPreview}" → "${translatedPreview}"`);
           updateTitleTranslation(undefined, event.payload.text);
         } else if (paragraphId.startsWith('p-')) {
-          const paragraphNum = parseInt(paragraphId.slice(2), 10);
-          const paragraphIdx = paragraphNum - 1;
-          const original = content.paragraphs[paragraphIdx] ?? '';
-          const originalPreview = original.slice(0, 30) + (original.length > 30 ? '...' : '');
-          addDebugLog('chunk', `[${paragraphId}]: "${originalPreview}" → "${translatedPreview}"`);
           updateParagraphTranslation(paragraphId, event.payload.text);
         } else {
           addDebugLog('warn', `Unknown paragraph_id format: ${paragraphId}`);
@@ -658,20 +609,14 @@ export const useTranslation = () => {
         }
         
         if (content.chapter_number > 0 && success) {
-          const completedChapter = useTranslationStore.getState().chapter;
-          await finishCompletedChapter({
+          // Not awaited: it waits for the command result, which must not wait for this handler.
+          void finishCompletedChapter({
             site: content.site,
             novelId: content.novel_id,
             nextUrl: stopped ? null : content.next_url,
             loadId,
-            completedChapter: completedChapter?.sourceUrl === url ? completedChapter : null,
-            beforePrefetch: async () => {
-              try {
-                await maybePrepareCharacterDictionaryReview(reviewContent);
-              } catch (err) {
-                addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
-              }
-            },
+            completedChapter: loadedChapter,
+            beforePrefetch: () => reviewed,
           });
         } else if (stopped && content.chapter_number > 0) {
           addDebugLog('warn', `Chapter ${content.chapter_number} translation was stopped`);
@@ -737,17 +682,26 @@ export const useTranslation = () => {
       addDebugLog('info', `${url} | Starting translation: ${allTexts.length} items (title + ${content.subtitle ? 'subtitle + ' : ''}${content.paragraphs.length} paragraphs)`);
 
       try {
-        await invoke('translate_paragraphs_streaming', {
+        const result = await invoke<StreamingTranslationResult>('translate_paragraphs_streaming', {
           request: {
             site: content.site,
             novelId: content.novel_id,
             chapterNumber: content.chapter_number,
+            ...(content.episode_id && { episodeId: content.episode_id }),
             contentHash: content.content_hash,
             paragraphs: allTexts,
             hasSubtitle,
           },
         });
+        // Broadcast events can belong to another chapter. Only the command result identifies this translation.
+        const review = result.success
+          ? maybePrepareCharacterDictionaryReview(loadedChapter, allTexts, result.translated).catch((err) => {
+              addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
+            })
+          : Promise.resolve();
+        void review.then(finishReview);
       } catch (err) {
+        finishReview();
         addDebugLog('error', `Translation error: ${err}`);
         removeListeners();
         setIsTranslating(false);
@@ -764,7 +718,7 @@ export const useTranslation = () => {
       showError('번역 실패', errMsg);
       console.error(err);
     }
-  }, [markWatchlistEpisodeViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, beginChapterLoad, beginUnsentTranslation, finishCompletedChapter, translationStatusMessages]);
+  }, [markChapterViewed, setChapterContent, setChapterList, setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, showToast, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, beginChapterLoad, beginUnsentTranslation, finishCompletedChapter, translationStatusMessages]);
 
   const translateText = useCallback(async (site: string, novelId: string, text: string, note?: string) => {
     if (isUpdateInstallationActive(useUpdateStore.getState().status)) {
@@ -815,7 +769,7 @@ export const useTranslation = () => {
     });
     
     try {
-      const result = await invoke<{ translated: string[] }>('translate_paragraphs_streaming', {
+      const result = await invoke<StreamingTranslationResult>('translate_paragraphs_streaming', {
         request: { site, novelId, paragraphs, hasSubtitle, note },
       });
       return result.translated;
@@ -897,14 +851,16 @@ await invoke('start_batch_translation', {
       );
       return;
     }
+    const retryChapter = useTranslationStore.getState().chapter;
     const chapterContent = useTranslationStore.getState().getChapterContent();
     const failedOriginalIndices = useTranslationStore.getState().failedParagraphIndices;
     
-    if (!chapterContent || failedOriginalIndices.length === 0) return;
+    if (!chapterContent || !failedOriginalIndices.length || useTranslationStore.getState().isTranslating) return;
 
     const hasSubtitle = Boolean(chapterContent.subtitle);
     
     const retryTexts: string[] = [];
+    const retryIndices: number[] = [];
     
     failedOriginalIndices.forEach((origIdx) => {
       if (origIdx === 0) {
@@ -914,147 +870,159 @@ await invoke('start_batch_translation', {
       } else {
         const paragraphIdx = hasSubtitle ? origIdx - 2 : origIdx - 1;
         const paragraph = chapterContent.paragraphs[paragraphIdx];
-        if (paragraph?.original) {
-          retryTexts.push(paragraph.original);
-        }
+        if (!paragraph?.original) return;
+        retryTexts.push(paragraph.original);
       }
+      retryIndices.push(origIdx);
     });
 
     if (retryTexts.length === 0) return;
 
-    // The load of the chapter that is retried, not the active load: a navigation that
-    // started before this retry must keep the retry from scheduling a prefetch.
-    const retriedChapter = useTranslationStore.getState().chapter;
+    // setChapterContent replaces the chapter object, so identity marks the chapter this retry belongs to.
+    const isRetryChapter = () => useTranslationStore.getState().chapter === retryChapter;
+    // The backend emits a chunk only for processed text it cached or returned as a final result, so a chunk confirms success.
+    const translatedIndices = new Set<number>();
+    let failureReported = false;
+    let finished = false;
+    const unlisteners: (() => void)[] = [];
+    // The failed list stays untouched until the run ends; isTranslating hides the retry action meanwhile.
+    const finishRetry = (remaining: number[]) => {
+      if (finished) return;
+      finished = true;
+      unlisteners.forEach((unlisten) => unlisten());
+      if (isRetryChapter()) {
+        setFailedParagraphIndices(remaining);
+        setIsTranslating(false);
+      }
+    };
+    const untranslatedIndices = () => retryIndices.filter((index) => !translatedIndices.has(index));
+    // The backend refuses the candidate extraction until the retry command has returned.
+    let commandReturned: () => void = () => {};
+    const returned = new Promise<void>((resolve) => {
+      commandReturned = resolve;
+    });
 
     setBatchProgress(null);
     beginUnsentTranslation();
-    clearFailedParagraphIndices();
-
-    const unlistenChunk = await listen<TranslationChunk>('translation-chunk', (event) => {
-      const paragraphId = event.payload.paragraph_id;
-      
-      let originalIdx: number;
-      if (paragraphId === 'title') {
-        originalIdx = 0;
-      } else if (paragraphId === 'subtitle') {
-        originalIdx = 1;
-      } else if (paragraphId.startsWith('p-')) {
-        const pNum = parseInt(paragraphId.slice(2), 10);
-        originalIdx = hasSubtitle ? pNum + 1 : pNum;
-      } else {
-        return;
-      }
-      
-      if (originalIdx === 0) {
-        updateTitleTranslation(event.payload.text, undefined);
-      } else if (originalIdx === 1 && hasSubtitle) {
-        updateTitleTranslation(undefined, event.payload.text);
-      } else {
-        const paragraphIdx = hasSubtitle ? originalIdx - 2 : originalIdx - 1;
-        updateParagraphTranslation(`p-${paragraphIdx + 1}`, event.payload.text);
-      }
-    });
-
-    const unlistenFailed = await listen<{ failed_indices: number[]; total: number }>('translation-failed-paragraphs', (event) => {
-      setFailedParagraphIndices(event.payload.failed_indices);
-      if (event.payload.failed_indices.length > 0) {
-        showError(
-          '일부 번역 실패',
-          `${event.payload.failed_indices.length}개 항목이 여전히 실패했습니다.`
-        );
-      }
-    });
-
-    const unlistenError = await listen<{ error_type: string; title: string; message: string; request_preview?: string; response_preview?: string }>('translation-error', (event) => {
-      const { title, message, request_preview, response_preview } = event.payload;
-      addDebugLog('error', `${title}: ${message}`);
-      if (request_preview) {
-        addDebugLog('error', `[Request] ${request_preview}`);
-      }
-      if (response_preview) {
-        addDebugLog('error', `[Response] ${response_preview}`);
-      }
-      showError(title, message);
-    });
-
-    const unlistenComplete = await listen<{ success: boolean; stopped?: boolean; total: number; failed_count: number }>('translation-complete', async (event) => {
-      unlistenChunk();
-      unlistenFailed();
-      unlistenError();
-      unlistenComplete();
-      setIsTranslating(false);
-
-      const { success, stopped } = event.payload;
-      if (
-        success
-        && !stopped
-        && useTranslationStore.getState().failedParagraphIndices.length === 0
-        && chapterContent.chapter_number > 0
-      ) {
-        await finishCompletedChapter({
-          site: chapterContent.site,
-          novelId: chapterContent.novel_id,
-          nextUrl: chapterContent.next_url,
-          loadId: retriedChapter?.loadId ?? 0,
-          completedChapter: retriedChapter,
-          beforePrefetch: async () => {
-            const state = useTranslationStore.getState();
-            const completedContent = state.chapter === retriedChapter ? state.getChapterContent() : null;
-            if (!completedContent) {
-              return;
-            }
-            try {
-              await maybePrepareCharacterDictionaryReview(completedContent);
-            } catch (err) {
-              addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
-            }
-          },
-        });
-      } else if (stopped && chapterContent.chapter_number > 0) {
-        // A Stop can arrive after the complete result was saved.
-        try {
-          await refreshCompletedChapters(chapterContent.site, chapterContent.novel_id);
-        } catch (err) {
-          addDebugLog('error', `Failed to refresh completed chapters: ${err}`);
-        }
-      }
-    });
-
-    const removeListeners = () => {
-      unlistenChunk();
-      unlistenFailed();
-      unlistenError();
-      unlistenComplete();
-    };
-
-    if (useTranslationStore.getState().takeUnsentStop()) {
-      removeListeners();
-      setIsTranslating(false);
-      // Nothing was retried, so the same paragraphs stay retryable.
-      if (useTranslationStore.getState().chapter === retriedChapter) {
-        setFailedParagraphIndices(failedOriginalIndices);
-      }
-      return;
-    }
 
     try {
+      unlisteners.push(await listen<TranslationChunk>('translation-chunk', (event) => {
+        if (!isRetryChapter() || !event.payload.is_complete || !event.payload.text.trim()) return;
+        const paragraphId = event.payload.paragraph_id;
+
+        let originalIdx: number;
+        if (paragraphId === 'title') {
+          originalIdx = 0;
+        } else if (hasSubtitle && paragraphId === 'subtitle') {
+          originalIdx = 1;
+        } else if (/^p-[1-9]\d*$/.test(paragraphId)) {
+          const pNum = Number(paragraphId.slice(2));
+          originalIdx = hasSubtitle ? pNum + 1 : pNum;
+        } else {
+          return;
+        }
+        if (!retryIndices.includes(originalIdx)) return;
+        translatedIndices.add(originalIdx);
+
+        if (originalIdx === 0) {
+          updateTitleTranslation(event.payload.text, undefined);
+        } else if (originalIdx === 1 && hasSubtitle) {
+          updateTitleTranslation(undefined, event.payload.text);
+        } else {
+          const paragraphIdx = hasSubtitle ? originalIdx - 2 : originalIdx - 1;
+          updateParagraphTranslation(`p-${paragraphIdx + 1}`, event.payload.text);
+        }
+      }));
+
+      unlisteners.push(await listen<{ failed_indices: number[]; total: number }>('translation-failed-paragraphs', (event) => {
+        if (!isRetryChapter()) return;
+        failureReported = event.payload.failed_indices.length > 0;
+      }));
+
+      unlisteners.push(await listen<{ error_type: string; title: string; message: string; request_preview?: string; response_preview?: string }>('translation-error', (event) => {
+        if (!isRetryChapter()) return;
+        const { title, message, request_preview, response_preview } = event.payload;
+        addDebugLog('error', `${title}: ${message}`);
+        if (request_preview) {
+          addDebugLog('error', `[Request] ${request_preview}`);
+        }
+        if (response_preview) {
+          addDebugLog('error', `[Response] ${response_preview}`);
+        }
+        showError(title, message);
+      }));
+
+      // A stopped run reports no failure list. Keep only indices without a confirmed delivery.
+      unlisteners.push(await listen<{ success: boolean; stopped?: boolean }>('translation-complete', async (event) => {
+        const remaining = untranslatedIndices();
+        finishRetry(remaining);
+        if (failureReported && remaining.length > 0 && isRetryChapter()) {
+          showError('일부 번역 실패', `${remaining.length}개 항목이 여전히 실패했습니다.`);
+        }
+
+        const { success, stopped } = event.payload;
+        if (chapterContent.chapter_number <= 0) return;
+        if (success && !stopped) {
+          void finishCompletedChapter({
+            site: chapterContent.site,
+            novelId: chapterContent.novel_id,
+            nextUrl: chapterContent.next_url,
+            // The load of the chapter that is retried, not the active load: a navigation that
+            // started before this retry must keep the retry from scheduling a prefetch.
+            loadId: retryChapter?.loadId ?? 0,
+            completedChapter: retryChapter,
+            beforePrefetch: async () => {
+              await returned;
+              const completed = isRetryChapter() ? useTranslationStore.getState().getChapterContent() : null;
+              if (!completed) return;
+              try {
+                await maybePrepareCharacterDictionaryReview(
+                  retryChapter,
+                  [completed.title, ...(hasSubtitle ? [completed.subtitle] : []), ...completed.paragraphs.map((p) => p.original)],
+                  [
+                    completed.translatedTitle ?? '',
+                    ...(hasSubtitle ? [completed.translatedSubtitle ?? ''] : []),
+                    ...completed.paragraphs.map((p) => p.translated ?? ''),
+                  ],
+                );
+              } catch (err) {
+                addDebugLog('warn', `Character dictionary candidate extraction skipped: ${err}`);
+              }
+            },
+          });
+        } else if (stopped) {
+          // A Stop can arrive after the complete result was saved.
+          try {
+            await refreshCompletedChapters(chapterContent.site, chapterContent.novel_id);
+          } catch (err) {
+            addDebugLog('error', `Failed to refresh completed chapters: ${err}`);
+          }
+        }
+      }));
+
+      if (!isRetryChapter() || useTranslationStore.getState().takeUnsentStop()) {
+        finishRetry(untranslatedIndices());
+        return;
+      }
       await invoke('translate_paragraphs_streaming', {
         request: {
           site: chapterContent.site,
           novelId: chapterContent.novel_id,
           chapterNumber: chapterContent.chapter_number,
+          ...(chapterContent.episode_id && { episodeId: chapterContent.episode_id }),
           contentHash: chapterContent.content_hash,
           paragraphs: retryTexts,
           hasSubtitle,
-          originalIndices: failedOriginalIndices,
+          originalIndices: retryIndices,
         },
       });
     } catch (err) {
-      removeListeners();
-      setIsTranslating(false);
-      showError('재시도 실패', String(err));
+      finishRetry(untranslatedIndices());
+      if (isRetryChapter()) showError('재시도 실패', String(err));
+    } finally {
+      commandReturned();
     }
-  }, [setBatchProgress, setIsTranslating, updateParagraphTranslation, updateTitleTranslation, showError, setFailedParagraphIndices, clearFailedParagraphIndices, addDebugLog, finishCompletedChapter, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, beginUnsentTranslation, translationStatusMessages]);
+  }, [setBatchProgress, updateParagraphTranslation, updateTitleTranslation, setIsTranslating, showError, setFailedParagraphIndices, addDebugLog, finishCompletedChapter, maybePrepareCharacterDictionaryReview, refreshCompletedChapters, beginUnsentTranslation, translationStatusMessages]);
 
   const exportNovel = useCallback(async (request: ExportRequest) => {
       try {

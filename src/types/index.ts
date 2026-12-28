@@ -16,6 +16,7 @@ export interface WatchlistItem {
 export type WatchlistMoveDirection = 'up' | 'down';
 
 export interface WatchlistEpisode {
+  episodeId?: string;
   chapterNumber: number;
   chapterUrl: string;
   title: string | null;
@@ -73,6 +74,7 @@ export interface ChapterContent {
   site: string;
   novel_id: string;
   chapter_number: number;
+  episode_id?: string;
   content_hash: string;
   title: string;
   subtitle: string;
@@ -85,7 +87,6 @@ export interface ChapterContent {
 export interface ApiKey {
   id: number;
   key_type: 'gemini' | 'openrouter';
-  api_key: string;
   is_active: boolean;
 }
 
