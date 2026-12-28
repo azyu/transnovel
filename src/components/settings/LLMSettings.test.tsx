@@ -544,7 +544,7 @@ describe('LLMSettings', () => {
     });
   });
 
-  it('autosaves the loaded provider view without inventing a key', async () => {
+  it('saves the loaded provider view without inventing a key', async () => {
     vi.useFakeTimers();
     const viewProviders = [
       { id: 'p-saved', type: 'gemini', name: 'Saved', baseUrl: '', apiKeyConfigured: true },
@@ -566,6 +566,9 @@ describe('LLMSettings', () => {
     });
     await act(async () => {
       await Promise.resolve();
+    });
+    await act(async () => {
+      (container.querySelector('button[role="switch"]') as HTMLButtonElement).click();
     });
     await act(async () => {
       vi.advanceTimersByTime(300);
@@ -711,8 +714,6 @@ describe('LLMSettings', () => {
           ]);
         }
         if (command === 'set_setting' && (args as { key: string }).key === 'llm_providers') {
-          const saves = providerSaves();
-          if (saves.length === 1) return Promise.resolve(undefined);
           inFlight += 1;
           maxInFlight = Math.max(maxInFlight, inFlight);
           return new Promise<void>((resolve, reject) => {
@@ -947,6 +948,219 @@ describe('LLMSettings', () => {
       expect(providerSaves().slice(savesBefore)[0]).toMatchObject({ apiKey: 'fake-typed-157' });
       expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
       expect(providerSaves().at(-1)).not.toHaveProperty('keyRevision');
+    });
+  });
+
+  describe('when Settings is reopened during a save', () => {
+    type Save = { key: string; value: string; commit: () => void; fail: () => void };
+
+    let stored: Record<string, string>;
+    let providerSaves: Save[];
+    let commands: string[];
+
+    /** A backend that stores a provider list only when the test commits its save. */
+    beforeEach(() => {
+      vi.useFakeTimers();
+      stored = {
+        reset_revision: 'rev-1',
+        llm_providers: JSON.stringify([{ id: 'p-old', type: 'gemini', name: 'Old', baseUrl: '', apiKeyConfigured: true }]),
+        llm_models: '[]',
+        use_streaming: 'true',
+      };
+      providerSaves = [];
+      commands = [];
+      invokeMock.mockImplementation((command: string, args?: unknown) => {
+        commands.push(command);
+        if (command === 'get_settings') {
+          return Promise.resolve(Object.entries(stored).map(([key, value]) => ({ key, value })));
+        }
+        if (command !== 'set_setting') return Promise.resolve(undefined);
+        const { key, value } = args as { key: string; value: string };
+        if (key !== 'llm_providers') {
+          stored[key] = value;
+          return Promise.resolve(undefined);
+        }
+        return new Promise<void>((resolve, reject) => {
+          providerSaves.push({
+            key,
+            value,
+            commit: () => {
+              stored[key] = JSON.stringify(
+                (JSON.parse(value) as Record<string, unknown>[]).map(({ apiKey, ...provider }) => ({
+                  ...provider,
+                  apiKeyConfigured: Boolean(apiKey) || provider.apiKeyConfigured,
+                })),
+              );
+              resolve();
+            },
+            fail: () => reject(new Error('database is locked')),
+          });
+        });
+      });
+    });
+
+    afterEach(async () => {
+      // The queue outlives a mount; leave no save running or held for the next test.
+      resumeAfterResetAll();
+      for (let i = 0; i < 5; i += 1) {
+        for (const save of providerSaves) save.commit();
+        await advance(300);
+      }
+    });
+
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    const open = async () => {
+      root = createRoot(container);
+      await act(async () => root.render(<LLMSettings />));
+      await advance(0);
+    };
+    const close = async () => {
+      await act(async () => root.unmount());
+    };
+    const toggleStreaming = async () => {
+      await act(async () => {
+        (container.querySelector('button[role="switch"]') as HTMLButtonElement).click();
+      });
+    };
+    const addProvider = async () => {
+      await act(async () => {
+        (providerModalProps as unknown as { onSave: (provider: unknown) => void }).onSave({
+          id: 'p-new', type: 'gemini', name: 'New', baseUrl: '', apiKey: 'fake-new-176',
+        });
+      });
+    };
+    const settle = async (save: Save, outcome: 'commit' | 'fail' = 'commit') => {
+      await act(async () => save[outcome]());
+      await advance(0);
+    };
+    const loads = () => commands.filter((command) => command === 'get_settings').length;
+    const storedProviders = () => JSON.parse(stored.llm_providers) as Record<string, unknown>[];
+    /** Leaves one save running and a new provider with a key in the save that waits behind it. */
+    const closeWithWaitingProvider = async () => {
+      await open();
+      await toggleStreaming();
+      await advance(300);
+      expect(providerSaves).toHaveLength(1);
+      await addProvider();
+      await close();
+      expect(providerSaves).toHaveLength(1);
+    };
+
+    it('keeps the new provider and its key that waited for the running save', async () => {
+      await closeWithWaitingProvider();
+
+      // Both saves finish within the autosave delay of the reopened screen.
+      await open();
+      await settle(providerSaves[0]);
+      expect(JSON.parse(providerSaves[1].value)[1]).toMatchObject({ id: 'p-new', apiKey: 'fake-new-176' });
+      await settle(providerSaves[1]);
+      await advance(1_000);
+      for (const save of providerSaves.slice(2)) await settle(save);
+
+      expect(storedProviders()).toEqual([
+        expect.objectContaining({ id: 'p-old' }),
+        expect.objectContaining({ id: 'p-new', apiKeyConfigured: true }),
+      ]);
+      expect(providerSaves).toHaveLength(2);
+      expect(container.textContent).toContain('New');
+
+      await toggleStreaming();
+      await advance(300);
+      expect(providerSaves).toHaveLength(3);
+      expect(JSON.parse(providerSaves[2].value)).toHaveLength(2);
+    });
+
+    it('stays locked and does not load while a save of the closed screen runs or waits', async () => {
+      await closeWithWaitingProvider();
+      await open();
+      await advance(1_000);
+      expect(loads()).toBe(1);
+      expect(container.querySelector('button[role="switch"]')).toBeDisabled();
+
+      await settle(providerSaves[0]);
+      expect(loads()).toBe(1);
+      await settle(providerSaves[1]);
+      expect(loads()).toBe(2);
+      expect(container.querySelector('button[role="switch"]')).not.toBeDisabled();
+    });
+
+    it('sends no setting until the user changes a value', async () => {
+      await open();
+      await advance(1_000);
+      await close();
+      await open();
+      await advance(1_000);
+      expect(commands).not.toContain('set_setting');
+
+      await toggleStreaming();
+      await advance(300);
+      expect(providerSaves).toHaveLength(1);
+      expect(stored.use_streaming).toBe('false');
+      await settle(providerSaves[0]);
+
+      // Back to the loaded value, which is no longer the stored one.
+      await toggleStreaming();
+      await advance(300);
+      expect(stored.use_streaming).toBe('true');
+    });
+
+    it('stops saving after a stored key changed the provider list', async () => {
+      await open();
+      await addProvider();
+      for (let i = 0; i < 6; i += 1) {
+        await advance(300);
+        for (const save of providerSaves) save.commit();
+      }
+      const saveCount = providerSaves.length;
+      expect(saveCount).toBeLessThanOrEqual(2);
+      await advance(3_000);
+      expect(providerSaves).toHaveLength(saveCount);
+    });
+
+    it('reports a failed save of the closed screen and then loads the stored settings', async () => {
+      await closeWithWaitingProvider();
+      await open();
+      await settle(providerSaves[0], 'fail');
+      expect(providerSaves).toHaveLength(2);
+      useUIStore.setState({ toast: null });
+      await settle(providerSaves[1], 'fail');
+
+      expect(useUIStore.getState().toast).toMatchObject({
+        type: 'error',
+        message: messages.settings.llm.providers.saveFailed,
+      });
+      expect(loads()).toBe(2);
+      expect(container.querySelector('button[role="switch"]')).not.toBeDisabled();
+    });
+
+    it('lets Reset All run while a reopened screen waits, and loads after the held save', async () => {
+      await closeWithWaitingProvider();
+      await open();
+      let drained = false;
+      const suspended = suspendForResetAll().then(() => {
+        drained = true;
+      });
+      await advance(0);
+      expect(drained).toBe(false);
+
+      await settle(providerSaves[0]);
+      await suspended;
+      expect(drained).toBe(true);
+      expect(providerSaves).toHaveLength(1);
+      expect(loads()).toBe(1);
+
+      // A busy or failed reset releases the held save.
+      resumeAfterResetAll();
+      await advance(0);
+      expect(providerSaves).toHaveLength(2);
+      expect(loads()).toBe(1);
+      await settle(providerSaves[1]);
+      expect(loads()).toBe(2);
+      expect(container.textContent).toContain('New');
     });
   });
 });

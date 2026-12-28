@@ -49,8 +49,8 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 
-// Every settings tab stays mounted while hidden, and each schedules a debounced save after it
-// loads. Reset All must keep those saves, queued or in flight, from writing after the deletion.
+// Every settings tab stays mounted while hidden, and each can have a debounced save scheduled when
+// the reset starts. Reset All must keep those saves, queued or in flight, from writing after the deletion.
 describe('SettingsPanel reset with loaded settings tabs', () => {
   const invokeMock = vi.mocked(invoke);
   const askMock = vi.mocked(ask);
@@ -119,6 +119,10 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
       root.render(<SettingsPanel />);
     });
     await flush();
+    // The LLM tab saves only after a user edit.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-labelledby="llm-streaming-heading"]')!.click();
+    });
   };
 
   const buttonWithText = (text: string) => {
