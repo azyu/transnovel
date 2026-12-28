@@ -9,14 +9,16 @@ interface ModalProps {
   title: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  /** Blocks the title bar button, Escape, and the backdrop. The footer belongs to the caller. */
+  dismissDisabled?: boolean;
 }
 
-export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children, footer }) => {
+export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children, footer, dismissDisabled = false }) => {
   const isDark = useUIStore((state) => state.theme) === 'dark';
 
   return (
     <Transition appear show={isOpen} as={Fragment}>
-      <Dialog as="div" className="relative z-50" onClose={onClose}>
+      <Dialog as="div" className="relative z-50" onClose={() => { if (!dismissDisabled) onClose(); }}>
         <TransitionChild
           as={Fragment}
           enter="ease-out duration-300"
@@ -48,8 +50,9 @@ export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children, 
                   <button
                     type="button"
                     onClick={onClose}
+                    disabled={dismissDisabled}
                     aria-label="닫기"
-                    className={`rounded-lg p-1 transition-colors ${isDark ? 'text-slate-400 hover:bg-slate-700 hover:text-white' : 'text-slate-400 hover:bg-slate-100 hover:text-slate-600'}`}
+                    className={`rounded-lg p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${isDark ? 'text-slate-400 hover:bg-slate-700 hover:text-white' : 'text-slate-400 hover:bg-slate-100 hover:text-slate-600'}`}
                   >
                     <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />

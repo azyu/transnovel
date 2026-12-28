@@ -5,11 +5,12 @@ import { useUIStore } from '../../stores/uiStore';
 import { getMessages } from '../../i18n';
 
 type SaveFormat = 'txt' | 'html';
+export type SaveResult = 'success' | 'cancelled' | 'failed';
 
 interface SaveModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (format: SaveFormat, includeOriginal: boolean) => Promise<void>;
+  onSave: (format: SaveFormat, includeOriginal: boolean) => Promise<SaveResult>;
 }
 
 export const SaveModal: React.FC<SaveModalProps> = ({ isOpen, onClose, onSave }) => {
@@ -36,8 +37,8 @@ export const SaveModal: React.FC<SaveModalProps> = ({ isOpen, onClose, onSave })
   const handleSave = async () => {
     setIsSaving(true);
     try {
-      await onSave(format, includeOriginal);
-      onClose();
+      const result = await onSave(format, includeOriginal);
+      if (result !== 'failed') onClose();
     } catch {
       // empty - parent handles error display
     } finally {
@@ -49,6 +50,7 @@ export const SaveModal: React.FC<SaveModalProps> = ({ isOpen, onClose, onSave })
     <Modal
       isOpen={isOpen}
       onClose={onClose}
+      dismissDisabled={isSaving}
       title={translationMessages.saveModal.title}
       footer={
         <>
