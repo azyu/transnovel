@@ -8,7 +8,8 @@ use std::time::Instant;
 use super::api_logger;
 use super::paragraph::{
     accept_streamed_chunk, encode_paragraph_id, extract_completed_paragraphs,
-    parse_translated_paragraphs_by_indices,
+    parse_translated_paragraphs_by_indices, parse_translated_paragraphs_with,
+    UnterminatedParagraph,
 };
 use super::sse::{parse_sse_data_line, SseLineBuffer};
 use super::translation_control::TranslationEvents;
@@ -261,6 +262,7 @@ impl OpenAICompatibleClient {
         original_indices: &[usize],
         has_subtitle: bool,
         system_prompt: &str,
+        unterminated: UnterminatedParagraph,
     ) -> Result<Vec<String>, String> {
         let url = self.build_url();
 
@@ -359,7 +361,7 @@ impl OpenAICompatibleClient {
             .and_then(|m| m.content)
             .ok_or("응답에서 텍스트를 찾을 수 없습니다.")?;
 
-        parse_translated_paragraphs_by_indices(&text, original_indices, has_subtitle)
+        parse_translated_paragraphs_with(&text, original_indices, has_subtitle, unterminated)
     }
 
     pub async fn translate_streaming<E: TranslationEvents>(

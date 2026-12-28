@@ -32,6 +32,7 @@ It is built to reduce the manual work of hopping between raw source pages, trans
 - See translated text stream paragraph by paragraph instead of waiting for the entire chapter
 - Reuse cached translations to save time and API cost on repeated text
 - Add frequently followed works to a watchlist and check for new episodes
+- Optionally translate the next chapter ahead while you read, so it opens immediately
 - Export translated output as TXT, HTML, or EPUB for offline reading
 - Manage providers, models, prompts, substitutions, and reading view settings inside the app
 - Inspect API request and response logs when something fails

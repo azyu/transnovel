@@ -29,7 +29,9 @@ use crate::services::character_dictionary::{
 use crate::services::codex::CodexClient;
 use crate::services::gemini::GeminiClient;
 use crate::services::openai_compatible::OpenAICompatibleClient;
-use crate::services::paragraph::{decode_paragraph_id, encode_paragraph_id, TranslationChunk};
+use crate::services::paragraph::{
+    decode_paragraph_id, encode_paragraph_id, TranslationChunk, UnterminatedParagraph,
+};
 use crate::services::substitution::SubstitutionService;
 
 pub struct StreamingCacheWriter {
@@ -176,27 +178,66 @@ fn cached_translation_chunks(
         .collect()
 }
 
-fn build_translation_writes(
+/// The paragraphs that a retry sends, with their indices in the chapter, and the indices
+/// of the body paragraphs that it leaves out. A paragraph that the substitution rules
+/// reduce to nothing is not sent: an answer to it would be stored as the translation of
+/// a text that has none. A body paragraph is reported as failed, so that the reader can
+/// retry it again. A title or a subtitle is not: a chapter is complete without them.
+fn retry_requests(
+    indices: Vec<usize>,
+    preprocessed: &[String],
+    has_subtitle: bool,
+) -> (Vec<usize>, Vec<String>, Vec<usize>) {
+    let body_offset = if has_subtitle { 2 } else { 1 };
+    let (sent, left_out): (Vec<_>, Vec<_>) = indices
+        .into_iter()
+        .zip(preprocessed)
+        .partition(|(_, paragraph)| !paragraph.trim().is_empty());
+    let (indices, paragraphs) = sent
+        .into_iter()
+        .map(|(index, paragraph)| (index, paragraph.clone()))
+        .unzip();
+    let left_out = left_out
+        .into_iter()
+        .map(|(index, _)| index)
+        .filter(|index| *index >= body_offset)
+        .collect();
+    (indices, paragraphs, left_out)
+}
+
+pub(crate) fn build_translation_writes(
     paragraphs: &[String],
     results: &[String],
     has_subtitle: bool,
     original_indices: Option<&[usize]>,
+    translatable: &[bool],
 ) -> (TranslationWriteMode, Vec<TranslationWrite>) {
     let body_offset = if has_subtitle { 2 } else { 1 };
+    // `position` is the place of the paragraph in `paragraphs`. `translatable` has the
+    // same order. It is false for a paragraph that the substitution rules reduce to
+    // nothing, and a missing entry counts as true.
+    let without_translation = |position: usize, body_index: usize, original_text: &str| {
+        if translatable.get(position) == Some(&false) {
+            TranslationWrite::untranslatable(body_index, original_text)
+        } else {
+            TranslationWrite::failed(body_index, original_text)
+        }
+    };
 
     if let Some(indices) = original_indices {
         let writes = indices
             .iter()
             .copied()
             .zip(paragraphs)
-            .filter(|(original_index, _)| *original_index >= body_offset)
-            .map(|(original_index, original_text)| {
+            .enumerate()
+            .filter(|(_, (original_index, _))| *original_index >= body_offset)
+            .map(|(position, (original_index, original_text))| {
                 let body_index = original_index - body_offset;
                 results
                     .get(original_index)
                     .filter(|translation| !translation.is_empty())
                     .map_or_else(
-                        || TranslationWrite::failed(body_index, original_text),
+                        || without_translation(position, body_index, original_text),
                         |translation| {
                             TranslationWrite::success(body_index, original_text, translation)
                         },
@@ -216,7 +257,7 @@ fn build_translation_writes(
                 .get(original_index)
                 .filter(|translation| !translation.is_empty())
                 .map_or_else(
-                    || TranslationWrite::failed(body_index, original_text),
+                    || without_translation(original_index, body_index, original_text),
                     |translation| TranslationWrite::success(body_index, original_text, translation),
                 )
         })
@@ -227,6 +268,13 @@ fn build_translation_writes(
         },
         writes,
     )
+}
+
+/// The translations that the provider returned for one request and that are not in the
+/// translation cache yet.
+pub(crate) struct CacheWrite {
+    pub(crate) context: TranslationCacheContext,
+    pub(crate) pairs: Vec<(String, String)>,
 }
 
 pub struct StreamingTranslationRequest<'a> {
@@ -250,6 +298,8 @@ struct StreamingPersistenceContext<'a> {
     results: &'a [String],
     has_subtitle: bool,
     original_indices: Option<&'a [usize]>,
+    /// In the order of `paragraphs`: false for a paragraph without translatable text.
+    translatable: &'a [bool],
     model_used: &'a str,
     completion: TranslationCompletion,
 }
@@ -266,6 +316,7 @@ async fn persist_streaming_results(context: StreamingPersistenceContext<'_>) -> 
         context.results,
         context.has_subtitle,
         context.original_indices,
+        context.translatable,
     );
     persist_translations(
         TranslationPersistenceContext {
@@ -280,6 +331,37 @@ async fn persist_streaming_results(context: StreamingPersistenceContext<'_>) -> 
         &writes,
     )
     .await
+}
+
+/// A lookup that fails is an error and not a miss: a miss sends the paragraphs to the
+/// provider, also those whose translation is stored and paid for.
+async fn read_cached_translations(
+    context: &TranslationCacheContext,
+    originals: &[String],
+) -> Result<Vec<Option<String>>, String> {
+    get_cached_translations(context, originals)
+        .await
+        .map_err(|error| format!("번역 캐시를 읽지 못했습니다: {error}"))
+}
+
+/// The payload of the `translation-complete` event. A translation that a Stop ended is
+/// never reported as a success, also when the Stop arrived while its complete result was
+/// saved: the frontend starts follow-up work, such as the next-chapter prefetch, on a
+/// success.
+pub(crate) fn completion_payload(
+    total: usize,
+    failed_count: usize,
+    usage: &TokenUsage,
+    stopped: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "success": failed_count == 0 && !stopped,
+        "total": total,
+        "failed_count": failed_count,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "stopped": stopped
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -441,14 +523,7 @@ pub(crate) fn emit_translation_stopped(
 ) {
     let _ = events.emit(
         "translation-complete",
-        serde_json::json!({
-            "success": false,
-            "total": total,
-            "failed_count": 0,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "stopped": true
-        }),
+        completion_payload(total, 0, usage, true),
     );
 }
 
@@ -466,6 +541,8 @@ pub struct TranslatorService {
     substitutions: String,
     substitution: SubstitutionService,
     use_streaming: bool,
+    /// Applies to `translate_paragraphs`; see `reject_unterminated_paragraphs`.
+    unterminated: UnterminatedParagraph,
 }
 
 struct TranslationChunkAttemptContext<'a, E: TranslationEvents> {
@@ -579,6 +656,7 @@ impl TranslatorService {
             substitutions: settings.substitutions.clone(),
             substitution: SubstitutionService::from_config(&settings.substitutions),
             use_streaming: settings.use_streaming,
+            unterminated: UnterminatedParagraph::Accept,
         })
     }
     async fn load_settings() -> Result<TranslatorSettings, String> {
@@ -600,13 +678,13 @@ impl TranslatorService {
         novel_id: &str,
         additional_note: Option<&str>,
         has_subtitle: bool,
-    ) -> (String, TranslationCacheContext) {
-        let dictionary_note = get_novel_character_dictionary(site, novel_id)
+    ) -> Result<(String, TranslationCacheContext), String> {
+        // The dictionary is a part of the cache fingerprint. Without it every lookup
+        // misses, and the stored translations of the chapter are requested again.
+        let dictionary = get_novel_character_dictionary(site, novel_id)
             .await
-            .ok()
-            .map(|entries| format_character_dictionary_note(&entries))
-            .filter(|note| !note.is_empty())
-            .unwrap_or_default();
+            .map_err(|error| format!("캐릭터 사전을 읽지 못했습니다: {error}"))?;
+        let dictionary_note = format_character_dictionary_note(&dictionary);
         let additional_note = additional_note.unwrap_or_default();
         let full_note = compose_note(
             &self.translation_note,
@@ -626,10 +704,10 @@ impl TranslatorService {
                 substitutions: &self.substitutions,
                 has_subtitle,
             });
-        (
+        Ok((
             prompt,
             TranslationCacheContext::new(site, novel_id, &context_fingerprint),
-        )
+        ))
     }
 
     pub async fn translate_paragraphs(
@@ -640,18 +718,37 @@ impl TranslatorService {
         has_subtitle: bool,
         note: Option<&str>,
     ) -> Result<Vec<String>, String> {
+        let (results, cache_write) = self
+            .translate_paragraphs_without_caching(site, novel_id, paragraphs, has_subtitle, note)
+            .await?;
+        if let Some(cache_write) = cache_write {
+            cache_translations(&cache_write.context, &cache_write.pairs)
+                .await
+                .ok();
+        }
+        Ok(results)
+    }
+
+    /// `translate_paragraphs` without its cache write. The caller writes the returned
+    /// `CacheWrite`, so it can see a failed write and decide when the write is allowed.
+    pub(crate) async fn translate_paragraphs_without_caching(
+        &mut self,
+        site: &str,
+        novel_id: &str,
+        paragraphs: &[String],
+        has_subtitle: bool,
+        note: Option<&str>,
+    ) -> Result<(Vec<String>, Option<CacheWrite>), String> {
         if paragraphs.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         }
 
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
         let (prompt, cache_context) = self
             .build_prompt_and_context(site, novel_id, note, has_subtitle)
-            .await;
+            .await?;
 
-        let cached = get_cached_translations(&cache_context, &preprocessed)
-            .await
-            .unwrap_or_else(|_| vec![None; preprocessed.len()]);
+        let cached = read_cached_translations(&cache_context, &preprocessed).await?;
 
         let mut uncached_indices: Vec<usize> = Vec::new();
         let mut uncached_paragraphs: Vec<String> = Vec::new();
@@ -664,6 +761,7 @@ impl TranslatorService {
         }
 
         let mut results: Vec<String> = cached.into_iter().map(|c| c.unwrap_or_default()).collect();
+        let mut cache_write = None;
 
         if !uncached_paragraphs.is_empty() {
             let translated = match &mut self.client {
@@ -674,6 +772,7 @@ impl TranslatorService {
                             &uncached_indices,
                             has_subtitle,
                             &prompt,
+                            self.unterminated,
                         )
                         .await?
                 }
@@ -684,6 +783,7 @@ impl TranslatorService {
                             &uncached_indices,
                             has_subtitle,
                             &prompt,
+                            self.unterminated,
                         )
                         .await?
                 }
@@ -694,12 +794,13 @@ impl TranslatorService {
                             &uncached_indices,
                             has_subtitle,
                             &prompt,
+                            self.unterminated,
                         )
                         .await?
                 }
             };
 
-            let postprocessed: Vec<String> = self.substitution.apply_to_paragraphs(&translated);
+            let postprocessed: Vec<String> = self.substitution.apply_to_translations(&translated);
 
             let mut pairs: Vec<(String, String)> = Vec::new();
             for (i, trans) in uncached_indices.iter().zip(postprocessed.iter()) {
@@ -711,10 +812,13 @@ impl TranslatorService {
                 ));
             }
 
-            cache_translations(&cache_context, &pairs).await.ok();
+            cache_write = Some(CacheWrite {
+                context: cache_context,
+                pairs,
+            });
         }
 
-        Ok(results)
+        Ok((results, cache_write))
     }
 
     pub async fn translate_text(
@@ -762,13 +866,17 @@ impl TranslatorService {
         }
 
         let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
+        let translatable: Vec<bool> = preprocessed
+            .iter()
+            .map(|paragraph| !paragraph.trim().is_empty())
+            .collect();
         let (prompt, cache_context) = self
             .build_prompt_and_context(site, novel_id, note, has_subtitle)
-            .await;
+            .await?;
 
         let persistence_indices = original_indices.clone();
         // If original_indices provided (retry mode), skip cache and use provided indices
-        let (uncached_indices, uncached_paragraphs, mut results) =
+        let (uncached_indices, uncached_paragraphs, mut results, left_out) =
             if let Some(indices) = original_indices {
                 if indices.len() != preprocessed.len() {
                     return Err("재시도 문단과 원본 색인의 개수가 일치하지 않습니다.".to_string());
@@ -782,14 +890,13 @@ impl TranslatorService {
                 {
                     return Err("재시도 원본 색인이 유효하지 않습니다.".to_string());
                 }
-                let uncached = preprocessed.clone();
+                let (indices, uncached, left_out) =
+                    retry_requests(indices, &preprocessed, has_subtitle);
                 let results = vec![String::new(); result_len];
-                (indices, uncached, results)
+                (indices, uncached, results, left_out)
             } else {
                 // Normal mode: check cache
-                let cached = get_cached_translations(&cache_context, &preprocessed)
-                    .await
-                    .unwrap_or_else(|_| vec![None; preprocessed.len()]);
+                let cached = read_cached_translations(&cache_context, &preprocessed).await?;
 
                 let mut uncached_indices: Vec<usize> = Vec::new();
                 let mut uncached_paragraphs: Vec<String> = Vec::new();
@@ -820,7 +927,7 @@ impl TranslatorService {
                     let _ = events.emit("translation-chunk", chunk);
                 }
 
-                (uncached_indices, uncached_paragraphs, results)
+                (uncached_indices, uncached_paragraphs, results, Vec::new())
             };
 
         if !uncached_paragraphs.is_empty() {
@@ -835,7 +942,7 @@ impl TranslatorService {
                 FALLBACK_CHUNK_SIZE
             };
             let chunk_count = uncached_paragraphs.len().div_ceil(chunk_size);
-            let mut failed_indices: Vec<usize> = Vec::new();
+            let mut failed_indices: Vec<usize> = left_out;
             let mut stopped = false;
             let mut total_usage = TokenUsage::default();
 
@@ -940,6 +1047,7 @@ impl TranslatorService {
                                                         context.chunk_indices,
                                                         context.has_subtitle,
                                                         context.prompt,
+                                                        UnterminatedParagraph::Accept,
                                                     ),
                                                 )
                                                 .await
@@ -952,6 +1060,7 @@ impl TranslatorService {
                                                         context.chunk_indices,
                                                         context.has_subtitle,
                                                         context.prompt,
+                                                        UnterminatedParagraph::Accept,
                                                     ),
                                                 )
                                                 .await
@@ -964,6 +1073,7 @@ impl TranslatorService {
                                                         context.chunk_indices,
                                                         context.has_subtitle,
                                                         context.prompt,
+                                                        UnterminatedParagraph::Accept,
                                                     ),
                                                 )
                                                 .await
@@ -1011,8 +1121,10 @@ impl TranslatorService {
                             total_usage.input_tokens += u.input_tokens;
                             total_usage.output_tokens += u.output_tokens;
                         }
+                        // A blank entry is a paragraph that the provider left out. A
+                        // rule that matches the empty text must not fill it.
                         let postprocessed: Vec<String> =
-                            self.substitution.apply_to_paragraphs(&translated);
+                            self.substitution.apply_to_translations(&translated);
                         let mut chunk_failed_indices: Vec<usize> = Vec::new();
                         let mut completed_pairs: Vec<(String, String)> = Vec::new();
 
@@ -1153,6 +1265,7 @@ impl TranslatorService {
                     results: &results,
                     has_subtitle,
                     original_indices: persistence_indices.as_deref(),
+                    translatable: &translatable,
                     model_used: &model_used,
                     completion: TranslationCompletion::Clear,
                 })
@@ -1181,6 +1294,7 @@ impl TranslatorService {
                 results: &results,
                 has_subtitle,
                 original_indices: persistence_indices.as_deref(),
+                translatable: &translatable,
                 model_used: &model_used,
                 completion: if failed_indices.is_empty() {
                     TranslationCompletion::MarkIfComplete
@@ -1189,19 +1303,28 @@ impl TranslatorService {
                 },
             })
             .await?;
-            let all_success = failed_indices.is_empty();
             let _ = events.emit(
                 "translation-complete",
-                serde_json::json!({
-                    "success": all_success,
-                    "total": paragraphs.len(),
-                    "failed_count": failed_indices.len(),
-                    "input_tokens": total_usage.input_tokens,
-                    "output_tokens": total_usage.output_tokens
-                }),
+                completion_payload(
+                    paragraphs.len(),
+                    failed_indices.len(),
+                    &total_usage,
+                    // A Stop that arrived while the result was saved.
+                    gate.stopped(),
+                ),
             );
         } else {
             let stopped = gate.stopped();
+            // A retry that sends nothing, because the rules removed all of its paragraphs.
+            if !left_out.is_empty() {
+                let _ = events.emit(
+                    "translation-failed-paragraphs",
+                    serde_json::json!({
+                        "failed_indices": left_out,
+                        "total": paragraphs.len()
+                    }),
+                );
+            }
             let model_used = self.provider_identity().1.to_string();
             persist_streaming_results(StreamingPersistenceContext {
                 site,
@@ -1212,8 +1335,9 @@ impl TranslatorService {
                 results: &results,
                 has_subtitle,
                 original_indices: persistence_indices.as_deref(),
+                translatable: &translatable,
                 model_used: &model_used,
-                completion: if stopped {
+                completion: if stopped || !left_out.is_empty() {
                     TranslationCompletion::Clear
                 } else {
                     TranslationCompletion::MarkIfComplete
@@ -1222,14 +1346,13 @@ impl TranslatorService {
             .await?;
             let _ = events.emit(
                 "translation-complete",
-                serde_json::json!({
-                    "success": !stopped,
-                    "total": paragraphs.len(),
-                    "failed_count": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "stopped": stopped
-                }),
+                completion_payload(
+                    paragraphs.len(),
+                    left_out.len(),
+                    &TokenUsage::default(),
+                    // Also a Stop that arrived while the result was saved.
+                    stopped || gate.stopped(),
+                ),
             );
         }
 
@@ -1246,6 +1369,20 @@ impl TranslatorService {
             translated: vec![],
             model_used: "gemini-2.0-flash".to_string(),
         })
+    }
+
+    /// Makes `translate_paragraphs` leave a last paragraph without a terminator
+    /// untranslated instead of taking it as it is. An answer that the provider cut off
+    /// then fails as incomplete and its last paragraph is not cached. For work that
+    /// nobody watches.
+    pub(crate) fn reject_unterminated_paragraphs(&mut self) {
+        self.unterminated = UnterminatedParagraph::Reject;
+    }
+
+    /// False when `text` is blank after the substitution rules, so no translation of it
+    /// is ever requested.
+    pub(crate) fn has_translatable_text(&self, text: &str) -> bool {
+        !self.substitution.apply(text).trim().is_empty()
     }
 
     pub fn model_name(&self) -> &str {
@@ -1906,12 +2043,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_translation_is_never_reported_as_a_success() {
+        let usage = TokenUsage::default();
+        // A Stop while the complete result was saved: no failed paragraph, but stopped.
+        let stopped = completion_payload(3, 0, &usage, true);
+        assert_eq!(stopped["success"], false);
+        assert_eq!(stopped["stopped"], true);
+
+        let complete = completion_payload(3, 0, &usage, false);
+        assert_eq!(complete["success"], true);
+        assert_eq!(complete["stopped"], false);
+
+        let failed = completion_payload(3, 1, &usage, false);
+        assert_eq!(failed["success"], false);
+        assert_eq!(failed["failed_count"], 1);
+    }
+
+    #[test]
     fn full_persistence_mapping_excludes_title_and_optional_subtitle() {
         let with_subtitle = build_translation_writes(
             &["제목", "부제", "본문 1", "본문 2"].map(str::to_string),
             &["title", "subtitle", "body 1", "body 2"].map(str::to_string),
             true,
             None,
+            &[],
         );
         assert_eq!(
             with_subtitle,
@@ -1929,6 +2084,7 @@ mod tests {
             &["title", "body 1"].map(str::to_string),
             false,
             None,
+            &[],
         );
         assert_eq!(
             without_subtitle,
@@ -1952,6 +2108,7 @@ mod tests {
             ],
             true,
             Some(&[0, 3, 4]),
+            &[],
         );
 
         assert_eq!(
@@ -1963,6 +2120,97 @@ mod tests {
                     TranslationWrite::failed(2, "원래 본문 3"),
                 ],
             )
+        );
+    }
+
+    #[test]
+    fn a_retry_does_not_send_a_paragraph_that_the_rules_reduce_to_nothing() {
+        // The retried paragraphs after the substitution rules, with their indices in the
+        // chapter. A rule that was added since the first run removes the second one.
+        let (indices, paragraphs, left_out) = retry_requests(
+            vec![4, 9, 7],
+            &["本文".to_string(), " ".to_string(), "続き".to_string()],
+            false,
+        );
+
+        assert_eq!(indices, vec![4, 7]);
+        assert_eq!(paragraphs, vec!["本文".to_string(), "続き".to_string()]);
+        // It is reported as not translated, so that the reader can retry it again.
+        assert_eq!(left_out, vec![9]);
+    }
+
+    #[test]
+    fn a_retry_reports_every_paragraph_when_the_rules_leave_nothing_to_send() {
+        let (indices, paragraphs, left_out) =
+            retry_requests(vec![3, 5], &[String::new(), "\u{3000}".to_string()], true);
+
+        assert!(indices.is_empty());
+        assert!(paragraphs.is_empty());
+        assert_eq!(left_out, vec![3, 5]);
+    }
+
+    #[test]
+    fn a_retry_without_a_removed_paragraph_reports_none() {
+        let (indices, paragraphs, left_out) =
+            retry_requests(vec![2, 6], &["本文".to_string(), "続き".to_string()], true);
+
+        assert_eq!(indices, vec![2, 6]);
+        assert_eq!(paragraphs, vec!["本文".to_string(), "続き".to_string()]);
+        assert!(left_out.is_empty());
+    }
+
+    #[test]
+    fn a_retry_does_not_report_a_title_or_a_subtitle_that_the_rules_remove() {
+        // The first run does not report them either, and they have no body row: a
+        // chapter is complete without them.
+        let removed = [String::new(), String::new(), "本文".to_string()];
+
+        let (indices, _, left_out) = retry_requests(vec![0, 1, 5], &removed, true);
+        assert_eq!(indices, vec![5]);
+        assert!(left_out.is_empty());
+
+        // Without a subtitle, index 1 is the first body paragraph.
+        let (indices, _, left_out) = retry_requests(vec![0, 1, 5], &removed, false);
+        assert_eq!(indices, vec![5]);
+        assert_eq!(left_out, vec![1]);
+    }
+
+    #[test]
+    fn a_paragraph_without_translatable_text_is_mapped_to_its_own_write() {
+        let paragraphs = ["제목", "広告", "본문", "실패"].map(str::to_string);
+        // `translatable` follows `paragraphs`. Only the second entry has no text left.
+        let translatable = [true, false, true, true];
+        let full = build_translation_writes(
+            &paragraphs,
+            &["title", "", "body", ""].map(str::to_string),
+            false,
+            None,
+            &translatable,
+        );
+        assert_eq!(
+            full.1,
+            vec![
+                TranslationWrite::untranslatable(0, "広告"),
+                TranslationWrite::success(1, "본문", "body"),
+                TranslationWrite::failed(2, "실패"),
+            ]
+        );
+
+        // A retry sends a part of the chapter: the flags follow the sent paragraphs,
+        // not the indices of the chapter.
+        let retry = build_translation_writes(
+            &["広告", "실패"].map(str::to_string),
+            &vec![String::new(); 4],
+            false,
+            Some(&[1, 3]),
+            &[false, true],
+        );
+        assert_eq!(
+            retry.1,
+            vec![
+                TranslationWrite::untranslatable(0, "広告"),
+                TranslationWrite::failed(2, "실패"),
+            ]
         );
     }
 

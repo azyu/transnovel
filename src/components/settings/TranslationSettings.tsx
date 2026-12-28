@@ -4,6 +4,7 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { Toggle } from '../common/Toggle';
 import { useUIStore } from '../../stores/uiStore';
+import { useTranslationStore } from '../../stores/translationStore';
 import { useSettingsMessages } from './useSettingsMessages';
 
 export const TranslationSettings: React.FC = () => {
@@ -12,6 +13,10 @@ export const TranslationSettings: React.FC = () => {
   const [translationNote, setTranslationNote] = useState('');
   const [substitutions, setSubstitutions] = useState('');
   const [autoProperNounDictionaryEnabled, setAutoProperNounDictionaryEnabled] = useState(true);
+  const [storedPrefetchEnabled, setStoredPrefetchEnabled] = useState(false);
+  const prefetchChoice = useTranslationStore((state) => state.prefetchChoice);
+  const prefetchUnsaved = useTranslationStore((state) => state.prefetchUnsaved);
+  const choosePrefetch = useTranslationStore((state) => state.choosePrefetch);
   const systemPromptId = useId();
   const translationNoteId = useId();
   const substitutionsId = useId();
@@ -38,6 +43,9 @@ export const TranslationSettings: React.FC = () => {
           autoProperNounDictionarySetting
             ? autoProperNounDictionarySetting.value !== 'false'
             : true,
+        );
+        setStoredPrefetchEnabled(
+          settings.find(s => s.key === 'prefetch_next_chapter_enabled')?.value === 'true',
         );
 
         setIsLoaded(true);
@@ -139,6 +147,35 @@ export const TranslationSettings: React.FC = () => {
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
               {translationMessages.autoProperNounToggleDescription}
             </p>
+          </div>
+        </div>
+
+        <div className={`border-t pt-4 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
+          <div className="space-y-2">
+            <Toggle
+              label={translationMessages.prefetchNextChapterToggleLabel}
+              checked={prefetchChoice ?? storedPrefetchEnabled}
+              // Saved at once, not with the debounced fields: a prefetch costs money.
+              onChange={choosePrefetch}
+              disabled={!isLoaded}
+            />
+            <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+              {translationMessages.prefetchNextChapterToggleDescription}
+            </p>
+            {prefetchUnsaved && (
+              <div role="alert" className="flex justify-between items-center gap-3">
+                <p className={`text-xs ${isDark ? 'text-amber-400' : 'text-amber-600'}`}>
+                  {translationMessages.prefetchNextChapterUnsaved}
+                </p>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => choosePrefetch(prefetchChoice ?? storedPrefetchEnabled)}
+                >
+                  {translationMessages.prefetchNextChapterSaveAgain}
+                </Button>
+              </div>
+            )}
           </div>
         </div>
 

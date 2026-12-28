@@ -1,4 +1,5 @@
 pub mod api_logger;
+pub mod background_translation;
 pub mod cache;
 pub mod chapter_persistence;
 pub mod character_dictionary;

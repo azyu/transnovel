@@ -2,9 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tauri::{AppHandle, State};
 
+use crate::db::get_pool;
 use crate::models::translation::TranslationResult;
+use crate::services::background_translation::{
+    claim_chapter_revision, is_prefetch_enabled, translate_chapter_in_background, StopMark,
+};
 use crate::services::chapter_persistence::{
-    extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
+    chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
 };
 use crate::services::translation_control::{Job, Owner, TranslationEvents, TranslationGate};
 use crate::services::translator::{
@@ -42,12 +46,12 @@ pub struct TranslateParagraphsStreamingRequest {
 }
 
 fn canonical_translation_input(chapter: &PersistedChapter, has_subtitle: bool) -> Vec<String> {
-    let mut paragraphs = vec![chapter.title.clone().unwrap_or_default()];
-    if has_subtitle {
-        paragraphs.push(chapter.subtitle.clone().unwrap_or_default());
-    }
-    paragraphs.extend(extract_chapter_paragraphs(&chapter.original_content));
-    paragraphs
+    chapter_translation_texts(
+        chapter.title.as_deref().unwrap_or_default(),
+        chapter.subtitle.as_deref().unwrap_or_default(),
+        has_subtitle,
+        extract_chapter_paragraphs(&chapter.original_content),
+    )
 }
 
 fn validate_indexed_paragraphs(
@@ -142,6 +146,7 @@ pub(crate) async fn run_streaming_translation(
     request: TranslateParagraphsStreamingRequest,
 ) -> Result<TranslateParagraphsResult, String> {
     let has_subtitle = request.has_subtitle.unwrap_or(true);
+    let mut chapter_claim = None;
     let canonical_result_length = if let Some(chapter_number) = request.chapter_number {
         let expected_content_hash = request
             .content_hash
@@ -158,6 +163,29 @@ pub(crate) async fn run_streaming_translation(
             validate_indexed_paragraphs(&request.paragraphs, indices, &canonical)?;
         } else if request.paragraphs != canonical {
             return Err("번역 원문이 저장된 챕터 원문과 일치하지 않습니다.".to_string());
+        }
+        // A prefetch may be translating this chapter right now. Its result lands in
+        // the cache, so wait for it instead of paying for the same paragraphs twice.
+        // A retry of failed paragraphs skips the cache and only waits for its turn.
+        // This job holds the gate while it waits, so no other job can clear its Stop.
+        // The task that held the chapter can have stored a newer source of it, so the
+        // revision is checked again after the wait.
+        chapter_claim = claim_chapter_revision(
+            get_pool()?,
+            &request.site,
+            &request.novel_id,
+            chapter_number,
+            expected_content_hash,
+            || job.gate.stopped(),
+        )
+        .await?;
+        if chapter_claim.is_none() {
+            // A Stop arrived during the wait. Another task still holds the chapter, so
+            // this request ends here: it reads and stores nothing.
+            emit_translation_stopped(events, request.paragraphs.len(), &TokenUsage::default());
+            return Ok(TranslateParagraphsResult {
+                translated: vec![String::new(); canonical.len()],
+            });
         }
         Some(canonical.len())
     } else {
@@ -194,7 +222,22 @@ pub(crate) async fn run_streaming_translation(
             &job.gate,
         )
         .await?;
+    drop(chapter_claim);
     Ok(TranslateParagraphsResult { translated })
+}
+
+/// Translates the chapter at `url` in the background so that opening it later is served
+/// from the cache. Returns `true` when the chapter is now stored as a completed chapter.
+/// Returns `false` without doing anything when the prefetch toggle is off.
+#[tauri::command]
+pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
+    // Taken first: a Stop while the setting is read must end this prefetch too. This
+    // waits while stored translations are deleted, so the setting is read after a reset.
+    let requested = StopMark::now().await;
+    if !is_prefetch_enabled().await? {
+        return Ok(false);
+    }
+    translate_chapter_in_background(&url, requested).await
 }
 
 #[cfg(test)]

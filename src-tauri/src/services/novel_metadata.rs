@@ -21,6 +21,19 @@ pub async fn upsert_novel_metadata_with_pool(
     author: Option<&str>,
     total_chapters: Option<u32>,
 ) -> Result<(), String> {
+    upsert_novel_metadata_on(pool, site, novel_id, title, author, total_chapters).await
+}
+
+/// `upsert_novel_metadata_with_pool` on any executor, so that a caller can make the
+/// write a part of its own transaction.
+pub async fn upsert_novel_metadata_on<'e>(
+    executor: impl sqlx::Executor<'e, Database = Sqlite>,
+    site: &str,
+    novel_id: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    total_chapters: Option<u32>,
+) -> Result<(), String> {
     let normalized_title = title.map(str::trim).filter(|value| !value.is_empty());
     let normalized_author = author.map(str::trim).filter(|value| !value.is_empty());
     let normalized_total_chapters = i64::from(total_chapters.unwrap_or(0));
@@ -42,7 +55,7 @@ pub async fn upsert_novel_metadata_with_pool(
     .bind(normalized_title)
     .bind(normalized_author)
     .bind(normalized_total_chapters)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(|e| e.to_string())?;
 

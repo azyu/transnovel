@@ -24,6 +24,7 @@ src/
 - `openai_oauth.rs` owns OAuth token acquisition, refresh, and storage for `openai-oauth`.
 - `cache.rs`, `paragraph.rs`, and `substitution.rs` own shared translation support logic.
 - `api_logger.rs` owns writes and queries for `api_logs`.
+- `background_translation.rs` owns whole-chapter translation that emits no frontend events (next-chapter prefetch), its time limits, and the per-chapter claim that keeps one translation of a chapter running at a time.
 
 ### Provider routing
 
@@ -58,6 +59,14 @@ pub enum ApiClient {
 - Load migrations through `include_str!()` in `db/mod.rs`.
 - Guard additive SQLite schema changes with an idempotency check such as `pragma_table_info(...)`.
 - Keep the current manual migration pattern instead of introducing a second migration system.
+
+## Background Translation State
+
+`background_translation::IN_FLIGHT` (`OnceLock<Mutex<HashSet>>`) is global mutable state beyond the DB pool and the pause and stop flags. It holds the per-chapter claims. It is a static because the interactive command and the background work have no common owner to hold it, and both must see the same set.
+
+`background_translation::BACKGROUND_END` (`EndSignal`, a `tokio::sync::RwLock<u64>`) counts the ends of background work: each Stop of the desktop window, each Stop of a browser client that stops a job of its own (`stop_job`), and each deletion of stored translations. Background work takes no job of the `TranslationGate`, so it cannot read the stop flag of a job; it ends when the count differs from the count at its request (`StopMark`). The count sits behind a lock, and not in an atomic, because an end and a write of background work must not overlap. End background provider work through `run_unless_stopped`, so that a Stop reaches it. Store a background result only while `StopMark::hold()` returns a guard. A command that deletes stored translations calls `end_background_translations()` first and keeps the returned guard until it returns. Do not wait for the signal while a read guard of it is held.
+
+Do not add another static for this area without the same kind of justification.
 
 ## Parser Rules
 

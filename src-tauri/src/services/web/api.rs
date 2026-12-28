@@ -4,6 +4,7 @@ use crate::commands::{
 };
 use crate::models::novel::WatchlistMoveDirection;
 use crate::parsers::{novel_url, ParsedUrl};
+use crate::services::background_translation::stop_job;
 use crate::services::character_dictionary::CharacterDictionaryEntry;
 use crate::services::translation_control::{Control, Owner, TranslationGate};
 use axum::{
@@ -245,7 +246,12 @@ async fn dispatch(state: &WebState, command: Command) -> Result<Response, ApiErr
         }
         PauseTranslation { job_id } => control(&job_id, Control::Pause),
         ResumeTranslation { job_id } => control(&job_id, Control::Resume),
-        StopTranslation { job_id } => control(&job_id, Control::Stop),
+        StopTranslation { job_id } => {
+            stop_job(&state.gate, owner(&job_id)?)
+                .await
+                .map_err(conflict)?;
+            Ok(Json(()).into_response())
+        }
     }
 }
 

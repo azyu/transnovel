@@ -26,6 +26,7 @@ pub fn run() {
             commands::translation::translate_text,
             commands::translation::translate_paragraphs,
             commands::translation::translate_paragraphs_streaming,
+            commands::translation::prefetch_chapter_translation,
             commands::character_dictionary::get_novel_character_dictionary,
             commands::character_dictionary::save_novel_character_dictionary,
             commands::character_dictionary::extract_character_dictionary_candidates,
