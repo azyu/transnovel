@@ -469,9 +469,10 @@ time; current entries stay unchanged. The conversion does nothing while `config.
 database stays available. Until the conversion runs, a `llm_providers` save over an unreadable stored value
 is refused, and a `llm_models` save keeps the stored legacy entries it sends back without `providerId`.
 
-The LLM settings screen runs its autosaves one at a time, and a save requested meanwhile replaces the waiting
-one. The screen holds a typed key only until a save stores it (`llm/pendingKeys.ts`); the provider list and
-queued saves carry a revision number instead of the key. A failed provider save shows a localized message.
+The LLM settings screen saves only after the user changes a value. Its autosaves run one at a time, and a save
+requested meanwhile replaces the waiting one. All mounts of the screen share this queue (`llm/saveQueue.ts`), and
+the screen loads the settings only when no save runs or waits. The screen holds a typed key only until a save
+stores it (`llm/pendingKeys.ts`); the provider list and queued saves carry a revision number instead of the key. A failed provider save shows a localized message.
 
 Changing the type of a new provider clears the key and starts a new draft with a fresh ID.
 `prepare_openai_oauth_login` returns a webview resource ID before the browser opens. The screen passes it

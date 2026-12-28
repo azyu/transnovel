@@ -4,12 +4,13 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { useUIStore } from '../../stores/uiStore';
 import { useTranslationStore } from '../../stores/translationStore';
-import { getResetRevision, runSettingsSave } from '../../utils/resetAllGate';
+import { getResetRevision } from '../../utils/resetAllGate';
 import { ModelModal } from './llm/ModelModal';
 import { ModelList } from './llm/ModelList';
 import { ProviderModal } from './llm/ProviderModal';
 import { ProviderList } from './llm/ProviderList';
 import { PendingKeys } from './llm/pendingKeys';
+import { llmSavesSettled, queueLlmSave } from './llm/saveQueue';
 import { sameKeyDestination, type ModelConfig, type ProviderConfig } from './llm/types';
 import { getMessages } from '../../i18n';
 import { useSettingsMessages } from './useSettingsMessages';
@@ -25,6 +26,15 @@ function markKeysSaved(current: ProviderConfig[], revisions: Map<string, number>
     return configured;
   });
   return changed ? next : current;
+}
+
+function parseList<T>(json: string | undefined): T[] {
+  if (!json) return [];
+  try {
+    return JSON.parse(json);
+  } catch {
+    return [];
+  }
 }
 
 export const LLMSettings: React.FC = () => {
@@ -83,39 +93,22 @@ export const LLMSettings: React.FC = () => {
     window.dispatchEvent(new Event('settings-changed'));
   }, [providers, models, activeModelId, useStreaming, showError, pendingKeys, resetRevision]);
 
-  const saveRunningRef = useRef(false);
-  const nextSaveRef = useRef<(() => Promise<void>) | null>(null);
-
-  /**
-   * Runs the saves one at a time. A save requested while one runs waits and replaces any save
-   * already waiting, so an older provider list never lands after a newer one. Each save still goes through `runSettingsSave` when it starts,
-   * so Reset All waits for the running one and holds the next.
-   */
-  const queueSave = useCallback((save: () => Promise<void>) => {
-    if (saveRunningRef.current) {
-      nextSaveRef.current = save;
-      return;
-    }
-    saveRunningRef.current = true;
-    void (async () => {
-      let current: (() => Promise<void>) | null = save;
-      try {
-        while (current) {
-          nextSaveRef.current = null;
-          await runSettingsSave('llm', current);
-          current = nextSaveRef.current;
-        }
-      } finally {
-        saveRunningRef.current = false;
-      }
-    })();
-  }, []);
-
+  /** The loaded values until the first change to one of them. Saving them unchanged could undo a newer save. */
+  const loadedRef = useRef<{
+    providers: ProviderConfig[];
+    models: ModelConfig[];
+    activeModelId: string | null;
+    useStreaming: boolean;
+  } | null>(null);
 
   useEffect(() => {
+    let active = true;
     const loadSettings = async () => {
       try {
+        await llmSavesSettled();
+        if (!active) return;
         const settings = await invoke<{ key: string; value: string }[]>('get_settings');
+        if (!active) return;
         setResetRevision(getResetRevision(settings));
         setLoadErrorDetail(null);
 
@@ -127,38 +120,30 @@ export const LLMSettings: React.FC = () => {
         setLlmConfigManaged(managed);
         setLlmConfigPath(configPath);
 
-        if (!providersJson) setProviders([]);
-        if (providersJson) {
-          try {
-            setProviders(JSON.parse(providersJson));
-          } catch {
-            setProviders([]);
-          }
-        }
-
-        if (!modelsJson) setModels([]);
-        if (modelsJson) {
-          try {
-            setModels(JSON.parse(modelsJson));
-          } catch {
-            setModels([]);
-          }
-        }
-
-        const activeId = settings.find(s => s.key === 'active_model_id')?.value;
-        setActiveModelId(activeId || null);
-
-        const streaming = settings.find(s => s.key === 'use_streaming')?.value;
-        setUseStreaming(streaming !== 'false');
+        const loaded = {
+          providers: parseList<ProviderConfig>(providersJson),
+          models: parseList<ModelConfig>(modelsJson),
+          activeModelId: settings.find(s => s.key === 'active_model_id')?.value || null,
+          useStreaming: settings.find(s => s.key === 'use_streaming')?.value !== 'false',
+        };
+        loadedRef.current = loaded;
+        setProviders(loaded.providers);
+        setModels(loaded.models);
+        setActiveModelId(loaded.activeModelId);
+        setUseStreaming(loaded.useStreaming);
 
         setIsLoaded(true);
       } catch (error) {
+        if (!active) return;
         console.error('Failed to load settings:', error);
         const detail = error instanceof Error ? error.message : String(error);
         setLoadErrorDetail(detail);
       }
     };
     loadSettings();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
@@ -168,19 +153,31 @@ export const LLMSettings: React.FC = () => {
       pendingSaveRef.current = null;
       return;
     }
+    const loaded = loadedRef.current;
+    if (
+      loaded
+      && loaded.providers === providers
+      && loaded.models === models
+      && loaded.activeModelId === activeModelId
+      && loaded.useStreaming === useStreaming
+    ) {
+      pendingSaveRef.current = null;
+      return;
+    }
+    loadedRef.current = null;
     pendingSaveRef.current = handleSaveAll;
     const t = setTimeout(() => {
-      queueSave(handleSaveAll);
+      queueLlmSave(handleSaveAll);
       pendingSaveRef.current = null;
     }, 300);
     return () => clearTimeout(t);
-  }, [providers, models, activeModelId, useStreaming, isLocked, handleSaveAll, queueSave]);
+  }, [providers, models, activeModelId, useStreaming, isLocked, handleSaveAll]);
   useEffect(() => {
     return () => {
       const save = pendingSaveRef.current;
-      if (save) queueSave(save);
+      if (save) queueLlmSave(save);
     };
-  }, [queueSave]);
+  }, []);
 
   const handleAddProvider = () => {
     setEditingProviderId(null);
