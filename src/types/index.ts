@@ -64,11 +64,19 @@ export interface CharacterDictionaryEntry {
   note?: string | null;
 }
 
+/** `resetRevision` belongs to this read. A save of an edit of these entries sends it back. */
+export interface CharacterDictionary {
+  entries: CharacterDictionaryEntry[];
+  resetRevision: string | null;
+}
+
 export interface CharacterDictionaryReview {
   site: string;
   novel_id: string;
   chapter_number: number;
   entries: CharacterDictionaryEntry[];
+  /** Of the dictionary that the candidates were compared with. */
+  reset_revision: string | null;
 }
 
 export interface ChapterContent {

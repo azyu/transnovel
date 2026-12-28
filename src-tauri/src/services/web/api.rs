@@ -76,6 +76,7 @@ pub(super) enum Command {
         site: String,
         novel_id: String,
         entries: Vec<CharacterDictionaryEntry>,
+        reset_revision: Option<String>,
     },
     ExtractCharacterDictionaryCandidates {
         request: character_dictionary::ExtractCharacterDictionaryCandidatesRequest,
@@ -216,25 +217,24 @@ async fn dispatch(state: &WebState, command: Command) -> Result<Response, ApiErr
             site,
             novel_id,
             entries,
+            reset_revision,
         } => {
-            // A reset that starts after this check either deletes the saved entries or has
-            // already deleted the work, which the save then refuses.
+            // The save itself refuses entries from before a reset. This check holds back a save
+            // during an app update, and reports a running reset as such.
             if state.gate.in_maintenance() {
                 return Err(conflict(
                     "앱 관리 작업이 진행 중입니다. 잠시 후 다시 저장하세요.",
                 ));
             }
-            match character_dictionary::save_stored_novel_character_dictionary(
-                site, novel_id, entries,
+            response(
+                character_dictionary::save_novel_character_dictionary(
+                    site,
+                    novel_id,
+                    entries,
+                    reset_revision,
+                )
+                .await,
             )
-            .await
-            .transpose()
-            {
-                Some(saved) => response(saved),
-                None => Err(conflict(
-                    "저장된 작품이 없어 사전을 저장하지 않았습니다. 작품을 다시 불러오세요.",
-                )),
-            }
         }
         ExtractCharacterDictionaryCandidates { request } => {
             let job = state.gate.begin(Owner::Dictionary).map_err(conflict)?;
@@ -402,56 +402,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dictionary_save_needs_a_stored_work_and_no_running_maintenance() {
+    async fn a_dictionary_save_needs_the_read_revision_a_stored_work_and_no_maintenance() {
         let pool = crate::db::shared_test_pool().await;
         let state = WebState {
             gate: TranslationGate::default(),
             shutdown: CancellationToken::new(),
         };
         let novel_id = "web-dictionary-after-reset";
-        let save = |target: &str| {
-            let command = serde_json::from_value(json!({
+        let send = |mut command: Value| {
+            command["site"] = json!("syosetu");
+            command["novelId"] = json!(novel_id);
+            let state = &state;
+            async move {
+                let response = dispatch(state, serde_json::from_value(command).unwrap()).await?;
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                Ok::<Value, ApiError>(serde_json::from_slice(&body).unwrap())
+            }
+        };
+        let read = || async {
+            send(json!({ "command": "get_novel_character_dictionary" }))
+                .await
+                .unwrap()
+        };
+        let save = |target: &str, revision: &Value| {
+            send(json!({
                 "command": "save_novel_character_dictionary",
-                "site": "syosetu",
-                "novelId": novel_id,
                 "entries": [{ "source_text": "周", "target_name": target }],
+                "resetRevision": revision,
             }))
-            .unwrap();
-            dispatch(&state, command)
         };
-        let stored = || async {
-            sqlx::query_scalar::<_, String>(
-                "SELECT entries_json FROM novel_character_dictionary WHERE novel_id = ?",
-            )
-            .bind(novel_id)
-            .fetch_optional(pool)
-            .await
-            .unwrap()
-        };
+        let opened = read().await;
+        let revision = &opened["resetRevision"];
 
         // Reset All deleted the work while the page kept it open.
-        assert!(matches!(
-            save("아마네").await,
-            Err((StatusCode::CONFLICT, _))
-        ));
-        assert_eq!(stored().await, None);
+        assert_eq!(save("아마네", revision).await, Ok(json!("refused")));
+        assert_eq!(read().await, opened);
 
         sqlx::query("INSERT INTO novels (site, novel_id, title) VALUES ('syosetu', ?, 'Work')")
             .bind(novel_id)
             .execute(pool)
             .await
             .unwrap();
-        save("아마네").await.unwrap();
-        assert!(stored().await.unwrap().contains("아마네"));
+        assert_eq!(save("아마네", revision).await, Ok(json!("saved")));
+        assert_eq!(read().await["entries"][0]["target_name"], "아마네");
+        assert_eq!(
+            save("슈", &json!("another-revision")).await,
+            Ok(json!("refused"))
+        );
 
         let maintenance = state.gate.begin(Owner::Maintenance).unwrap();
-        assert!(matches!(save("슈").await, Err((StatusCode::CONFLICT, _))));
-        assert!(stored().await.unwrap().contains("아마네"));
+        assert!(matches!(
+            save("슈", revision).await,
+            Err((StatusCode::CONFLICT, _))
+        ));
+        assert_eq!(read().await["entries"][0]["target_name"], "아마네");
         drop(maintenance);
 
         // A running translation does not block a save.
         let _job = state.gate.begin(Owner::Desktop).unwrap();
-        save("슈").await.unwrap();
-        assert!(stored().await.unwrap().contains("슈"));
+        assert_eq!(save("슈", revision).await, Ok(json!("saved")));
+        assert_eq!(read().await["entries"][0]["target_name"], "슈");
     }
 }

@@ -137,7 +137,7 @@ App.tsx                              # Tab-based routing via uiStore.currentTab
 - The command enum in `services/web/api.rs` limits access to reading, translation, watchlists, dictionaries, chapter downloads and a filtered settings response. Credentials, API logs, host file paths, server controls and administrative commands stay on the desktop.
 - Each streaming response carries newline-delimited JSON event frames followed by a result or error frame. Losing the stream or stopping the server cancels that browser's translation. Provider diagnostics stay on the host.
 - Language, theme, reading preferences and recent URLs use browser `localStorage` with an in-memory fallback. The host's SQLite database holds shared novel data. A browser downloads TXT or HTML through a Blob.
-- `save_novel_character_dictionary` answers a browser with HTTP 409 when the work is not in `novels`, or while a reset or an app update runs. A page that was open before Reset All therefore cannot store the dictionary of a deleted work again.
+- `save_novel_character_dictionary` answers a browser with HTTP 409 while a reset or an app update runs. Other results are the same as on the desktop (section 4.2).
 
 ### 3.6 Types (`src/types/index.ts`)
 | Type | Fields | Usage |
@@ -240,6 +240,8 @@ commands::watchlist::    add_watchlist_item, remove_watchlist_item, move_watchli
                          list_watchlist_items, refresh_watchlist, get_watchlist_episodes, mark_episode_viewed
 commands::web::          web_server_status, start_web_server, stop_web_server (desktop only)
 ```
+
+`get_novel_character_dictionary` returns `{ entries, resetRevision }`. `resetRevision` is the time of the last Reset All, or `null` when none ran. `save_novel_character_dictionary` takes the `resetRevision` of the read that the entries come from and returns `"saved"` or `"refused"`. It refuses a save, and changes nothing, when a reset ran after that read or when the work is not in `novels`. A desktop window or a browser page that was open before a reset therefore cannot store a deleted dictionary again, also after the work was opened again. An automatic review keeps the `resetRevision` of the dictionary that its candidates were compared with. The check does not detect a save by another editor without a reset: the last save wins.
 
 ### 4.3 Parser Trait
 ```rust
