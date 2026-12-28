@@ -1445,11 +1445,12 @@ mod tests {
     async fn a_batch_skips_a_chapter_that_a_prefetch_completed_while_the_batch_waited() {
         let pool = empty_pool().await;
         let source = fetched("<p>本文</p>");
-        let before_fetch = stored_revisions(&pool).await;
-        let prefetch = claim_chapter("syosetu", "n1234", 1, || false)
+        let source = batch_source(&source, "batch-completed");
+        let before_fetch = StoredRevisions::new();
+        let prefetch = claim_chapter("syosetu", "batch-completed", 1, || false)
             .await
             .expect("the prefetch holds the chapter");
-        let claim = claim_unfinished_chapter(&pool, source.as_upsert(), &before_fetch, || false);
+        let claim = claim_unfinished_chapter(&pool, source, &before_fetch, || false);
         tokio::pin!(claim);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut claim)
@@ -1458,7 +1459,13 @@ mod tests {
             "the batch did not wait for the prefetch"
         );
 
-        store_completed(&pool, &source, &[("本文", "본문")]).await;
+        sqlx::query(
+            "INSERT INTO completed_chapters (site, novel_id, chapter_number, paragraph_count)
+             VALUES ('syosetu', 'batch-completed', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark the chapter as completed");
         drop(prefetch);
 
         assert!(claim.await.expect("claim").is_none());
