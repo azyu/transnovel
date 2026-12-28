@@ -438,11 +438,11 @@ describe('useTranslation interactive flow', () => {
 
   it('keeps the original chapter error if the failed URL cannot identify a work', async () => {
     useSeriesStore.setState({ watchlistItems: [watchedWork] });
-    invokeMock.mockRejectedValueOnce(new Error('Invalid chapter')).mockRejectedValueOnce(new Error('Unknown URL'));
+    invokeMock.mockRejectedValueOnce(new Error('Invalid chapter'));
     await act(async () => root.render(createElement(TranslationHarness)));
     await act(async () => parseChapter('https://example.com/invalid'));
     expect(useUIStore.getState().toast?.detail).toBe('Invalid chapter');
-    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['parse_chapter', 'parse_url']);
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['parse_chapter']);
   });
 
   it.each(['translate', 'parse only'])('keeps a committed catalog when the chapter body fails (%s)', async (mode) => {
@@ -455,7 +455,6 @@ describe('useTranslation interactive flow', () => {
     await act(async () => root.render(createElement(TranslationHarness)));
     await invokeMock.withImplementation(async (command) => {
       if (command === 'parse_chapter') throw new Error('Body unavailable');
-      if (command === 'parse_url') return { site: item.site, novel_id: item.novelId };
       if (command === 'list_watchlist_items') return [{ ...item, lastKnownChapter: 2, newEpisodeCount: 1 }];
       if (command === 'get_watchlist_episodes') return saved;
       throw new Error('Unexpected command ' + command);
