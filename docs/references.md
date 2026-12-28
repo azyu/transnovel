@@ -137,6 +137,7 @@ App.tsx                              # Tab-based routing via uiStore.currentTab
 - The command enum in `services/web/api.rs` limits access to reading, translation, watchlists, dictionaries, chapter downloads and a filtered settings response. Credentials, API logs, host file paths, server controls and administrative commands stay on the desktop.
 - Each streaming response carries newline-delimited JSON event frames followed by a result or error frame. Losing the stream or stopping the server cancels that browser's translation. Provider diagnostics stay on the host.
 - Language, theme, reading preferences and recent URLs use browser `localStorage` with an in-memory fallback. The host's SQLite database holds shared novel data. A browser downloads TXT or HTML through a Blob.
+- `save_novel_character_dictionary` answers a browser with HTTP 409 when the work is not in `novels`, or while a reset or an app update runs. A page that was open before Reset All therefore cannot store the dictionary of a deleted work again.
 
 ### 3.6 Types (`src/types/index.ts`)
 | Type | Fields | Usage |

@@ -47,6 +47,25 @@ pub async fn save_novel_character_dictionary(
     Ok(SaveCharacterDictionaryResult { cleared_cache: true })
 }
 
+/// `save_novel_character_dictionary` for the browser, whose page can outlive a reset. Returns
+/// `None` and changes nothing when the work is not stored.
+#[cfg(desktop)]
+pub(crate) async fn save_stored_novel_character_dictionary(
+    site: String,
+    novel_id: String,
+    entries: Vec<CharacterDictionaryEntry>,
+) -> Result<Option<SaveCharacterDictionaryResult>, String> {
+    let is_stored = crate::services::character_dictionary::save_stored_novel_character_dictionary(
+        &site, &novel_id, &entries,
+    )
+    .await?;
+    if !is_stored {
+        return Ok(None);
+    }
+    clear_translation_cache_by_novel_internal(&site, &novel_id).await?;
+    Ok(Some(SaveCharacterDictionaryResult { cleared_cache: true }))
+}
+
 #[tauri::command]
 pub async fn extract_character_dictionary_candidates(
     gate: tauri::State<'_, TranslationGate>,

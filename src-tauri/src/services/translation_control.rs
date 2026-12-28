@@ -56,6 +56,12 @@ impl TranslationGate {
         Ok(Job { gate: self.clone() })
     }
 
+    /// Whether a reset or an app update holds the gate.
+    #[cfg(desktop)]
+    pub fn in_maintenance(&self) -> bool {
+        *self.0.owner.lock().unwrap() == Some(Owner::Maintenance)
+    }
+
     pub fn stopped(&self) -> bool {
         self.0.stopped.load(Ordering::SeqCst)
     }
