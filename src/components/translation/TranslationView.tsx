@@ -6,7 +6,7 @@ import { UrlInput } from './UrlInput';
 import { saveUrlHistory } from '../../utils/urlHistory';
 import { ParagraphList } from './ParagraphList';
 import { CharacterDictionaryModal } from './CharacterDictionaryModal';
-import { SaveModal } from './SaveModal';
+import { SaveModal, type SaveResult } from './SaveModal';
 import { Button } from '../common/Button';
 import { DebugPanel } from '../common/DebugPanel';
 import { useWatchlist } from '../../hooks/useWatchlist';
@@ -197,9 +197,9 @@ export const TranslationView: React.FC = () => {
     await parseAndTranslate(chapter.nextUrl);
   };
 
-  const handleSaveWithDialog = async (format: 'txt' | 'html' | 'md', includeOriginal: boolean) => {
+  const handleSaveWithDialog = async (format: 'txt' | 'html' | 'md', includeOriginal: boolean): Promise<SaveResult> => {
     const chapterContent = useTranslationStore.getState().getChapterContent();
-    if (!chapterContent) return;
+    if (!chapterContent) return 'failed';
     try {
       const path = await invoke<string>('save_chapter_with_dialog', {
         request: {
@@ -215,23 +215,25 @@ export const TranslationView: React.FC = () => {
       });
       if (isWeb) {
         showToast(localeMessages.common.web.download);
-        return;
+        return 'success';
       }
       await message(localeMessages.translation.saveResult.successMessage(path), {
         title: localeMessages.translation.saveResult.successTitle,
       });
+      return 'success';
     } catch (err) {
       const errorMessage = String(err);
       if (isWeb) {
         showError(localeMessages.translation.saveResult.failureTitle, errorMessage);
-        throw err;
+        return 'failed';
       }
-      if (!errorMessage.includes('취소')) {
-        await message(localeMessages.translation.saveResult.failureMessage(String(err)), {
-          title: localeMessages.translation.saveResult.failureTitle,
-          kind: 'error',
-        });
-      }
+      // The exact text from export.rs: a localized OS error can also contain '취소'.
+      if (errorMessage === '저장이 취소되었습니다.') return 'cancelled';
+      await message(localeMessages.translation.saveResult.failureMessage(String(err)), {
+        title: localeMessages.translation.saveResult.failureTitle,
+        kind: 'error',
+      });
+      return 'failed';
     }
   };
 
