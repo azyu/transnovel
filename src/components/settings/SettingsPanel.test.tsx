@@ -38,7 +38,7 @@ describe('SettingsPanel', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-    useUIStore.setState({ theme: 'dark', language: 'ko' });
+    useUIStore.setState({ ...useUIStore.getInitialState(), theme: 'dark', language: 'ko' });
     originalSettingsMessages = messages.settings;
   });
 
@@ -147,5 +147,66 @@ describe('SettingsPanel', () => {
 
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
     expect(document.activeElement).toBe(tabs[0]);
+  });
+
+  describe('when the user leaves the settings tab and returns', () => {
+    const SettingsRoute = () => {
+      const currentTab = useUIStore((state) => state.currentTab);
+      return currentTab === 'settings' ? <SettingsPanel /> : null;
+    };
+    const tab = (id: string) => container.querySelector<HTMLButtonElement>(`#settings-tab-${id}`)!;
+    const goTo = (target: 'translation' | 'settings') =>
+      act(() => useUIStore.getState().setTab(target));
+
+    beforeEach(() => {
+      useUIStore.setState({ currentTab: 'settings' });
+      act(() => root.render(<SettingsRoute />));
+    });
+
+    it('opens LLM from the initial store state', () => {
+      expect(useUIStore.getInitialState().settingsTab).toBe('llm');
+      expect(tab('llm')).toHaveAttribute('aria-selected', 'true');
+      expect(container.querySelector('#settings-panel-llm')).not.toHaveAttribute('hidden');
+    });
+
+    it('restores the subsection', () => {
+      act(() => tab('advanced').click());
+      goTo('translation');
+      expect(tab('advanced')).toBeNull();
+      goTo('settings');
+
+      expect(tab('advanced')).toHaveAttribute('aria-selected', 'true');
+      expect(tab('advanced')).toHaveAttribute('tabindex', '0');
+      expect(tab('llm')).toHaveAttribute('tabindex', '-1');
+      expect(container.querySelector('#settings-panel-advanced')).not.toHaveAttribute('hidden');
+      expect(container.querySelector('#settings-panel-llm')).toHaveAttribute('hidden');
+    });
+
+    it('does not take focus on return, and still moves focus on keyboard changes', () => {
+      const outside = document.createElement('button');
+      document.body.appendChild(outside);
+      try {
+        act(() => tab('advanced').click());
+        goTo('translation');
+        outside.focus();
+        goTo('settings');
+
+        expect(tab('advanced')).toHaveAttribute('aria-selected', 'true');
+        expect(document.activeElement).toBe(outside);
+
+        const press = (id: string, key: string) =>
+          act(() => {
+            tab(id).dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key }));
+          });
+        press('advanced', 'ArrowLeft');
+        expect(document.activeElement).toBe(tab('view'));
+        press('view', 'Home');
+        expect(document.activeElement).toBe(tab('llm'));
+        press('llm', 'End');
+        expect(document.activeElement).toBe(tab('about'));
+      } finally {
+        outside.remove();
+      }
+    });
   });
 });
