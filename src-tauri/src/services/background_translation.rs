@@ -255,7 +255,7 @@ pub async fn claim_chapter_revision(
     content_hash: &str,
     should_stop: impl Fn() -> bool,
 ) -> Result<Option<ChapterClaim>, String> {
-    let chapter = ChapterIdentity::new(chapter_number, episode_id);
+    let chapter = ChapterIdentity::new(site, chapter_number, episode_id);
     let Some(claim) = claim_chapter(site, novel_id, &chapter, should_stop).await else {
         return Ok(None);
     };
@@ -1618,12 +1618,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_claim_names_a_kakuyomu_episode_and_not_its_number() {
-        let first = ChapterIdentity::new(1, Some("100"));
+        let first = ChapterIdentity::new("kakuyomu", 1, Some("100"));
         let _held = claim_chapter("kakuyomu", "claim-identity", &first, || false)
             .await
             .unwrap();
         let waiting = |number, episode| async move {
-            let chapter = ChapterIdentity::new(number, Some(episode));
+            let chapter = ChapterIdentity::new("kakuyomu", number, Some(episode));
             tokio::time::timeout(
                 Duration::from_millis(50),
                 claim_chapter("kakuyomu", "claim-identity", &chapter, || false),
@@ -1634,5 +1634,35 @@ mod tests {
         // A catalog refresh moved the episode to number 2 and put another one at number 1.
         assert!(waiting(2, "100").await);
         assert!(!waiting(1, "200").await);
+    }
+
+    #[tokio::test]
+    async fn an_episode_id_does_not_change_the_claim_of_a_numbered_chapter() {
+        let pool = empty_pool().await;
+        let held = ChapterUpsert {
+            site: "syosetu",
+            novel_id: "claim-numbered",
+            chapter_number: 1,
+            chapter_url: "https://ncode.syosetu.com/claim-numbered/1/",
+            title: None,
+            subtitle: None,
+            original_content: "<p>body</p>",
+        };
+        let _held = claim_chapter("syosetu", "claim-numbered", &held.identity(), || false)
+            .await
+            .unwrap();
+
+        let second = claim_chapter_revision(
+            &pool,
+            "syosetu",
+            "claim-numbered",
+            1,
+            Some("1"),
+            "hash",
+            || false,
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(50), second)
+            .await
+            .is_err());
     }
 }

@@ -482,7 +482,7 @@ async fn prepare_episode(
     .await
     .map_err(|e| e.to_string())?;
     if reserved.rows_affected() == 0 {
-        return Err("Kakuyomu 에피소드가 변경되었습니다. 다시 시도해 주세요.".into());
+        return Err(EPISODE_CHANGED.into());
     }
     tx.commit().await.map_err(|e| e.to_string())
 }
@@ -544,19 +544,20 @@ impl std::fmt::Display for ChapterIdentity {
 }
 
 impl ChapterIdentity {
-    pub fn new(chapter_number: u32, episode: Option<&str>) -> Self {
-        episode.map_or(Self::Number(chapter_number), |id| {
-            Self::Episode(id.to_string())
-        })
+    /// Only Kakuyomu names its chapters by episode. `episode` is ignored for other sites.
+    pub fn new(site: &str, chapter_number: u32, episode: Option<&str>) -> Self {
+        episode
+            .filter(|_| site == "kakuyomu")
+            .map_or(Self::Number(chapter_number), |id| {
+                Self::Episode(id.to_string())
+            })
     }
 }
 
 impl ChapterUpsert<'_> {
     pub fn identity(&self) -> ChapterIdentity {
-        let episode = (self.site == "kakuyomu")
-            .then(|| episode_id(self.chapter_url, self.novel_id))
-            .flatten();
-        ChapterIdentity::new(self.chapter_number, episode)
+        let episode = episode_id(self.chapter_url, self.novel_id);
+        ChapterIdentity::new(self.site, self.chapter_number, episode)
     }
 }
 
@@ -591,6 +592,7 @@ pub async fn stored_chapter_revisions_with_pool(
         .map(|row| {
             (
                 ChapterIdentity::new(
+                    site,
                     row.get::<i64, _>("chapter_number") as u32,
                     row.get::<Option<String>, _>("episode_id").as_deref(),
                 ),
@@ -619,6 +621,8 @@ pub async fn is_chapter_completed_with_pool(
     .await
     .map_err(|error| error.to_string())
 }
+
+const EPISODE_CHANGED: &str = "Kakuyomu 에피소드가 변경되었습니다. 다시 시도해 주세요.";
 
 const STORED_SOURCE_IS_NEWER: &str =
     "원문을 가져오는 동안 저장된 원문이 바뀌어 덮어쓰지 않았습니다.";
@@ -735,15 +739,19 @@ async fn write_chapter_in(
         return Err("Kakuyomu 에피소드 요청을 확인할 수 없습니다.".into());
     }
     let content_hash = chapter_content_hash(input.title, input.subtitle, input.original_content);
+    // A reader request that a newer background result took the reservation of.
+    let mut superseded = false;
     let (chapter_number, episode, display_number) = if input.site == "kakuyomu" {
         let episode = episode_id(input.chapter_url, input.novel_id)
             .ok_or("Kakuyomu 에피소드 URL이 올바르지 않습니다.")?;
         if let Some(request) = request {
-            let (number, current): (u32, u32) = sqlx::query_as(
-                "SELECT c.chapter_number, c.display_number FROM chapters c
+            let (number, current, reservation): (u32, u32, Option<i64>) = sqlx::query_as(
+                "SELECT c.chapter_number, c.display_number, c.body_request FROM chapters c
                  JOIN novels n ON n.id = c.novel_id
-                 WHERE n.site = 'kakuyomu' AND n.novel_id = ? AND c.episode_id = ?
-                   AND n.id = ? AND (? OR c.body_request = ?) AND c.display_number IS NOT NULL",
+                 WHERE n.site = 'kakuyomu' AND n.novel_id = ?1 AND c.episode_id = ?2
+                   AND n.id = ?3 AND c.display_number IS NOT NULL
+                   AND (?4 OR c.body_request = ?5
+                        OR (c.body_request IS NULL AND c.body_revision = ?5))",
             )
             .bind(input.novel_id)
             .bind(episode)
@@ -753,7 +761,8 @@ async fn write_chapter_in(
             .fetch_optional(&mut **transaction)
             .await
             .map_err(|e| e.to_string())?
-            .ok_or("Kakuyomu 에피소드가 변경되었습니다. 다시 시도해 주세요.")?;
+            .ok_or(EPISODE_CHANGED)?;
+            superseded = before_fetch.is_none() && reservation.is_none();
             (number, Some(episode), Some(current))
         } else {
             // Without the catalog we know which episode moved out, but not its new position.
@@ -801,6 +810,10 @@ async fn write_chapter_in(
             });
         existing_hash != content_hash
     });
+    // The same body can still be read. Another one is older than the stored body.
+    if superseded && content_changed {
+        return Err(EPISODE_CHANGED.to_string());
+    }
     // The transaction holds the write lock of the database from its start, so nothing
     // is written between this check and the commit.
     if let Some(before_fetch) = before_fetch {
@@ -829,6 +842,13 @@ async fn write_chapter_in(
         .map(|row| row.get::<String, _>("status"))
         .filter(|status| status != "awaiting_body")
         .unwrap_or_else(|| "pending".to_string());
+    // A reader's store uses up its reservation. A background store takes the reservation
+    // of an older request only when it changes the body.
+    let keep_reservations_from = match (before_fetch, request) {
+        (None, _) => i64::MAX,
+        (Some(_), Some(request)) if content_changed => request.revision,
+        (Some(_), _) => 0,
+    };
     let result = sqlx::query(
         "INSERT INTO chapters
             (novel_id, chapter_number, chapter_url, title, subtitle, original_content, content_hash, episode_id, display_number)
@@ -840,7 +860,7 @@ async fn write_chapter_in(
            episode_id = excluded.episode_id,
            display_number = excluded.display_number,
            status = ?,
-           body_request = CASE WHEN ? THEN chapters.body_request END,
+           body_request = CASE WHEN chapters.body_revision >= ? THEN chapters.body_request END,
            title = excluded.title,
            subtitle = excluded.subtitle,
            original_content = excluded.original_content,
@@ -857,7 +877,7 @@ async fn write_chapter_in(
     .bind(input.site)
     .bind(input.novel_id)
     .bind(&status)
-    .bind(before_fetch.is_some())
+    .bind(keep_reservations_from)
     .execute(&mut **transaction)
     .await
     .map_err(|error| error.to_string())?;
@@ -2537,5 +2557,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(novels, 0);
+    }
+
+    #[tokio::test]
+    async fn a_late_kakuyomu_reader_body_does_not_replace_a_newer_background_result() {
+        let pool = setup_test_pool().await;
+        let catalog = kakuyomu_catalog(&[EPISODE_A]);
+        let late_reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, late_reader)
+            .await
+            .unwrap();
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(&pool, &catalog, EPISODE_A, background)
+            .await
+            .unwrap();
+        let newer = kakuyomu_source(1, "<p>newer</p>");
+        assert!(store_background(&pool, newer, background, &before_fetch)
+            .await
+            .unwrap());
+
+        let older = kakuyomu_source(1, "<p>older</p>");
+        upsert_fetched_chapter(&pool, older, Some(late_reader))
+            .await
+            .expect_err("the prefetch stored a newer body");
+
+        let stored = chapter_for_translation(&pool, "kakuyomu", "42", 1, Some("100"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.original_content, "<p>newer</p>");
+        assert_eq!(stored.translations[0].translated_text, "translated");
+        assert!(
+            is_chapter_completed_with_pool(&pool, "kakuyomu", "42", stored.chapter_number)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kakuyomu_reader_request_that_is_newer_than_the_background_one_replaces_its_body() {
+        let pool = setup_test_pool().await;
+        let catalog = kakuyomu_catalog(&[EPISODE_A]);
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(&pool, &catalog, EPISODE_A, background)
+            .await
+            .unwrap();
+        let reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, reader)
+            .await
+            .unwrap();
+        let older = kakuyomu_source(1, "<p>older</p>");
+        store_background(&pool, older, background, &StoredRevisions::new())
+            .await
+            .unwrap();
+
+        let newer = kakuyomu_source(1, "<p>newer</p>");
+        let (read, _) = upsert_fetched_chapter(&pool, newer, Some(reader))
+            .await
+            .unwrap();
+        assert_eq!(read.original_content, "<p>newer</p>");
+        assert!(read.translations.is_empty());
     }
 }
