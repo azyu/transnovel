@@ -709,10 +709,10 @@ impl TranslatorService {
     ) -> Result<(String, TranslationCacheContext), String> {
         // The dictionary is a part of the cache fingerprint. Without it every lookup
         // misses, and the stored translations of the chapter are requested again.
-        let dictionary = get_novel_character_dictionary(site, novel_id)
+        let dictionary = get_novel_character_dictionary(get_pool()?, site, novel_id)
             .await
             .map_err(|error| format!("캐릭터 사전을 읽지 못했습니다: {error}"))?;
-        let dictionary_note = format_character_dictionary_note(&dictionary);
+        let dictionary_note = format_character_dictionary_note(&dictionary.entries);
         let additional_note = additional_note.unwrap_or_default();
         let full_note = compose_note(
             &self.translation_note,

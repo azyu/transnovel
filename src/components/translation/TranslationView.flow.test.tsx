@@ -2,7 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TranslationView } from './TranslationView';
-import { messages } from '../../i18n';
+import { getMessages, messages } from '../../i18n';
 import { useUIStore } from '../../stores/uiStore';
 import { useSeriesStore } from '../../stores/seriesStore';
 import { useTranslationStore } from '../../stores/translationStore';
@@ -38,7 +38,8 @@ describe('TranslationView translation flow', () => {
   let root: Root;
   let listeners: Map<string, Listener>;
   let listenGate: Promise<void> | null;
-  let finishSave: () => void;
+  let finishSave: (outcome?: 'saved' | 'refused') => void;
+  let resetRevision: string | null;
   let failSave: (error: Error) => void;
 
   const calls = (name: string) => invokeMock.mock.calls.filter(([command]) => command === name);
@@ -68,6 +69,7 @@ describe('TranslationView translation flow', () => {
     root = createRoot(container);
     listeners = new Map();
     listenGate = null;
+    resetRevision = null;
     listenMock.mockImplementation(async (event: string, handler: Listener) => {
       listeners.set(event, handler);
       if (listenGate) await listenGate;
@@ -91,13 +93,13 @@ describe('TranslationView translation flow', () => {
       if (command === 'get_chapter_list') return { chapters: [] };
       if (command === 'get_completed_chapters') return [3];
       if (command === 'get_settings') return [];
-      if (command === 'get_novel_character_dictionary') return [];
+      if (command === 'get_novel_character_dictionary') return { entries: [], resetRevision };
       if (command === 'extract_character_dictionary_candidates') {
         return [{ source_text: '太郎', reading: 'たろう', target_name: '타로' }];
       }
       if (command === 'save_novel_character_dictionary') {
         return new Promise((resolve, reject) => {
-          finishSave = () => resolve({ cleared_cache: false });
+          finishSave = (outcome = 'saved') => resolve(outcome);
           failSave = reject;
         });
       }
@@ -227,5 +229,49 @@ describe('TranslationView translation flow', () => {
     await click('닫기');
 
     expect(calls('prefetch_chapter_translation')).toHaveLength(1);
+  });
+
+  it.each(['ko', 'en'] as const)('keeps the edits and explains the refusal in %s after a reset in another window', async (language) => {
+    useUIStore.setState({ language });
+    await act(async () => {});
+    const { dictionary, dictionaryModal } = getMessages(language).translation;
+    const targetName = () => document.body.querySelector<HTMLInputElement>(
+      `input[placeholder="${dictionaryModal.fields.targetName.placeholder}"]`,
+    )!;
+    await click(dictionary.open);
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(targetName(), '입력한 이름');
+      targetName().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(dictionary.manualSaveLabel);
+    await act(async () => {
+      finishSave('refused');
+    });
+
+    expect(targetName().value).toBe('입력한 이름');
+    expect(useUIStore.getState().toast).toMatchObject({
+      type: 'error',
+      message: dictionary.saveFailed,
+      detail: dictionary.saveRefused,
+    });
+  });
+
+  it('saves a review with the revision of its own dictionary read, not of the read before the save', async () => {
+    resetRevision = '100';
+    await click(messages.translation.navigation.nextChapter);
+    await emit('translation-complete', {
+      success: true, total: 2, failed_count: 0, input_tokens: 0, output_tokens: 0,
+    });
+    // Another window resets the data while the review is open.
+    resetRevision = '200';
+    await click(messages.translation.dictionary.reviewSaveLabel);
+
+    expect(calls('save_novel_character_dictionary')[0][1]).toMatchObject({ resetRevision: '100' });
+    await act(async () => {
+      finishSave('refused');
+    });
+    expect(useTranslationStore.getState().pendingCharacterDictionaryReview).not.toBeNull();
+    expect(button(messages.translation.dictionary.reviewSaveLabel)).toBeEnabled();
   });
 });

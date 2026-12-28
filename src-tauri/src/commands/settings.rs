@@ -138,7 +138,7 @@ pub(crate) async fn set_setting_with_pool(
     save_setting(pool, key, value, revision.as_deref()).await
 }
 
-async fn current_reset_revision(
+pub(crate) async fn current_reset_revision(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Option<String>, String> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")

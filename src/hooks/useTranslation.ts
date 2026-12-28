@@ -11,6 +11,7 @@ import type { AppUpdateStatus } from '../stores/updateStore';
 import type {
   Chapter,
   ChapterContent,
+  CharacterDictionary,
   CharacterDictionaryEntry,
   CharacterDictionaryReview,
   ExportRequest,
@@ -207,7 +208,7 @@ export const useTranslation = () => {
   const translationStatusMessages = localeMessages.translation.translation;
 
   const getCharacterDictionary = useCallback(async (site: string, novelId: string) => {
-    return invoke<CharacterDictionaryEntry[]>('get_novel_character_dictionary', {
+    return invoke<CharacterDictionary>('get_novel_character_dictionary', {
       site,
       novelId,
     });
@@ -217,13 +218,18 @@ export const useTranslation = () => {
     site: string,
     novelId: string,
     entries: CharacterDictionaryEntry[],
+    resetRevision: string | null,
   ) => {
-    return resetSensitiveInvoke<{ cleared_cache: boolean }>('save_novel_character_dictionary', {
+    const outcome = await resetSensitiveInvoke<'saved' | 'refused'>('save_novel_character_dictionary', {
       site,
       novelId,
       entries,
+      resetRevision,
     });
-  }, []);
+    if (outcome === 'refused') {
+      throw new Error(localeMessages.translation.dictionary.saveRefused);
+    }
+  }, [localeMessages]);
 
   const maybePrepareCharacterDictionaryReview = useCallback(async (
     chapter: ReturnType<typeof useTranslationStore.getState>['chapter'],
@@ -238,7 +244,7 @@ export const useTranslation = () => {
     }
     if (!(await isAutoProperNounDictionaryEnabled()) || !isCurrentChapter()) return;
 
-    const existingEntries = await getCharacterDictionary(chapter.site, chapter.novelId);
+    const stored = await getCharacterDictionary(chapter.site, chapter.novelId);
     if (!isCurrentChapter()) return;
 
     const extractedEntries = await invoke<CharacterDictionaryEntry[]>('extract_character_dictionary_candidates', {
@@ -253,7 +259,7 @@ export const useTranslation = () => {
       },
     });
 
-    const entries = filterNewProperNounEntries(existingEntries, extractedEntries);
+    const entries = filterNewProperNounEntries(stored.entries, extractedEntries);
     if (entries.length === 0 || !isCurrentChapter()) {
       return;
     }
@@ -263,6 +269,7 @@ export const useTranslation = () => {
       novel_id: chapter.novelId,
       chapter_number: chapter.chapterNumber,
       entries,
+      reset_revision: stored.resetRevision,
     });
     showToast(`새 고유명사 후보 ${entries.length}개를 확인해주세요.`);
   }, [getCharacterDictionary, setPendingCharacterDictionaryReview, showToast]);

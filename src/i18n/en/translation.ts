@@ -9,6 +9,8 @@ export const translationMessages = {
     loading: 'Loading dictionary...',
     loadFailed: 'Failed to load dictionary',
     saveFailed: 'Failed to save dictionary',
+    saveRefused:
+      'The dictionary was not saved because another window reset the data or the work is no longer stored. Your edits are still in the editor. Copy what you need, load the work again, and reopen the dictionary.',
     saveSuccess: 'Saved the custom proper noun dictionary.',
     missingTarget: 'Unable to determine which work to save.',
     reviewTitle: 'Review proper noun candidates',

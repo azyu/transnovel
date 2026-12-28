@@ -31,6 +31,7 @@ interface DictionaryWork {
 interface DictionarySession extends DictionaryWork {
   generation: number;
   entries: CharacterDictionaryEntry[] | null;
+  resetRevision: string | null;
   review: CharacterDictionaryReview | null;
   isSaving?: boolean;
 }
@@ -249,6 +250,7 @@ export const TranslationView: React.FC = () => {
       ...target,
       generation: nextDictionaryGeneration(),
       entries: review?.entries ?? null,
+      resetRevision: review?.reset_revision ?? null,
       review,
     };
     setDictionarySession(session);
@@ -309,9 +311,9 @@ export const TranslationView: React.FC = () => {
 
     const session = startDictionarySession(target, null);
     try {
-      const entries = await getCharacterDictionary(session.site, session.novelId);
+      const dictionary = await getCharacterDictionary(session.site, session.novelId);
       if (isCurrentDictionarySession(session)) {
-        setDictionarySession({ ...session, entries });
+        setDictionarySession({ ...session, ...dictionary });
       }
     } catch (err) {
       if (isCurrentDictionarySession(session)) {
@@ -339,13 +341,14 @@ export const TranslationView: React.FC = () => {
     try {
       const entriesToSave = session.review
         ? mergeCharacterDictionaryEntries(
-            await getCharacterDictionary(session.site, session.novelId),
+            (await getCharacterDictionary(session.site, session.novelId)).entries,
             entries,
           )
         : entries;
       if (!isCurrentDictionarySession(session)) return;
 
-      await saveCharacterDictionary(session.site, session.novelId, entriesToSave);
+      // The revision of the session and not of the read above: a review can be older than a reset.
+      await saveCharacterDictionary(session.site, session.novelId, entriesToSave, session.resetRevision);
       if (!isCurrentDictionarySession(session)) return;
 
       savingDictionaryGeneration.current = null;
@@ -354,7 +357,7 @@ export const TranslationView: React.FC = () => {
     } catch (err) {
       if (isCurrentDictionarySession(session)) {
         setDictionarySession({ ...session, isSaving: false });
-        showError(localeMessages.translation.dictionary.saveFailed, String(err));
+        showError(localeMessages.translation.dictionary.saveFailed, err instanceof Error ? err.message : String(err));
       }
     } finally {
       if (savingDictionaryGeneration.current === session.generation) savingDictionaryGeneration.current = null;
