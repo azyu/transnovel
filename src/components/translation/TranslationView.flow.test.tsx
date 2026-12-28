@@ -102,6 +102,9 @@ describe('TranslationView translation flow', () => {
         });
       }
       if (command === 'prefetch_chapter_translation') return false;
+      if (command === 'translate_paragraphs_streaming') {
+        return { success: true, translated: ['제3화', '본문'] };
+      }
       return null;
     });
     useUIStore.setState({ theme: 'dark', language: 'ko', toast: null });

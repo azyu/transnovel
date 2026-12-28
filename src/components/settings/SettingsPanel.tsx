@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { LLMSettings } from './LLMSettings';
 import { TranslationSettings } from './TranslationSettings';
 import { ViewSettings } from './ViewSettings';
@@ -7,12 +7,11 @@ import { ApiLogsSettings } from './ApiLogsSettings';
 import { AboutSettings } from './AboutSettings';
 import { useSettingsMessages } from './useSettingsMessages';
 import { useUIStore } from '../../stores/uiStore';
+import type { SettingsTab } from '../../types';
 import { useTranslationStore } from '../../stores/translationStore';
 import { isWeb } from '../../platform/runtime';
 import { getMessages } from '../../i18n';
 import { Button } from '../common/Button';
-
-type SettingsTab = 'llm' | 'translation' | 'view' | 'advanced' | 'api-logs' | 'about';
 
 export const SettingsPanel: React.FC = () => isWeb ? <BrowserSettings /> : <DesktopSettings />;
 
@@ -34,10 +33,9 @@ function BrowserSettings() {
 }
 
 const DesktopSettings: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('llm');
+  const { theme, settingsTab: activeTab, setSettingsTab: setActiveTab } = useUIStore();
   const tabRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement>>>({});
   const previousTabRef = useRef(activeTab);
-  const { theme } = useUIStore();
   const settingsMessages = useSettingsMessages();
 
   const tabs: { id: SettingsTab; label: string }[] = [

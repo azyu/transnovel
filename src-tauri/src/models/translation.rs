@@ -15,6 +15,12 @@ pub struct TranslationResult {
     pub model_used: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct StreamingTranslationResult {
+    pub translated: Vec<String>,
+    pub success: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Paragraph {

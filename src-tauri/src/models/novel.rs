@@ -91,6 +91,8 @@ pub enum WatchlistMoveDirection {
 #[serde(rename_all = "camelCase")]
 pub struct WatchlistEpisode {
     pub chapter_number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
     pub chapter_url: String,
     pub title: Option<String>,
     pub is_new: bool,

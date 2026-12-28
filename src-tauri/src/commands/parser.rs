@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+use crate::db::get_pool;
 use crate::models::novel::{ChapterContent, ChapterInfo, SeriesInfo};
-use crate::parsers::{get_parser_for_url, ParsedUrl};
+use crate::parsers::{get_parser_for_url, kakuyomu::episode_id, ParsedUrl};
 use crate::services::chapter_persistence::{
-    extract_chapter_paragraphs as extract_paragraphs, upsert_chapter, ChapterUpsert,
+    extract_chapter_paragraphs as extract_paragraphs, persist_kakuyomu_catalog,
+    prepare_background_kakuyomu_chapter, prepare_kakuyomu_chapter, upsert_fetched_chapter,
+    ChapterUpsert, KakuyomuRequest,
 };
 use crate::services::novel_metadata::upsert_novel_metadata;
+use crate::services::work_lease::begin_work;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ParseUrlResult {
@@ -19,6 +23,8 @@ pub struct ParseChapterResult {
     pub site: String,
     pub novel_id: String,
     pub chapter_number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
     pub title: String,
     pub subtitle: String,
     pub paragraphs: Vec<String>,
@@ -32,15 +38,26 @@ pub(crate) struct PersistedParsedChapter {
     pub(crate) parsed: ParsedUrl,
     pub(crate) content: ChapterContent,
     pub(crate) chapter_number: u32,
+    pub(crate) episode_id: Option<String>,
     pub(crate) content_hash: String,
 }
 
-/// A chapter as its site returned it. Nothing of it is stored yet.
+/// Who asked for a chapter. The body request of a reader replaces an earlier one for the
+/// same Kakuyomu episode; a background fetch leaves the request of a reader alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchFor {
+    Reader,
+    Background,
+}
+
+/// A chapter as its site returned it. Its source is not stored yet.
 pub(crate) struct FetchedChapter {
     pub(crate) parsed: ParsedUrl,
     pub(crate) content: ChapterContent,
     pub(crate) chapter_number: u32,
     pub(crate) chapter_url: String,
+    /// Set for a Kakuyomu chapter. Its catalog and the position of the episode are stored.
+    pub(crate) kakuyomu: Option<KakuyomuRequest>,
 }
 
 impl FetchedChapter {
@@ -64,15 +81,6 @@ impl FetchedChapter {
             title: self.content.title.as_deref(),
             subtitle: self.content.subtitle.as_deref(),
             original_content: &self.content.content,
-        }
-    }
-
-    pub(crate) fn into_persisted(self, content_hash: String) -> PersistedParsedChapter {
-        PersistedParsedChapter {
-            parsed: self.parsed,
-            content: self.content,
-            chapter_number: self.chapter_number,
-            content_hash,
         }
     }
 }
@@ -101,9 +109,13 @@ pub async fn get_chapter_content(url: String) -> Result<ChapterContent, String> 
 #[tauri::command]
 pub async fn get_series_info(url: String) -> Result<SeriesInfo, String> {
     let parser = get_parser_for_url(&url).ok_or("지원하지 않는 사이트입니다.")?;
+    let pool = get_pool()?;
+    let _work = begin_work(pool).await?;
+    let request = KakuyomuRequest::for_url(pool, &url).await?;
     let series_info = parser.get_series_info(&url).await?;
-
-    if let Err(error) = upsert_novel_metadata(
+    if let Some(request) = request {
+        persist_kakuyomu_catalog(pool, &series_info, request).await?;
+    } else if let Err(error) = upsert_novel_metadata(
         &series_info.site,
         &series_info.novel_id,
         Some(&series_info.title),
@@ -122,43 +134,68 @@ pub async fn get_series_info(url: String) -> Result<SeriesInfo, String> {
     Ok(series_info)
 }
 
-pub(crate) async fn fetch_and_persist_chapter(
-    url: &str,
-) -> Result<PersistedParsedChapter, String> {
-    let fetched = fetch_chapter(url).await?;
-    fetched.persist_novel_metadata().await?;
-    let persisted = upsert_chapter(fetched.as_upsert()).await?;
-    Ok(fetched.into_persisted(persisted.content_hash))
+pub(crate) async fn fetch_and_persist_chapter(url: &str) -> Result<PersistedParsedChapter, String> {
+    let pool = get_pool()?;
+    let _work = begin_work(pool).await?;
+    let fetched = fetch_chapter(url, FetchFor::Reader).await?;
+    if fetched.kakuyomu.is_none() {
+        fetched.persist_novel_metadata().await?;
+    }
+    let (persisted, chapter_number) =
+        upsert_fetched_chapter(pool, fetched.as_upsert(), fetched.kakuyomu).await?;
+    if let Some(request) = fetched.kakuyomu {
+        request
+            .save_body_title(pool, fetched.content.novel_title.as_deref())
+            .await?;
+    }
+    let episode_id = episode_id(&fetched.chapter_url, &fetched.parsed.novel_id).map(str::to_owned);
+    let mut content = fetched.content;
+    content.chapter_number = Some(chapter_number);
+    Ok(PersistedParsedChapter {
+        parsed: fetched.parsed,
+        content,
+        chapter_number,
+        episode_id,
+        content_hash: persisted.content_hash,
+    })
 }
 
-/// Fetches the chapter at `url` from its site. Writes nothing.
-pub(crate) async fn fetch_chapter(url: &str) -> Result<FetchedChapter, String> {
+/// Fetches the chapter at `url` from its site. Does not store its source. For Kakuyomu it
+/// stores the catalog that it read on the way, like every other read of a catalog.
+/// The caller holds a work lease until it has stored or dropped the result.
+pub(crate) async fn fetch_chapter(url: &str, purpose: FetchFor) -> Result<FetchedChapter, String> {
     let parsed = ParsedUrl::from_url(url).ok_or("지원하지 않는 URL 형식입니다.")?;
     let parser = get_parser_for_url(url).ok_or("지원하지 않는 사이트입니다.")?;
-    let (actual_url, chapter_number) = if has_explicit_chapter_url(&parsed, url) {
-        let series_info = if parsed.site == "kakuyomu" {
-            Some(parser.get_series_info(url).await?)
-        } else {
-            None
-        };
-        let chapter = resolve_explicit_chapter_number(&parsed, url, series_info.as_ref())?;
-        (url.to_string(), chapter)
+    let pool = get_pool()?;
+    let request = KakuyomuRequest::begin(pool, &parsed.site, &parsed.novel_id).await?;
+    let explicit = parsed.has_explicit_chapter(url);
+    let catalog = if parsed.site == "kakuyomu" {
+        Some(parser.get_series_info(url).await?)
+    } else if !explicit {
+        parser.get_series_info(url).await.ok()
     } else {
-        let series_info = parser.get_series_info(url).await.ok();
-
-        if let Some(info) = series_info {
-            if !info.chapters.is_empty() {
-                let first_chapter_url = &info.chapters[0].url;
-                (first_chapter_url.clone(), 1u32)
-            } else {
-                (url.to_string(), 1u32)
-            }
-        } else {
-            (url.to_string(), 1u32)
-        }
+        None
+    };
+    let (actual_url, chapter_number) = if explicit {
+        let number = resolve_explicit_chapter_number(&parsed, url, catalog.as_ref())?;
+        (url.to_string(), number)
+    } else if let Some(first) = catalog.as_ref().and_then(|series| series.chapters.first()) {
+        (first.url.clone(), 1)
+    } else {
+        (url.to_string(), 1)
     };
 
     let actual_parsed = ParsedUrl::from_url(&actual_url).unwrap_or(parsed);
+    if let (Some(series), Some(request)) = (&catalog, request) {
+        match purpose {
+            FetchFor::Reader => {
+                prepare_kakuyomu_chapter(pool, series, &actual_url, request).await?
+            }
+            FetchFor::Background => {
+                prepare_background_kakuyomu_chapter(pool, series, &actual_url, request).await?
+            }
+        }
+    }
     let mut content = parser.get_chapter(&actual_url).await?;
     let resolved_chapter_number = if actual_parsed.site == "kakuyomu" {
         chapter_number
@@ -172,6 +209,7 @@ pub(crate) async fn fetch_chapter(url: &str) -> Result<FetchedChapter, String> {
         content,
         chapter_number: resolved_chapter_number,
         chapter_url: actual_url,
+        kakuyomu: request,
     })
 }
 
@@ -181,6 +219,7 @@ pub async fn parse_chapter(url: String) -> Result<ParseChapterResult, String> {
         parsed,
         content,
         chapter_number,
+        episode_id,
         content_hash,
     } = fetch_and_persist_chapter(&url).await?;
     let paragraphs = extract_paragraphs(&content.content);
@@ -189,6 +228,7 @@ pub async fn parse_chapter(url: String) -> Result<ParseChapterResult, String> {
         site: parsed.site,
         novel_id: parsed.novel_id,
         chapter_number,
+        episode_id,
         title: content.title.unwrap_or_default(),
         subtitle: content.subtitle.unwrap_or_default(),
         paragraphs,
@@ -202,9 +242,13 @@ pub async fn parse_chapter(url: String) -> Result<ParseChapterResult, String> {
 #[tauri::command]
 pub async fn get_chapter_list(url: String) -> Result<ChapterListResult, String> {
     let parser = get_parser_for_url(&url).ok_or("지원하지 않는 사이트입니다.")?;
+    let pool = get_pool()?;
+    let _work = begin_work(pool).await?;
+    let request = KakuyomuRequest::for_url(pool, &url).await?;
     let series_info = parser.get_series_info(&url).await?;
-
-    if let Err(error) = upsert_novel_metadata(
+    if let Some(request) = request {
+        persist_kakuyomu_catalog(pool, &series_info, request).await?;
+    } else if let Err(error) = upsert_novel_metadata(
         &series_info.site,
         &series_info.novel_id,
         Some(&series_info.title),
@@ -225,35 +269,18 @@ pub async fn get_chapter_list(url: String) -> Result<ChapterListResult, String> 
     })
 }
 
-fn has_explicit_chapter_url(parsed: &ParsedUrl, url: &str) -> bool {
-    parsed.chapter.is_some() || (parsed.site == "kakuyomu" && url.contains("/episodes/"))
-}
-fn kakuyomu_episode_id(url: &str) -> Option<&str> {
-    let path = url
-        .split('#')
-        .next()
-        .unwrap_or(url)
-        .split('?')
-        .next()
-        .unwrap_or(url)
-        .trim_end_matches('/');
-    let (prefix, episode_id) = path.rsplit_once("/episodes/")?;
-    (!prefix.is_empty() && !episode_id.is_empty() && !episode_id.contains('/'))
-        .then_some(episode_id)
-}
-
 fn resolve_explicit_chapter_number(
     parsed: &ParsedUrl,
     url: &str,
     series_info: Option<&SeriesInfo>,
 ) -> Result<u32, String> {
     if parsed.site == "kakuyomu" {
-        let episode_id = kakuyomu_episode_id(url)
+        let expected_id = episode_id(url, &parsed.novel_id)
             .ok_or_else(|| "Kakuyomu 에피소드 URL이 올바르지 않습니다.".to_string())?;
         let mut matches = series_info
             .into_iter()
             .flat_map(|info| info.chapters.iter())
-            .filter(|chapter| kakuyomu_episode_id(&chapter.url) == Some(episode_id));
+            .filter(|chapter| episode_id(&chapter.url, &parsed.novel_id) == Some(expected_id));
         let chapter = matches
             .next()
             .ok_or_else(|| "목차에서 Kakuyomu 에피소드 순서를 확인할 수 없습니다.".to_string())?;
@@ -288,8 +315,7 @@ mod tests {
         };
 
         assert!(
-            has_explicit_chapter_url(
-                &parsed,
+            parsed.has_explicit_chapter(
                 "https://kakuyomu.jp/works/822139846175419285/episodes/822139846176062656",
             ),
             "Kakuyomu episode URLs use long episode IDs, so chapter routing cannot depend on u32 parsing",
@@ -304,10 +330,7 @@ mod tests {
             chapter: None,
         };
 
-        assert!(!has_explicit_chapter_url(
-            &parsed,
-            "https://ncode.syosetu.com/n1234ab/"
-        ));
+        assert!(!parsed.has_explicit_chapter("https://ncode.syosetu.com/n1234ab/"));
     }
 
     #[test]

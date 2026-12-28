@@ -18,9 +18,6 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-      # 0.x minor bumps are breaking; tracked in #122.
-      - dependency-name: eslint-plugin-react-refresh
-        update-types: ["version-update:semver-minor"]
 
   - package-ecosystem: cargo
     directory: /src-tauri

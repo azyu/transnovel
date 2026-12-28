@@ -54,7 +54,7 @@ describe('SaveModal', () => {
         <SaveModal
           isOpen
           onClose={() => {}}
-          onSave={vi.fn(async () => {})}
+          onSave={vi.fn(async () => 'success' as const)}
         />,
       );
     });

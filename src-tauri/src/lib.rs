@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod capability_tests;
 mod commands;
 mod db;
 mod models;
@@ -56,8 +58,12 @@ pub fn run() {
             commands::settings::fetch_gemini_models,
             commands::settings::fetch_openrouter_models,
             commands::settings::fetch_openai_compatible_models,
+            commands::settings::prepare_openai_oauth_login,
             commands::settings::start_openai_oauth,
+            commands::settings::start_openai_oauth_draft,
+            commands::settings::finish_openai_oauth_draft,
             commands::settings::check_openai_oauth_status,
+            commands::settings::sign_out_openai_oauth,
             commands::settings::refresh_openai_token,
             commands::settings::fetch_openai_oauth_models,
             commands::settings::get_cache_stats,

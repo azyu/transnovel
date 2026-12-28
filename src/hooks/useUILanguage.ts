@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { invoke } from '../platform/client';
 import { getMessages, isUILanguage, type UILanguage } from '../i18n';
 import { useUIStore } from '../stores/uiStore';
+import { getResetRevision, runSettingsSave } from '../utils/resetAllGate';
 
 type SettingEntry = { key: string; value: string };
 
@@ -25,9 +26,14 @@ export const saveUILanguageFlow = async (
   invokeFn: typeof invoke,
   language: UILanguage,
 ) =>
-  invokeFn('set_setting', {
-    key: 'ui_language',
-    value: language,
+  runSettingsSave('ui-language', async () => {
+    // The header can outlive a reset in another instance. The choice belongs to this click.
+    const settings = await invokeFn<SettingEntry[]>('get_settings');
+    await invokeFn('set_setting', {
+      resetRevision: getResetRevision(settings),
+      key: 'ui_language',
+      value: language,
+    });
   });
 
 export const useUILanguage = () => {

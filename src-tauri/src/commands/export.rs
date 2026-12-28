@@ -325,6 +325,26 @@ mod tests {
     };
 
     #[test]
+    fn reads_the_save_dialog_request_the_frontend_sends() {
+        // The `request` argument that TranslationView.save.test.tsx expects the save button to send.
+        let request: SaveChapterWithDialogRequest = serde_json::from_value(serde_json::json!({
+            "title": "번역 제목",
+            "subtitle": "번역 부제",
+            "paragraphs": [{ "original": "原文", "translated": "번역문" }],
+            "format": "html",
+            "include_original": true,
+        }))
+        .expect("frontend save payload should deserialize");
+
+        assert_eq!(request.title, "번역 제목");
+        assert_eq!(request.subtitle.as_deref(), Some("번역 부제"));
+        assert!(matches!(request.format, SaveFormat::Html));
+        assert!(request.include_original);
+        assert_eq!(request.paragraphs[0].original, "原文");
+        assert_eq!(request.paragraphs[0].translated.as_deref(), Some("번역문"));
+    }
+
+    #[test]
     fn exports_epub_to_sanitized_output_path() {
         let output_dir = std::env::temp_dir().join(format!("transnovel-export-{}", Uuid::new_v4()));
         fs::create_dir_all(&output_dir).expect("test output directory should be created");

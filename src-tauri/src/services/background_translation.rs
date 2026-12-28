@@ -14,16 +14,17 @@ use regex::Regex;
 use sqlx::{Pool, Sqlite};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::commands::parser::{fetch_chapter, FetchedChapter};
+use crate::commands::parser::{fetch_chapter, FetchFor, FetchedChapter};
 use crate::db::get_pool;
 use crate::models::novel::ChapterContent;
 use crate::parsers::ParsedUrl;
 use crate::services::cache::cache_translations_with_pool;
 use crate::services::chapter_persistence::{
-    chapter_content_hash, chapter_translation_texts, ensure_fetched_chapter_is_current_with_pool,
-    extract_chapter_paragraphs, get_persisted_chapter_with_pool, is_chapter_completed_with_pool,
-    store_fetched_chapter_translation_with_pool, stored_chapter_revisions, ChapterUpsert,
-    FetchedChapterTranslation, StoredRevisions,
+    chapter_content_hash, chapter_for_translation, chapter_translation_texts,
+    ensure_fetched_chapter_is_current_with_pool, extract_chapter_paragraphs,
+    get_persisted_chapter_with_pool, is_chapter_completed_with_pool,
+    store_fetched_chapter_translation_with_pool, stored_chapter_revisions, ChapterIdentity,
+    ChapterUpsert, FetchedChapterTranslation, StoredRevisions,
 };
 use crate::services::translation_control::{Control, Owner, TranslationGate};
 use crate::services::translator::{build_translation_writes, CacheWrite, TranslatorService};
@@ -36,6 +37,7 @@ const IN_FLIGHT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(600);
 const WRITE_ATTEMPTS: u32 = 3;
+const URL_KEY_PREFIX: &str = "url:";
 
 type InFlightRegistry = Mutex<HashSet<String>>;
 
@@ -210,12 +212,24 @@ async fn run_unless_stopped<T>(
     .await
 }
 
-fn chapter_key(site: &str, novel_id: &str, chapter_number: u32) -> String {
-    format!("chapter:{site}:{novel_id}:{chapter_number}")
+/// `chapter` is a `ChapterIdentity`: a refresh can change the number of an episode while a
+/// task holds it.
+fn chapter_key(site: &str, novel_id: &str, chapter: impl std::fmt::Display) -> String {
+    format!("chapter:{site}:{novel_id}:{chapter}")
 }
 
 fn url_key(url: &str) -> String {
-    format!("url:{url}")
+    format!("{URL_KEY_PREFIX}{url}")
+}
+
+/// Whether a background translation runs in this process, also one that was ended and has
+/// not returned yet. Only background work claims a URL.
+pub(crate) fn is_background_translation_running() -> bool {
+    in_flight()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|key| key.starts_with(URL_KEY_PREFIX))
 }
 
 /// Held by whichever task is translating a chapter. Dropping it lets the next one start.
@@ -237,13 +251,15 @@ pub async fn claim_chapter_revision(
     site: &str,
     novel_id: &str,
     chapter_number: u32,
+    episode_id: Option<&str>,
     content_hash: &str,
     should_stop: impl Fn() -> bool,
 ) -> Result<Option<ChapterClaim>, String> {
-    let Some(claim) = claim_chapter(site, novel_id, chapter_number, should_stop).await else {
+    let chapter = ChapterIdentity::new(site, chapter_number, episode_id);
+    let Some(claim) = claim_chapter(site, novel_id, &chapter, should_stop).await else {
         return Ok(None);
     };
-    let stored = get_persisted_chapter_with_pool(pool, site, novel_id, chapter_number).await?;
+    let stored = chapter_for_translation(pool, site, novel_id, chapter_number, episode_id).await?;
     if !stored.is_some_and(|chapter| chapter.content_hash == content_hash) {
         return Err("챕터 원문이 변경되어 번역을 시작하지 않았습니다.".to_string());
     }
@@ -263,7 +279,7 @@ pub(crate) async fn claim_unfinished_chapter(
     should_stop: impl Fn() -> bool,
 ) -> Result<Option<ChapterClaim>, String> {
     let (site, novel_id, chapter_number) = (source.site, source.novel_id, source.chapter_number);
-    let Some(claim) = claim_chapter(site, novel_id, chapter_number, should_stop).await else {
+    let Some(claim) = claim_chapter(site, novel_id, &source.identity(), should_stop).await else {
         return Ok(None);
     };
     ensure_fetched_chapter_is_current_with_pool(pool, source, before_fetch).await?;
@@ -279,12 +295,12 @@ pub(crate) async fn claim_unfinished_chapter(
 async fn claim_chapter(
     site: &str,
     novel_id: &str,
-    chapter_number: u32,
+    chapter: &ChapterIdentity,
     should_stop: impl Fn() -> bool,
 ) -> Option<ChapterClaim> {
     claim_unless_stopped(
         in_flight(),
-        &chapter_key(site, novel_id, chapter_number),
+        &chapter_key(site, novel_id, chapter),
         should_stop,
     )
     .await
@@ -318,23 +334,25 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
 /// are in the translation cache are not sent to the provider. Concurrent calls for the
 /// same chapter run one after another, so the later call reads the cache.
 ///
-/// Nothing is stored before the translation is complete: not the fetched source, not
-/// the title of the work. A call that fails or is ended therefore leaves the chapter as
-/// it was, with the translation it had.
+/// Nothing of the chapter is stored before the translation is complete: not the fetched
+/// source, not the title that came with it. A call that fails or is ended therefore leaves
+/// the chapter as it was, with the translation it had. The fetch of a Kakuyomu episode does
+/// store the catalog of the work, as every read of that catalog does.
 ///
 /// Returns whether the chapter is now stored as a completed chapter. That is false for
 /// a chapter with a body paragraph that the substitution rules reduce to nothing: its
 /// translations are cached and stored, but the chapter does not count as completed.
 ///
-/// A Stop ends every call that was made before it. A call that translates is dropped
-/// with its provider request. A call that waits for its chapter, or still fetches, ends
-/// before it translates; a running fetch is not interrupted, but what it returns is not
-/// used. Otherwise a chapter that the reader stopped would be translated, and paid
+/// A Stop ends every call that was made before it. A call that fetches or translates is
+/// dropped with its request. A call that waits for its chapter ends before it translates.
+/// Otherwise a chapter that the reader stopped would be translated, and paid
 /// for, as soon as its claim is free. A deletion of stored translations ends the call
 /// in the same way, so that the call cannot write again what was deleted.
 ///
 /// `requested` is the mark of the request. A caller that waits before this call takes
 /// the mark before the wait, so that a Stop during the wait counts.
+///
+/// The caller holds a `work_lease::WorkLease` until this returns.
 ///
 /// The error text is safe to show and to log: credentials are removed from it.
 pub async fn translate_chapter_in_background(
@@ -380,14 +398,18 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
     let requested_chapter = ParsedUrl::from_url(url).ok_or("지원하지 않는 URL 형식입니다.")?;
     let before_fetch =
         stored_chapter_revisions(&requested_chapter.site, &requested_chapter.novel_id).await?;
-    let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_chapter(url))
-        .await
-        .map_err(|_| "원문을 제한 시간 안에 가져오지 못했습니다.".to_string())??;
+    let fetched = run_unless_stopped(
+        stopped,
+        tokio::time::timeout(FETCH_TIMEOUT, fetch_chapter(url, FetchFor::Background)),
+    )
+    .await
+    .ok_or_else(cancelled)?
+    .map_err(|_| "원문을 제한 시간 안에 가져오지 못했습니다.".to_string())??;
     let site = fetched.parsed.site.as_str();
     let novel_id = fetched.parsed.novel_id.as_str();
     let _chapter_claim = claim_unless_stopped(
         registry,
-        &chapter_key(site, novel_id, fetched.chapter_number),
+        &chapter_key(site, novel_id, fetched.as_upsert().identity()),
         stopped,
     )
     .await
@@ -398,10 +420,10 @@ async fn translate_chapter(url: &str, requested: StopMark) -> Result<bool, Strin
         .await?;
 
     let (texts, has_subtitle) = chapter_texts(&fetched.content)?;
-    let mut translator = TranslatorService::new().await?;
-    // Nobody reads this translation while it arrives. An answer that the provider cut
-    // off must fail here instead of being stored as a finished chapter.
-    translator.reject_unterminated_paragraphs();
+    // It can wait for a token refresh, and Reset All holds that lock while it waits for this.
+    let mut translator = run_unless_stopped(stopped, TranslatorService::new())
+        .await
+        .ok_or_else(cancelled)??;
     let (translated, cache_write) = run_unless_stopped(
         stopped,
         tokio::time::timeout(
@@ -512,6 +534,7 @@ async fn store_translation(
         pool,
         FetchedChapterTranslation {
             source: finished.source.as_upsert(),
+            kakuyomu: finished.source.kakuyomu,
             before_fetch: finished.before_fetch,
             novel_title: finished.source.content.novel_title.as_deref(),
             model_used: finished.model_used,
@@ -648,16 +671,7 @@ mod tests {
     }
 
     async fn empty_pool() -> Pool<Sqlite> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("create sqlite memory pool");
-        sqlx::query(include_str!("../db/migrations/001_initial.sql"))
-            .execute(&pool)
-            .await
-            .expect("apply initial migration");
-        pool
+        crate::db::open_test_database("sqlite::memory:").await
     }
 
     /// The chapter `syosetu/n1234/1` of the work `작품` as its site returns it: the
@@ -681,6 +695,7 @@ mod tests {
             },
             chapter_number: 1,
             chapter_url: "https://example.invalid/1".to_string(),
+            kakuyomu: None,
         }
     }
 
@@ -1077,7 +1092,7 @@ mod tests {
         // The revision that the reader has on screen.
         let opened = stored_chapter(&pool).await.content_hash;
         let claim = |pool: Pool<Sqlite>, revision: String| async move {
-            claim_chapter_revision(&pool, "syosetu", "n1234", 1, &revision, || false).await
+            claim_chapter_revision(&pool, "syosetu", "n1234", 1, None, &revision, || false).await
         };
 
         // Nothing holds the chapter, and the revision is the stored one.
@@ -1503,9 +1518,14 @@ mod tests {
         let source = fetched("<p>本文</p>");
         let source = batch_source(&source, "batch-completed");
         let before_fetch = StoredRevisions::new();
-        let prefetch = claim_chapter("syosetu", "batch-completed", 1, || false)
-            .await
-            .expect("the prefetch holds the chapter");
+        let prefetch = claim_chapter(
+            "syosetu",
+            "batch-completed",
+            &ChapterIdentity::Number(1),
+            || false,
+        )
+        .await
+        .expect("the prefetch holds the chapter");
         let claim = claim_unfinished_chapter(&pool, source, &before_fetch, || false);
         tokio::pin!(claim);
         assert!(
@@ -1527,7 +1547,13 @@ mod tests {
         let source = fetched("<p>本文</p>");
         let source = batch_source(&source, "batch-unfinished");
         let before_fetch = StoredRevisions::new();
-        let prefetch = claim_chapter("syosetu", "batch-unfinished", 1, || false).await;
+        let prefetch = claim_chapter(
+            "syosetu",
+            "batch-unfinished",
+            &ChapterIdentity::Number(1),
+            || false,
+        )
+        .await;
         drop(prefetch);
 
         let claim = claim_unfinished_chapter(&pool, source, &before_fetch, || false)
@@ -1544,10 +1570,99 @@ mod tests {
         let pool = empty_pool().await;
         let source = fetched("<p>本文</p>");
         let source = batch_source(&source, "batch-stopped");
-        let _prefetch = claim_chapter("syosetu", "batch-stopped", 1, || false).await;
+        let _prefetch = claim_chapter(
+            "syosetu",
+            "batch-stopped",
+            &ChapterIdentity::Number(1),
+            || false,
+        )
+        .await;
 
         let claim = claim_unfinished_chapter(&pool, source, &StoredRevisions::new(), || true).await;
 
         assert!(claim.expect("claim").is_none());
+    }
+
+    #[tokio::test]
+    async fn reset_all_ends_a_background_translation_and_waits_for_its_lease() {
+        use crate::commands::settings::{reset_all_with_pool, ResetAllOutcome};
+        use crate::services::credential_store::fake::FakeStore;
+        use crate::services::work_lease::begin_work;
+
+        let pool = empty_pool().await;
+        let (started, running) = tokio::sync::oneshot::channel();
+        let work = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let requested = StopMark::now().await;
+                let _work = begin_work(&pool).await.unwrap();
+                let _claim = claim_unless_stopped(
+                    in_flight(),
+                    &url_key("https://example.invalid/reset"),
+                    || false,
+                )
+                .await;
+                started.send(()).unwrap();
+                run_unless_stopped(|| requested.stopped(), std::future::pending::<()>()).await
+            }
+        });
+        running.await.unwrap();
+
+        let outcome = reset_all_with_pool(&FakeStore::default(), &pool)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, ResetAllOutcome::Completed);
+        assert_eq!(work.await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_claim_names_a_kakuyomu_episode_and_not_its_number() {
+        let first = ChapterIdentity::new("kakuyomu", 1, Some("100"));
+        let _held = claim_chapter("kakuyomu", "claim-identity", &first, || false)
+            .await
+            .unwrap();
+        let waiting = |number, episode| async move {
+            let chapter = ChapterIdentity::new("kakuyomu", number, Some(episode));
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                claim_chapter("kakuyomu", "claim-identity", &chapter, || false),
+            )
+            .await
+            .is_err()
+        };
+        // A catalog refresh moved the episode to number 2 and put another one at number 1.
+        assert!(waiting(2, "100").await);
+        assert!(!waiting(1, "200").await);
+    }
+
+    #[tokio::test]
+    async fn an_episode_id_does_not_change_the_claim_of_a_numbered_chapter() {
+        let pool = empty_pool().await;
+        let held = ChapterUpsert {
+            site: "syosetu",
+            novel_id: "claim-numbered",
+            chapter_number: 1,
+            chapter_url: "https://ncode.syosetu.com/claim-numbered/1/",
+            title: None,
+            subtitle: None,
+            original_content: "<p>body</p>",
+        };
+        let _held = claim_chapter("syosetu", "claim-numbered", &held.identity(), || false)
+            .await
+            .unwrap();
+
+        let second = claim_chapter_revision(
+            &pool,
+            "syosetu",
+            "claim-numbered",
+            1,
+            Some("1"),
+            "hash",
+            || false,
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(50), second)
+            .await
+            .is_err());
     }
 }

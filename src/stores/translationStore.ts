@@ -1,12 +1,13 @@
 import { create } from 'zustand';
 import { invoke } from '../platform/client';
+import { runSettingsSave } from '../utils/resetAllGate';
 import type {
   CharacterDictionaryReview,
   Paragraph,
 } from '../types';
 
 const isParagraphComplete = (paragraph?: Paragraph): boolean =>
-  Boolean(paragraph?.isSpacer || paragraph?.translated);
+  Boolean(paragraph?.isSpacer || paragraph?.translated?.trim());
 
 // One queue for every mount of the settings screen, so that writes keep the click order.
 let prefetchSave: Promise<void> = Promise.resolve();
@@ -16,6 +17,7 @@ interface ChapterMeta {
   novelId: string;
   novelTitle: string | null;
   chapterNumber: number;
+  episodeId?: string;
   contentHash: string;
   title: string;
   subtitle: string;
@@ -66,7 +68,8 @@ interface TranslationState {
   // True when the last write of that selection failed, so the stored value can be
   // another one. No prefetch is requested until a write succeeds.
   prefetchUnsaved: boolean;
-  choosePrefetch: (enabled: boolean) => Promise<void>;
+  // `resetRevision` is the revision of the settings snapshot the selection was made on.
+  choosePrefetch: (enabled: boolean, resetRevision?: string) => Promise<void>;
 
   pendingCharacterDictionaryReview: CharacterDictionaryReview | null;
   setPendingCharacterDictionaryReview: (review: CharacterDictionaryReview | null) => void;
@@ -76,6 +79,7 @@ interface TranslationState {
     novel_id: string;
     novel_title?: string | null;
     chapter_number?: number;
+    episode_id?: string;
     content_hash: string;
     title: string;
     subtitle: string;
@@ -97,6 +101,7 @@ interface TranslationState {
     novel_id: string;
     novel_title: string | null;
     chapter_number: number;
+    episode_id?: string;
     content_hash: string;
     title: string;
     subtitle: string;
@@ -155,19 +160,23 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
 
   prefetchChoice: null,
   prefetchUnsaved: false,
-  choosePrefetch: (enabled) => {
+  choosePrefetch: (enabled, resetRevision) => {
     set({ prefetchChoice: enabled });
-    prefetchSave = prefetchSave
-      .then(() => invoke<void>('set_setting', {
-        key: 'prefetch_next_chapter_enabled',
-        value: enabled ? 'true' : 'false',
-      }))
-      // The writes run in the order of the clicks, so the last result is the current one.
-      .then(() => set({ prefetchUnsaved: false }))
-      .catch((error) => {
+    const save = async () => {
+      try {
+        await invoke<void>('set_setting', {
+          key: 'prefetch_next_chapter_enabled',
+          value: enabled ? 'true' : 'false',
+          resetRevision,
+        });
+        // The writes run in the order of the clicks, so the last result is the current one.
+        set({ prefetchUnsaved: false });
+      } catch (error) {
         console.error('Failed to save settings:', error);
         set({ prefetchUnsaved: true });
-      });
+      }
+    };
+    prefetchSave = prefetchSave.then(() => runSettingsSave('prefetch', save));
     return prefetchSave;
   },
 
@@ -178,6 +187,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
     if (!content) {
       set({
         chapter: null,
+        isTranslating: false,
         translatedTitle: undefined,
         translatedSubtitle: undefined,
         paragraphIds: [],
@@ -205,6 +215,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         novelId: content.novel_id,
         novelTitle: content.novel_title ?? null,
         chapterNumber: content.chapter_number ?? 0,
+        episodeId: content.episode_id,
         contentHash: content.content_hash,
         title: content.title,
         subtitle: content.subtitle,
@@ -213,6 +224,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         sourceUrl: content.source_url,
         loadId: content.load_id,
       },
+      isTranslating: false,
       translatedTitle: content.translatedTitle,
       translatedSubtitle: content.translatedSubtitle,
       paragraphIds: ids,
@@ -278,6 +290,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
       novel_id: state.chapter.novelId,
       novel_title: state.chapter.novelTitle,
       chapter_number: state.chapter.chapterNumber,
+      episode_id: state.chapter.episodeId,
       content_hash: state.chapter.contentHash,
       title: state.chapter.title,
       subtitle: state.chapter.subtitle,

@@ -93,11 +93,8 @@ export const ProviderList: React.FC<ProviderListProps> = ({
     return colors[type] || colors.custom;
   };
 
-  const maskApiKey = (apiKey: string): string => {
-    if (!apiKey) return providerListMessages.noApiKey;
-    if (apiKey.length <= 8) return '••••••••';
-    return `${apiKey.slice(0, 4)}••••${apiKey.slice(-4)}`;
-  };
+  const keyStatus = (provider: ProviderConfig): string =>
+    provider.keyRevision !== undefined || provider.apiKeyConfigured ? '••••••••' : providerListMessages.noApiKey;
 
   if (providers.length === 0) {
     return (
@@ -134,7 +131,7 @@ export const ProviderList: React.FC<ProviderListProps> = ({
                 {provider.type === 'openai-oauth' ? (
                   <OAuthStatusBadge providerId={provider.id} />
                 ) : (
-                  maskApiKey(provider.apiKey)
+                  keyStatus(provider)
                 )}
               </span>
             </div>

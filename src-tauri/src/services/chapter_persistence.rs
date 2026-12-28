@@ -5,6 +5,8 @@ use sqlx::{sqlite::SqliteConnection, Connection, Pool, Row, Sqlite, Transaction}
 use std::collections::HashMap;
 
 use crate::db::get_pool;
+use crate::models::novel::SeriesInfo;
+use crate::parsers::kakuyomu::{episode_id, KakuyomuParser};
 use crate::services::novel_metadata::upsert_novel_metadata_on;
 
 #[derive(Debug, Clone, Copy)]
@@ -191,6 +193,300 @@ async fn begin_write_transaction(
         .map_err(|error| error.to_string())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KakuyomuRequest {
+    pub(super) novel_row: i64,
+    pub(super) revision: i64,
+}
+
+pub(super) struct CatalogRevision {
+    pub revision: i64,
+    pub changed: bool,
+}
+
+impl KakuyomuRequest {
+    pub(crate) async fn for_url(pool: &Pool<Sqlite>, url: &str) -> Result<Option<Self>, String> {
+        let Some(parsed) = KakuyomuParser::parse_url_static(url) else {
+            return Ok(None);
+        };
+        Self::begin(pool, &parsed.site, &parsed.novel_id).await
+    }
+
+    pub(crate) async fn begin(
+        pool: &Pool<Sqlite>,
+        site: &str,
+        work: &str,
+    ) -> Result<Option<Self>, String> {
+        if site != "kakuyomu" {
+            return Ok(None);
+        }
+        let (novel_row, revision) = sqlx::query_as(
+            "INSERT INTO novels (site, novel_id, catalog_request) VALUES ('kakuyomu', ?, 1)
+             ON CONFLICT(site, novel_id) DO UPDATE SET catalog_request = catalog_request + 1
+             RETURNING id, catalog_request",
+        )
+        .bind(work)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(Some(Self {
+            novel_row,
+            revision,
+        }))
+    }
+
+    // BEGIN IMMEDIATE serializes this comparison with the writes to both catalogs.
+    // A late response can complete an independent action only for the same snapshot.
+    pub(super) async fn claim(
+        self,
+        connection: &mut SqliteConnection,
+        series: &SeriesInfo,
+    ) -> Result<Option<CatalogRevision>, String> {
+        let bytes = serde_json::to_vec(series).map_err(|e| e.to_string())?;
+        let fingerprint = hex::encode(Sha256::digest(bytes));
+        let (revision, previous): (i64, Option<String>) = sqlx::query_as(
+            "SELECT catalog_revision, catalog_fingerprint FROM novels
+             WHERE id = ? AND site = 'kakuyomu' AND site = ? AND novel_id = ?",
+        )
+        .bind(self.novel_row)
+        .bind(&series.site)
+        .bind(&series.novel_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Kakuyomu 작품이 일치하지 않습니다.")?;
+        let changed = previous.as_ref() != Some(&fingerprint);
+        if self.revision <= revision {
+            return Ok((!changed).then_some(CatalogRevision { revision, changed }));
+        }
+
+        sqlx::query(
+            "UPDATE novels SET catalog_revision = ?, catalog_fingerprint = ?,
+                 title = COALESCE(NULLIF(?, ''), title),
+                 author = COALESCE(NULLIF(?, ''), author),
+                 total_chapters = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?",
+        )
+        .bind(self.revision)
+        .bind(fingerprint)
+        .bind(series.title.trim())
+        .bind(series.author.as_deref().map(str::trim))
+        .bind(i64::from(series.total_chapters))
+        .bind(self.novel_row)
+        .execute(&mut *connection)
+        .await
+        .map_err(|e| e.to_string())?;
+        if changed {
+            sync_kakuyomu_order(connection, series).await?;
+        }
+        Ok(Some(CatalogRevision {
+            revision: self.revision,
+            changed,
+        }))
+    }
+
+    async fn apply_parser_catalog(
+        self,
+        connection: &mut SqliteConnection,
+        series: &SeriesInfo,
+    ) -> Result<(), String> {
+        let catalog = self
+            .claim(connection, series)
+            .await?
+            .ok_or("Kakuyomu 목차가 갱신되었습니다. 다시 시도해 주세요.")?;
+        if catalog.revision == self.revision {
+            super::watchlist::update_watched_catalog(connection, series, Some(catalog), None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // A body can still belong to its episode after a newer catalog has renamed the work.
+    pub(crate) async fn save_body_title(
+        self,
+        pool: &Pool<Sqlite>,
+        title: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE novels SET title = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND site = 'kakuyomu' AND catalog_revision = ?",
+        )
+        .bind(title)
+        .bind(self.novel_row)
+        .bind(self.revision)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+async fn sync_kakuyomu_order(
+    connection: &mut SqliteConnection,
+    series: &SeriesInfo,
+) -> Result<(), String> {
+    let mut positions = std::collections::HashMap::with_capacity(series.chapters.len());
+    for chapter in &series.chapters {
+        let id = episode_id(&chapter.url, &series.novel_id)
+            .ok_or("Kakuyomu 에피소드 URL이 올바르지 않습니다.")?;
+        if positions.insert(id, i64::from(chapter.number)).is_some() {
+            return Err("Kakuyomu 목차에 중복된 에피소드 URL이 있습니다.".to_string());
+        }
+    }
+    let rows: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT c.id, c.episode_id, c.display_number FROM chapters c
+         JOIN novels n ON n.id = c.novel_id
+         WHERE n.site = 'kakuyomu' AND n.novel_id = ? AND c.episode_id IS NOT NULL",
+    )
+    .bind(&series.novel_id)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (row, id, previous) in rows {
+        let current = positions.get(id.as_str()).copied();
+        if previous != current {
+            sqlx::query(
+                "UPDATE chapters SET display_number = ?1,
+                    body_request = CASE WHEN ?1 IS NULL THEN NULL ELSE body_request END
+                 WHERE id = ?2",
+            )
+            .bind(current)
+            .bind(row)
+            .execute(&mut *connection)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn persist_kakuyomu_catalog(
+    pool: &Pool<Sqlite>,
+    series: &SeriesInfo,
+    request: KakuyomuRequest,
+) -> Result<(), String> {
+    let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
+    let mut tx = begin_write_transaction(&mut connection).await?;
+    request.apply_parser_catalog(&mut tx, series).await?;
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+// Every chapter keeps its storage number for the lifetime of the work. Include
+// orphan completions in the high-water mark so a new episode cannot inherit one.
+async fn episode_storage_number(
+    connection: &mut SqliteConnection,
+    work: &str,
+    episode: &str,
+) -> Result<u32, String> {
+    let number: i64 = sqlx::query_scalar(
+        "WITH stored AS (
+            SELECT c.chapter_number, c.episode_id FROM chapters c
+            JOIN novels n ON c.novel_id = n.id WHERE n.site = 'kakuyomu' AND n.novel_id = ?1
+         )
+         SELECT COALESCE(
+             (SELECT chapter_number FROM stored WHERE episode_id = ?2),
+             MAX(COALESCE((SELECT MAX(chapter_number) FROM stored), 0),
+                 COALESCE((SELECT MAX(chapter_number) FROM completed_chapters
+                    WHERE site = 'kakuyomu' AND novel_id = ?1), 0)) + 1)",
+    )
+    .bind(work)
+    .bind(episode)
+    .fetch_one(connection)
+    .await
+    .map_err(|e| e.to_string())?;
+    u32::try_from(number).map_err(|_| "Kakuyomu 챕터 수가 너무 많습니다.".to_string())
+}
+
+// A refresh can move or hide even a first-time fetch while its body is in flight.
+// A failed fetch leaves no readable body and a retry reuses the same storage number.
+pub(crate) async fn prepare_kakuyomu_chapter(
+    pool: &Pool<Sqlite>,
+    series: &SeriesInfo,
+    chapter_url: &str,
+    request: KakuyomuRequest,
+) -> Result<(), String> {
+    prepare_episode(pool, series, chapter_url, request, true).await
+}
+
+/// `prepare_kakuyomu_chapter` for a background fetch. It gives the episode its storage
+/// number and position, and leaves the body reservation of a reader alone: a prefetch
+/// must not make the request of a reader who opens the same episode fail. The store of a
+/// background result compares the stored revisions instead of a reservation.
+pub(crate) async fn prepare_background_kakuyomu_chapter(
+    pool: &Pool<Sqlite>,
+    series: &SeriesInfo,
+    chapter_url: &str,
+    request: KakuyomuRequest,
+) -> Result<(), String> {
+    prepare_episode(pool, series, chapter_url, request, false).await
+}
+
+async fn prepare_episode(
+    pool: &Pool<Sqlite>,
+    series: &SeriesInfo,
+    chapter_url: &str,
+    request: KakuyomuRequest,
+    reserve_body: bool,
+) -> Result<(), String> {
+    let work = &series.novel_id;
+    let episode =
+        episode_id(chapter_url, work).ok_or("Kakuyomu 에피소드 URL이 올바르지 않습니다.")?;
+    let position = series
+        .chapters
+        .iter()
+        .find(|chapter| episode_id(&chapter.url, work) == Some(episode))
+        .ok_or("Kakuyomu 목차에 없는 회차입니다.")?
+        .number;
+    let mut connection = pool.acquire().await.map_err(|e| e.to_string())?;
+    let mut tx = begin_write_transaction(&mut connection).await?;
+    request.apply_parser_catalog(&mut tx, series).await?;
+    let number = episode_storage_number(&mut tx, work, episode).await?;
+    if !reserve_body {
+        sqlx::query(
+            "INSERT INTO chapters (novel_id, chapter_number, chapter_url, episode_id, status,
+                 display_number)
+             VALUES (?, ?, ?, ?, 'awaiting_body', ?)
+             ON CONFLICT(novel_id, chapter_number) DO UPDATE SET
+                 display_number = excluded.display_number",
+        )
+        .bind(request.novel_row)
+        .bind(number)
+        .bind(chapter_url)
+        .bind(episode)
+        .bind(position)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        return tx.commit().await.map_err(|e| e.to_string());
+    }
+    // Keep the last reservation after consuming its one-use body_request token.
+    let reserved = sqlx::query(
+        "INSERT INTO chapters (novel_id, chapter_number, chapter_url, episode_id, status,
+             display_number, body_request, body_revision)
+         VALUES (?1, ?2, ?3, ?4, 'awaiting_body', ?5, ?6, ?6)
+         ON CONFLICT(novel_id, chapter_number) DO UPDATE SET
+             display_number = excluded.display_number,
+             body_request = excluded.body_request, body_revision = excluded.body_revision
+         WHERE chapters.body_revision < excluded.body_revision",
+    )
+    .bind(request.novel_row)
+    .bind(number)
+    .bind(chapter_url)
+    .bind(episode)
+    .bind(position)
+    .bind(request.revision)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if reserved.rows_affected() == 0 {
+        return Err(EPISODE_CHANGED.into());
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
 pub async fn upsert_chapter(input: ChapterUpsert<'_>) -> Result<PersistedChapter, String> {
     upsert_chapter_with_pool(get_pool()?, input).await
 }
@@ -199,18 +495,74 @@ pub async fn upsert_chapter_with_pool(
     pool: &Pool<Sqlite>,
     input: ChapterUpsert<'_>,
 ) -> Result<PersistedChapter, String> {
+    write_chapter(pool, input, None)
+        .await
+        .map(|(chapter, _)| chapter)
+}
+
+pub(crate) async fn upsert_fetched_chapter(
+    pool: &Pool<Sqlite>,
+    input: ChapterUpsert<'_>,
+    request: Option<KakuyomuRequest>,
+) -> Result<(PersistedChapter, u32), String> {
+    if input.site == "kakuyomu" && request.is_none() {
+        return Err("Kakuyomu 에피소드 요청을 확인할 수 없습니다.".into());
+    }
+    write_chapter(pool, input, request).await
+}
+
+async fn write_chapter(
+    pool: &Pool<Sqlite>,
+    input: ChapterUpsert<'_>,
+    request: Option<KakuyomuRequest>,
+) -> Result<(PersistedChapter, u32), String> {
     let mut connection = pool.acquire().await.map_err(|error| error.to_string())?;
     let mut transaction = begin_write_transaction(&mut connection).await?;
-    let persisted = write_chapter_in(&mut transaction, input, None).await?;
+    let written = write_chapter_in(&mut transaction, input, None, request).await?;
     transaction
         .commit()
         .await
         .map_err(|error| error.to_string())?;
-    Ok(persisted)
+    Ok(written)
 }
 
-/// The `content_hash` column of every stored chapter of a work, by chapter number.
-pub type StoredRevisions = HashMap<u32, Option<String>>;
+/// What names a chapter of a work while its position in the table of contents can change.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChapterIdentity {
+    Number(u32),
+    /// A Kakuyomu episode. A catalog refresh can move it to another number.
+    Episode(String),
+}
+
+impl std::fmt::Display for ChapterIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(number) => write!(formatter, "{number}"),
+            Self::Episode(id) => write!(formatter, "episode:{id}"),
+        }
+    }
+}
+
+impl ChapterIdentity {
+    /// Only Kakuyomu names its chapters by episode. `episode` is ignored for other sites.
+    pub fn new(site: &str, chapter_number: u32, episode: Option<&str>) -> Self {
+        episode
+            .filter(|_| site == "kakuyomu")
+            .map_or(Self::Number(chapter_number), |id| {
+                Self::Episode(id.to_string())
+            })
+    }
+}
+
+impl ChapterUpsert<'_> {
+    pub fn identity(&self) -> ChapterIdentity {
+        let episode = episode_id(self.chapter_url, self.novel_id);
+        ChapterIdentity::new(self.site, self.chapter_number, episode)
+    }
+}
+
+/// The `content_hash` column of every stored chapter source of a work.
+pub type StoredRevisions = HashMap<ChapterIdentity, Option<String>>;
 
 pub async fn stored_chapter_revisions(
     site: &str,
@@ -225,10 +577,10 @@ pub async fn stored_chapter_revisions_with_pool(
     novel_id: &str,
 ) -> Result<StoredRevisions, String> {
     let rows = sqlx::query(
-        "SELECT chapters.chapter_number, chapters.content_hash
+        "SELECT chapters.chapter_number, chapters.episode_id, chapters.content_hash
          FROM chapters
          INNER JOIN novels ON novels.id = chapters.novel_id
-         WHERE novels.site = ? AND novels.novel_id = ?",
+         WHERE novels.site = ? AND novels.novel_id = ? AND chapters.status <> 'awaiting_body'",
     )
     .bind(site)
     .bind(novel_id)
@@ -239,14 +591,18 @@ pub async fn stored_chapter_revisions_with_pool(
         .into_iter()
         .map(|row| {
             (
-                row.get::<i64, _>("chapter_number") as u32,
+                ChapterIdentity::new(
+                    site,
+                    row.get::<i64, _>("chapter_number") as u32,
+                    row.get::<Option<String>, _>("episode_id").as_deref(),
+                ),
                 row.get::<Option<String>, _>("content_hash"),
             )
         })
         .collect())
 }
 
-/// Whether the chapter has a completion marker.
+/// Whether the chapter has a completion marker. `chapter_number` is the storage number.
 pub async fn is_chapter_completed_with_pool(
     pool: &Pool<Sqlite>,
     site: &str,
@@ -266,6 +622,8 @@ pub async fn is_chapter_completed_with_pool(
     .map_err(|error| error.to_string())
 }
 
+const EPISODE_CHANGED: &str = "Kakuyomu 에피소드가 변경되었습니다. 다시 시도해 주세요.";
+
 const STORED_SOURCE_IS_NEWER: &str =
     "원문을 가져오는 동안 저장된 원문이 바뀌어 덮어쓰지 않았습니다.";
 
@@ -279,8 +637,8 @@ pub async fn ensure_fetched_chapter_is_current_with_pool(
     before_fetch: &StoredRevisions,
 ) -> Result<(), String> {
     let stored_now = stored_chapter_revisions_with_pool(pool, input.site, input.novel_id).await?;
-    let stored_now = stored_now.get(&input.chapter_number);
-    if stored_now == before_fetch.get(&input.chapter_number) {
+    let stored_now = stored_now.get(&input.identity());
+    if stored_now == before_fetch.get(&input.identity()) {
         return Ok(());
     }
     let fetched = chapter_content_hash(input.title, input.subtitle, input.original_content);
@@ -293,6 +651,8 @@ pub async fn ensure_fetched_chapter_is_current_with_pool(
 /// A fetched chapter source with the complete translation of it.
 pub struct FetchedChapterTranslation<'a> {
     pub source: ChapterUpsert<'a>,
+    /// The request that announced `source` when it is a Kakuyomu episode.
+    pub kakuyomu: Option<KakuyomuRequest>,
     /// The revisions that were stored when the fetch of `source` began.
     pub before_fetch: &'a StoredRevisions,
     pub novel_title: Option<&'a str>,
@@ -337,13 +697,19 @@ pub async fn store_fetched_chapter_translation_with_pool(
         None,
     )
     .await?;
-    let persisted = write_chapter_in(&mut transaction, source, Some(input.before_fetch)).await?;
+    let (persisted, _) = write_chapter_in(
+        &mut transaction,
+        source,
+        Some(input.before_fetch),
+        input.kakuyomu,
+    )
+    .await?;
     let completed = persist_translations_in(
         &mut transaction,
         TranslationPersistenceContext {
             site: source.site,
             novel_id: source.novel_id,
-            chapter_number: source.chapter_number,
+            chapter_number: persisted.chapter_number,
             expected_content_hash: &persisted.content_hash,
             model_used: input.model_used,
             completion: TranslationCompletion::MarkIfComplete,
@@ -359,13 +725,64 @@ pub async fn store_fetched_chapter_translation_with_pool(
     Ok(completed)
 }
 
+/// Returns the chapter with its storage number, and the number that the reader sees.
+///
+/// `before_fetch` is given for a source that was fetched in the background. Such a source
+/// has no body reservation: `prepare_background_kakuyomu_chapter` announced it.
 async fn write_chapter_in(
     transaction: &mut Transaction<'_, Sqlite>,
     input: ChapterUpsert<'_>,
     before_fetch: Option<&StoredRevisions>,
-) -> Result<PersistedChapter, String> {
-    let chapter_number = i64::from(input.chapter_number);
+    request: Option<KakuyomuRequest>,
+) -> Result<(PersistedChapter, u32), String> {
+    if input.site == "kakuyomu" && before_fetch.is_some() && request.is_none() {
+        return Err("Kakuyomu 에피소드 요청을 확인할 수 없습니다.".into());
+    }
     let content_hash = chapter_content_hash(input.title, input.subtitle, input.original_content);
+    // A reader request that a newer background result took the reservation of.
+    let mut superseded = false;
+    let (chapter_number, episode, display_number) = if input.site == "kakuyomu" {
+        let episode = episode_id(input.chapter_url, input.novel_id)
+            .ok_or("Kakuyomu 에피소드 URL이 올바르지 않습니다.")?;
+        if let Some(request) = request {
+            let (number, current, reservation): (u32, u32, Option<i64>) = sqlx::query_as(
+                "SELECT c.chapter_number, c.display_number, c.body_request FROM chapters c
+                 JOIN novels n ON n.id = c.novel_id
+                 WHERE n.site = 'kakuyomu' AND n.novel_id = ?1 AND c.episode_id = ?2
+                   AND n.id = ?3 AND c.display_number IS NOT NULL
+                   AND (?4 OR c.body_request = ?5
+                        OR (c.body_request IS NULL AND c.body_revision = ?5))",
+            )
+            .bind(input.novel_id)
+            .bind(episode)
+            .bind(request.novel_row)
+            .bind(before_fetch.is_some())
+            .bind(request.revision)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(EPISODE_CHANGED)?;
+            superseded = before_fetch.is_none() && reservation.is_none();
+            (number, Some(episode), Some(current))
+        } else {
+            // Without the catalog we know which episode moved out, but not its new position.
+            sqlx::query(
+                "UPDATE chapters SET display_number = NULL, body_request = NULL
+                 WHERE novel_id = (SELECT id FROM novels WHERE site = 'kakuyomu' AND novel_id = ?)
+                   AND display_number = ? AND episode_id <> ?",
+            )
+            .bind(input.novel_id)
+            .bind(input.chapter_number)
+            .bind(episode)
+            .execute(&mut **transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+            let number = episode_storage_number(transaction, input.novel_id, episode).await?;
+            (number, Some(episode), Some(input.chapter_number))
+        }
+    } else {
+        (input.chapter_number, None, None)
+    };
     let existing = sqlx::query(
         "SELECT chapters.id, chapters.title, chapters.subtitle,
                 chapters.original_content, chapters.content_hash, chapters.status
@@ -393,13 +810,18 @@ async fn write_chapter_in(
             });
         existing_hash != content_hash
     });
+    // The same body can still be read. Another one is older than the stored body.
+    if superseded && content_changed {
+        return Err(EPISODE_CHANGED.to_string());
+    }
     // The transaction holds the write lock of the database from its start, so nothing
     // is written between this check and the commit.
     if let Some(before_fetch) = before_fetch {
         let stored_now = existing
             .as_ref()
+            .filter(|row| row.get::<String, _>("status") != "awaiting_body")
             .map(|row| row.get::<Option<String>, _>("content_hash"));
-        if content_changed && stored_now.as_ref() != before_fetch.get(&input.chapter_number) {
+        if content_changed && stored_now.as_ref() != before_fetch.get(&input.identity()) {
             return Err(STORED_SOURCE_IS_NEWER.to_string());
         }
     }
@@ -415,14 +837,30 @@ async fn write_chapter_in(
         }
     }
 
+    let status = existing
+        .as_ref()
+        .map(|row| row.get::<String, _>("status"))
+        .filter(|status| status != "awaiting_body")
+        .unwrap_or_else(|| "pending".to_string());
+    // A reader's store uses up its reservation. A background store takes the reservation
+    // of an older request, also when it confirms the stored body.
+    let keep_reservations_from = match (before_fetch, request) {
+        (None, _) => i64::MAX,
+        (Some(_), Some(request)) => request.revision,
+        (Some(_), None) => 0,
+    };
     let result = sqlx::query(
         "INSERT INTO chapters
-            (novel_id, chapter_number, chapter_url, title, subtitle, original_content, content_hash)
-         SELECT id, ?, ?, ?, ?, ?, ?
+            (novel_id, chapter_number, chapter_url, title, subtitle, original_content, content_hash, episode_id, display_number)
+         SELECT id, ?, ?, ?, ?, ?, ?, ?, ?
          FROM novels
          WHERE site = ? AND novel_id = ?
          ON CONFLICT(novel_id, chapter_number) DO UPDATE SET
            chapter_url = excluded.chapter_url,
+           episode_id = excluded.episode_id,
+           display_number = excluded.display_number,
+           status = ?,
+           body_request = CASE WHEN chapters.body_revision >= ? THEN chapters.body_request END,
            title = excluded.title,
            subtitle = excluded.subtitle,
            original_content = excluded.original_content,
@@ -434,8 +872,12 @@ async fn write_chapter_in(
     .bind(input.subtitle)
     .bind(input.original_content)
     .bind(&content_hash)
+    .bind(episode)
+    .bind(display_number)
     .bind(input.site)
     .bind(input.novel_id)
+    .bind(&status)
+    .bind(keep_reservations_from)
     .execute(&mut **transaction)
     .await
     .map_err(|error| error.to_string())?;
@@ -469,10 +911,6 @@ async fn write_chapter_in(
         .as_ref()
         .map(|row| row.get::<i64, _>("id"))
         .unwrap_or_else(|| result.last_insert_rowid());
-    let status = existing
-        .as_ref()
-        .map(|row| row.get::<String, _>("status"))
-        .unwrap_or_else(|| "pending".to_string());
     let translations = sqlx::query(
         "SELECT id, paragraph_index, original_text, translated_text, model_used
          FROM translations
@@ -496,7 +934,7 @@ async fn write_chapter_in(
         id: chapter_id,
         site: input.site.to_string(),
         novel_id: input.novel_id.to_string(),
-        chapter_number: input.chapter_number,
+        chapter_number,
         chapter_url: input.chapter_url.to_string(),
         title: input.title.map(str::to_string),
         subtitle: input.subtitle.map(str::to_string),
@@ -505,7 +943,7 @@ async fn write_chapter_in(
         status,
         translations,
     };
-    Ok(persisted)
+    Ok((persisted, display_number.unwrap_or(chapter_number)))
 }
 
 pub async fn get_persisted_chapter(
@@ -522,7 +960,56 @@ pub async fn get_persisted_chapter_with_pool(
     novel_id: &str,
     chapter_number: u32,
 ) -> Result<Option<PersistedChapter>, String> {
+    let mut chapter = read_chapter(pool, site, novel_id, chapter_number, None).await?;
+    if let Some(row) = &mut chapter {
+        row.chapter_number = chapter_number;
+    }
+    Ok(chapter)
+}
+
+pub(crate) async fn chapter_for_translation(
+    pool: &Pool<Sqlite>,
+    site: &str,
+    novel_id: &str,
+    chapter_number: u32,
+    episode: Option<&str>,
+) -> Result<Option<PersistedChapter>, String> {
+    let identity = if site == "kakuyomu" {
+        Some(episode.ok_or("Kakuyomu 에피소드 ID가 필요합니다.")?)
+    } else {
+        None
+    };
+    read_chapter(pool, site, novel_id, chapter_number, identity).await
+}
+
+async fn read_chapter(
+    pool: &Pool<Sqlite>,
+    site: &str,
+    novel_id: &str,
+    chapter_number: u32,
+    episode: Option<&str>,
+) -> Result<Option<PersistedChapter>, String> {
     let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
+    let chapter_number = if site == "kakuyomu" {
+        let number: Option<u32> = sqlx::query_scalar(
+            "SELECT c.chapter_number FROM chapters c JOIN novels n ON n.id = c.novel_id
+             WHERE n.site = 'kakuyomu' AND n.novel_id = ?1 AND c.episode_id IS NOT NULL
+               AND c.status <> 'awaiting_body'
+               AND (c.episode_id = ?2 OR (?2 IS NULL AND c.display_number = ?3))",
+        )
+        .bind(novel_id)
+        .bind(episode)
+        .bind(chapter_number)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some(number) = number else {
+            return Ok(None);
+        };
+        number
+    } else {
+        chapter_number
+    };
     let row = sqlx::query(
         "SELECT chapters.id, novels.site, novels.novel_id, chapters.chapter_number,
                 chapters.chapter_url, chapters.title, chapters.subtitle,
@@ -826,19 +1313,7 @@ mod tests {
     }
 
     async fn setup_test_pool() -> Pool<Sqlite> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                crate::db::sqlite_connect_options("sqlite::memory:")
-                    .expect("SQLite connect options"),
-            )
-            .await
-            .expect("create SQLite test pool");
-        sqlx::query(include_str!("../db/migrations/001_initial.sql"))
-            .execute(&pool)
-            .await
-            .expect("apply initial schema");
-        pool
+        crate::db::open_test_database("sqlite::memory:").await
     }
 
     async fn insert_novel(pool: &Pool<Sqlite>, site: &str, novel_id: &str) {
@@ -888,6 +1363,63 @@ mod tests {
             model_used,
             completion: TranslationCompletion::Clear,
         }
+    }
+
+    #[tokio::test]
+    async fn kakuyomu_inserting_at_a_saved_position_preserves_the_original_translation() {
+        let pool = setup_test_pool().await;
+        insert_novel(&pool, "kakuyomu", "42").await;
+        let episode = ChapterUpsert {
+            site: "kakuyomu",
+            novel_id: "42",
+            chapter_number: 2,
+            chapter_url: "https://kakuyomu.jp/works/42/episodes/99999999999999999999",
+            title: Some("Title"),
+            subtitle: None,
+            original_content: "<p>original</p>",
+        };
+        let original = upsert_chapter_with_pool(&pool, episode).await.unwrap();
+        let mut context = translation_context(&original, "model");
+        context.completion = TranslationCompletion::MarkIfComplete;
+        persist_translations_with_pool(
+            &pool,
+            context,
+            TranslationWriteMode::Full { body_length: 1 },
+            &[TranslationWrite::success(0, "original", "translated")],
+        )
+        .await
+        .unwrap();
+
+        let inserted = upsert_chapter_with_pool(
+            &pool,
+            ChapterUpsert {
+                chapter_url: "https://kakuyomu.jp/works/42/episodes/111",
+                original_content: "<p>inserted</p>",
+                ..episode
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(original.id, inserted.id);
+        assert!(inserted.translations.is_empty());
+        let visible: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM chapters WHERE display_number = 2")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(visible, [inserted.id]);
+
+        let moved = upsert_chapter_with_pool(
+            &pool,
+            ChapterUpsert {
+                chapter_number: 3,
+                ..episode
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved.id, original.id);
+        assert_eq!(moved.translations[0].translated_text, "translated");
     }
 
     #[tokio::test]
@@ -1493,7 +2025,8 @@ mod tests {
     ) -> Result<PersistedChapter, String> {
         let mut connection = pool.acquire().await.expect("connection");
         let mut transaction = begin_write_transaction(&mut connection).await?;
-        let persisted = write_chapter_in(&mut transaction, input, Some(before_fetch)).await?;
+        let (persisted, _) =
+            write_chapter_in(&mut transaction, input, Some(before_fetch), None).await?;
         transaction.commit().await.expect("commit");
         Ok(persisted)
     }
@@ -1865,5 +2398,269 @@ mod tests {
             .await
             .expect("clear the markers");
         assert_eq!(completed("syosetu", "n1234", 1).await, Ok(false));
+    }
+
+    const EPISODE_A: &str = "https://kakuyomu.jp/works/42/episodes/100";
+    const EPISODE_B: &str = "https://kakuyomu.jp/works/42/episodes/200";
+
+    fn kakuyomu_catalog(urls: &[&str]) -> SeriesInfo {
+        SeriesInfo {
+            site: "kakuyomu".into(),
+            novel_id: "42".into(),
+            title: "Work".into(),
+            author: None,
+            total_chapters: urls.len() as u32,
+            chapters: (1..)
+                .zip(urls)
+                .map(|(number, url)| crate::models::novel::ChapterInfo {
+                    number,
+                    url: url.to_string(),
+                    title: None,
+                    status: "pending".into(),
+                    published_at: None,
+                    revised_at: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn kakuyomu_source(chapter_number: u32, original_content: &str) -> ChapterUpsert<'_> {
+        ChapterUpsert {
+            site: "kakuyomu",
+            novel_id: "42",
+            chapter_number,
+            chapter_url: EPISODE_A,
+            title: Some("Title"),
+            subtitle: None,
+            original_content,
+        }
+    }
+
+    async fn kakuyomu_request(pool: &Pool<Sqlite>) -> KakuyomuRequest {
+        KakuyomuRequest::for_url(pool, EPISODE_A)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn store_background(
+        pool: &Pool<Sqlite>,
+        source: ChapterUpsert<'_>,
+        request: KakuyomuRequest,
+        before_fetch: &StoredRevisions,
+    ) -> Result<bool, String> {
+        let original = extract_chapter_paragraphs(source.original_content).remove(0);
+        store_fetched_chapter_translation_with_pool(
+            pool,
+            FetchedChapterTranslation {
+                source,
+                kakuyomu: Some(request),
+                before_fetch,
+                novel_title: None,
+                model_used: "model",
+                mode: TranslationWriteMode::Full { body_length: 1 },
+                writes: &[TranslationWrite::success(0, &original, "translated")],
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_background_kakuyomu_result_follows_its_episode_and_keeps_the_readers_request() {
+        let pool = setup_test_pool().await;
+        let reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &kakuyomu_catalog(&[EPISODE_A]), EPISODE_A, reader)
+            .await
+            .unwrap();
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(
+            &pool,
+            &kakuyomu_catalog(&[EPISODE_A]),
+            EPISODE_A,
+            background,
+        )
+        .await
+        .unwrap();
+        // The episode moves to position 2 while the provider translates it.
+        let list = kakuyomu_request(&pool).await;
+        persist_kakuyomu_catalog(&pool, &kakuyomu_catalog(&[EPISODE_B, EPISODE_A]), list)
+            .await
+            .unwrap();
+
+        let source = kakuyomu_source(1, "<p>body</p>");
+        assert!(store_background(&pool, source, background, &before_fetch)
+            .await
+            .unwrap());
+
+        let stored = chapter_for_translation(&pool, "kakuyomu", "42", 2, Some("100"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.translations[0].translated_text, "translated");
+        assert!(
+            is_chapter_completed_with_pool(&pool, "kakuyomu", "42", stored.chapter_number)
+                .await
+                .unwrap()
+        );
+        // The body that the reader requested before still arrives, and is the same revision.
+        let (read, position) = upsert_fetched_chapter(&pool, source, Some(reader))
+            .await
+            .unwrap();
+        assert_eq!((read.id, position), (stored.id, 2));
+        assert_eq!(read.translations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_background_kakuyomu_result_does_not_replace_a_newer_body_or_a_reset_work() {
+        let pool = setup_test_pool().await;
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        let catalog = kakuyomu_catalog(&[EPISODE_A]);
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(&pool, &catalog, EPISODE_A, background)
+            .await
+            .unwrap();
+        let reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, reader)
+            .await
+            .unwrap();
+        let newer = kakuyomu_source(1, "<p>newer</p>");
+        upsert_fetched_chapter(&pool, newer, Some(reader))
+            .await
+            .unwrap();
+
+        let older = kakuyomu_source(1, "<p>older</p>");
+        store_background(&pool, older, background, &before_fetch)
+            .await
+            .expect_err("the reader stored a newer body");
+        let content: String = sqlx::query_scalar("SELECT original_content FROM chapters")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(content, "<p>newer</p>");
+
+        for table in ["chapters", "novels"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        store_background(&pool, older, background, &before_fetch)
+            .await
+            .expect_err("a reset deleted the work");
+        let novels: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM novels")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(novels, 0);
+    }
+
+    #[tokio::test]
+    async fn a_late_kakuyomu_reader_body_does_not_replace_a_newer_background_result() {
+        let pool = setup_test_pool().await;
+        let catalog = kakuyomu_catalog(&[EPISODE_A]);
+        let late_reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, late_reader)
+            .await
+            .unwrap();
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(&pool, &catalog, EPISODE_A, background)
+            .await
+            .unwrap();
+        let newer = kakuyomu_source(1, "<p>newer</p>");
+        assert!(store_background(&pool, newer, background, &before_fetch)
+            .await
+            .unwrap());
+
+        let older = kakuyomu_source(1, "<p>older</p>");
+        upsert_fetched_chapter(&pool, older, Some(late_reader))
+            .await
+            .expect_err("the prefetch stored a newer body");
+
+        let stored = chapter_for_translation(&pool, "kakuyomu", "42", 1, Some("100"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.original_content, "<p>newer</p>");
+        assert_eq!(stored.translations[0].translated_text, "translated");
+        assert!(
+            is_chapter_completed_with_pool(&pool, "kakuyomu", "42", stored.chapter_number)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_kakuyomu_reader_body_does_not_replace_a_stored_body_that_a_newer_background_fetch_confirmed(
+    ) {
+        let pool = setup_test_pool().await;
+        let catalog = kakuyomu_catalog(&[EPISODE_A]);
+        let first_reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, first_reader)
+            .await
+            .unwrap();
+        let current = kakuyomu_source(1, "<p>current</p>");
+        upsert_fetched_chapter(&pool, current, Some(first_reader))
+            .await
+            .unwrap();
+        let late_reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, late_reader)
+            .await
+            .unwrap();
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "kakuyomu", "42")
+            .await
+            .unwrap();
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(&pool, &catalog, EPISODE_A, background)
+            .await
+            .unwrap();
+        let current = kakuyomu_source(1, "<p>current</p>");
+        assert!(store_background(&pool, current, background, &before_fetch)
+            .await
+            .unwrap());
+
+        let older = kakuyomu_source(1, "<p>older</p>");
+        upsert_fetched_chapter(&pool, older, Some(late_reader))
+            .await
+            .expect_err("a newer fetch confirmed the stored body");
+
+        let stored = chapter_for_translation(&pool, "kakuyomu", "42", 1, Some("100"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.original_content, "<p>current</p>");
+        assert_eq!(stored.translations[0].translated_text, "translated");
+    }
+
+    #[tokio::test]
+    async fn a_kakuyomu_reader_request_that_is_newer_than_the_background_one_replaces_its_body() {
+        let pool = setup_test_pool().await;
+        let catalog = kakuyomu_catalog(&[EPISODE_A]);
+        let background = kakuyomu_request(&pool).await;
+        prepare_background_kakuyomu_chapter(&pool, &catalog, EPISODE_A, background)
+            .await
+            .unwrap();
+        let reader = kakuyomu_request(&pool).await;
+        prepare_kakuyomu_chapter(&pool, &catalog, EPISODE_A, reader)
+            .await
+            .unwrap();
+        let older = kakuyomu_source(1, "<p>older</p>");
+        store_background(&pool, older, background, &StoredRevisions::new())
+            .await
+            .unwrap();
+
+        let newer = kakuyomu_source(1, "<p>newer</p>");
+        let (read, _) = upsert_fetched_chapter(&pool, newer, Some(reader))
+            .await
+            .unwrap();
+        assert_eq!(read.original_content, "<p>newer</p>");
+        assert!(read.translations.is_empty());
     }
 }
