@@ -1,4 +1,5 @@
 export type TabType = 'translation' | 'series' | 'settings';
+export type SettingsTab = 'llm' | 'translation' | 'view' | 'advanced' | 'api-logs' | 'about';
 
 export interface WatchlistItem {
   site: string;
