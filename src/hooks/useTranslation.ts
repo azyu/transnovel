@@ -341,7 +341,7 @@ export const useTranslation = () => {
   }) => {
     // A successful translation is not always stored as completed, for example when a
     // substitution rule removed a paragraph.
-    let storedChapters: number[] = [];
+    let storedChapters: number[] | null = null;
     try {
       storedChapters = await refreshCompletedChapters(site, novelId);
     } catch (err) {
@@ -350,9 +350,10 @@ export const useTranslation = () => {
 
     await beforePrefetch?.();
 
-    if (!nextUrl || !completedChapter || !storedChapters.includes(completedChapter.chapterNumber)) {
-      return;
-    }
+    if (!nextUrl || !completedChapter || !storedChapters) return;
+    // The list holds current positions, and a Kakuyomu episode can move after it was opened.
+    // The backend checks the completion of an episode by its ID.
+    if (!completedChapter.episodeId && !storedChapters.includes(completedChapter.chapterNumber)) return;
 
     // Saving reviewed dictionary entries changes the translation context, which
     // would throw away a prefetch started now, so wait until no review is open.
@@ -882,7 +883,7 @@ await invoke('start_batch_translation', {
     const isRetryChapter = () => useTranslationStore.getState().chapter === retryChapter;
     // The backend emits a chunk only for processed text it cached or returned as a final result, so a chunk confirms success.
     const translatedIndices = new Set<number>();
-    let failureReported = false;
+    let reportedFailures: number[] = [];
     let finished = false;
     const unlisteners: (() => void)[] = [];
     // The failed list stays untouched until the run ends; isTranslating hides the retry action meanwhile.
@@ -936,7 +937,7 @@ await invoke('start_batch_translation', {
 
       unlisteners.push(await listen<{ failed_indices: number[]; total: number }>('translation-failed-paragraphs', (event) => {
         if (!isRetryChapter()) return;
-        failureReported = event.payload.failed_indices.length > 0;
+        reportedFailures = event.payload.failed_indices;
       }));
 
       unlisteners.push(await listen<{ error_type: string; title: string; message: string; request_preview?: string; response_preview?: string }>('translation-error', (event) => {
@@ -952,15 +953,19 @@ await invoke('start_batch_translation', {
         showError(title, message);
       }));
 
-      // A stopped run reports no failure list. Keep only indices without a confirmed delivery.
+      // A run that was not stopped reports every index it left unfinished. An index with neither a
+      // chunk nor a report needs no translation: a substitution rule removed the title or subtitle.
+      // A stopped run reports nothing, so there each index without a confirmed delivery stays.
       unlisteners.push(await listen<{ success: boolean; stopped?: boolean }>('translation-complete', async (event) => {
-        const remaining = untranslatedIndices();
+        const { success, stopped } = event.payload;
+        const isReported = !stopped && (success || reportedFailures.length > 0);
+        const remaining = untranslatedIndices()
+          .filter((index) => !isReported || reportedFailures.includes(index));
         finishRetry(remaining);
-        if (failureReported && remaining.length > 0 && isRetryChapter()) {
+        if (reportedFailures.length > 0 && remaining.length > 0 && isRetryChapter()) {
           showError('일부 번역 실패', `${remaining.length}개 항목이 여전히 실패했습니다.`);
         }
 
-        const { success, stopped } = event.payload;
         if (chapterContent.chapter_number <= 0) return;
         if (success && !stopped) {
           void finishCompletedChapter({

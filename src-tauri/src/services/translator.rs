@@ -4172,6 +4172,40 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_retry_succeeds_without_a_chunk_for_a_title_that_the_rules_remove() {
+            let gate = TranslationGate::default();
+            let _job = gate.begin(Owner::Desktop).unwrap();
+            let novel_id = "erased-title-retry";
+            insert_chapter(novel_id, &["一"]).await;
+            let (url, _) = serve_once(
+                200,
+                "text/event-stream",
+                &sse(r#"<p id="p-1">하나</p></main>"#),
+            )
+            .await;
+            let app = tauri::test::mock_app();
+            let chunks = capture(&app, "translation-chunk");
+            let failed = capture(&app, "translation-failed-paragraphs");
+            let complete = capture(&app, "translation-complete");
+            let mut service = gemini_service(url, "^原題$/");
+            let paragraphs = ["原題", "一"].map(str::to_string);
+            run_indexed(
+                &mut service,
+                &app,
+                &gate,
+                novel_id,
+                &paragraphs,
+                &[0, 1],
+                Some(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ids(&chunks), ["p-1"]);
+            assert!(failed.lock().unwrap().is_empty());
+            assert_eq!(complete.lock().unwrap()[0]["success"], true);
+        }
+
+        #[tokio::test]
         async fn stop_after_usable_progress_keeps_only_cached_paragraphs_acknowledged() {
             let gate = TranslationGate::default();
             let _job = gate.begin(Owner::Desktop).unwrap();

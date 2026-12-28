@@ -1405,6 +1405,18 @@ describe('next chapter prefetch', () => {
     }]]);
   });
 
+  it('prefetches after a Kakuyomu episode that moved to another number during its translation', async () => {
+    completedChapters = async () => [5];
+    await startChapter(nextUrl, { site: 'kakuyomu', episode_id: '777' });
+
+    await complete(true);
+
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', {
+      url: nextUrl,
+      after: { ...completedChapter, site: 'kakuyomu', episodeId: '777' },
+    }]]);
+  });
+
   it('does not ask for a prefetch in the browser', async () => {
     runtime.isWeb = true;
     await startChapter(nextUrl);
@@ -1935,6 +1947,27 @@ describe('retryFailedParagraphs unfinished paragraphs', () => {
     await settle(finished, 'resolve');
 
     expect(failedState()).toEqual({ failedParagraphIndices: [], isTranslating: false });
+  });
+
+  it('clears a title that the backend finished without a translation', async () => {
+    // A substitution rule can leave no text of a title. The backend then sends no chunk for it.
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'p-2', text: 'A번역2', is_complete: true });
+    emit('translation-chunk', { paragraph_id: 'p-4', text: 'A번역4', is_complete: true });
+    emit('translation-complete', { success: true, total: 3, failed_count: 0, stopped: false });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [], isTranslating: false });
+  });
+
+  it('keeps only the paragraphs that the backend reports when a title needs no translation', async () => {
+    const finished = await startRetry();
+    emit('translation-chunk', { paragraph_id: 'p-4', text: 'A번역4', is_complete: true });
+    emit('translation-failed-paragraphs', { failed_indices: [2], total: 3 });
+    emit('translation-complete', { success: false, total: 3, failed_count: 1, stopped: false });
+    await settle(finished, 'resolve');
+
+    expect(failedState()).toEqual({ failedParagraphIndices: [2], isTranslating: false });
   });
 
   it('submits only indices that map to chapter text, so the command receives aligned lists', async () => {
