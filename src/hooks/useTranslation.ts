@@ -39,18 +39,20 @@ export const markViewedChapter = async (
 };
 
 /**
- * Asks the backend to translate the next chapter in the background.
- * Resolves to false when there is no next chapter or the prefetch setting is off.
+ * Asks the backend to translate the chapter that follows `after` in the background.
+ * Resolves to false when there is no next chapter, the prefetch setting is off, or
+ * `after` is no longer stored as completed.
  */
 export const requestChapterPrefetch = async (
   invokeFn: typeof invoke,
   nextUrl: string | null | undefined,
+  after: { site: string; novelId: string; chapterNumber: number },
 ): Promise<boolean> => {
   if (!nextUrl) {
     return false;
   }
 
-  return invokeFn<boolean>('prefetch_chapter_translation', { url: nextUrl });
+  return invokeFn<boolean>('prefetch_chapter_translation', { url: nextUrl, after });
 };
 
 const formatTokenCount = (count: number): string => {
@@ -311,8 +313,11 @@ export const useTranslation = () => {
 
   const refreshCompletedChapters = useCallback(async (site: string, novelId: string) => {
     const completedChapters = await invoke<number[]>('get_completed_chapters', { site, novelId });
+    // The reader can have opened another work, with its own list, during the read.
+    const current = useTranslationStore.getState().chapter;
+    const isSameWork = current?.site === site && current.novelId === novelId;
     const currentChapterList = useSeriesStore.getState().chapterList;
-    if (currentChapterList.length > 0) {
+    if (isSameWork && currentChapterList.length > 0) {
       setChapterList(currentChapterList.map((ch: Chapter) => ({
         ...ch,
         status: completedChapters.includes(ch.number) ? 'completed' as const : ch.status,
@@ -323,7 +328,12 @@ export const useTranslation = () => {
 
   // Runs in the background and never raises an error toast: the chapter on screen is
   // already complete, and the next one is translated normally if the prefetch fails.
-  const prefetchNextChapter = useCallback((site: string, novelId: string, nextUrl: string | null) => {
+  const prefetchNextChapter = useCallback((
+    site: string,
+    novelId: string,
+    chapterNumber: number,
+    nextUrl: string | null,
+  ) => {
     if (
       isWeb
       || isUpdateInstallationActive(useUpdateStore.getState().status)
@@ -334,7 +344,7 @@ export const useTranslation = () => {
       return;
     }
 
-    void requestChapterPrefetch(invoke, nextUrl)
+    void requestChapterPrefetch(invoke, nextUrl, { site, novelId, chapterNumber })
       .then(async (prefetched) => {
         if (!prefetched) {
           return;
@@ -398,7 +408,7 @@ export const useTranslation = () => {
       }
       // Claim first: the store update runs the subscribers again.
       useTranslationStore.setState({ prefetchRequestedLoadId: loadId });
-      prefetchNextChapter(site, novelId, nextUrl);
+      prefetchNextChapter(site, novelId, completedChapter.chapterNumber, nextUrl);
       return true;
     };
     if (!prefetchWhenReviewIsClosed(useTranslationStore.getState())) {

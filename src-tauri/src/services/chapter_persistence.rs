@@ -246,6 +246,26 @@ pub async fn stored_chapter_revisions_with_pool(
         .collect())
 }
 
+/// Whether the chapter has a completion marker.
+pub async fn is_chapter_completed_with_pool(
+    pool: &Pool<Sqlite>,
+    site: &str,
+    novel_id: &str,
+    chapter_number: u32,
+) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM completed_chapters
+            WHERE site = ? AND novel_id = ? AND chapter_number = ?)",
+    )
+    .bind(site)
+    .bind(novel_id)
+    .bind(i64::from(chapter_number))
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())
+}
+
 const STORED_SOURCE_IS_NEWER: &str =
     "원문을 가져오는 동안 저장된 원문이 바뀌어 덮어쓰지 않았습니다.";
 
@@ -287,6 +307,9 @@ pub struct FetchedChapterTranslation<'a> {
 /// source, the translation and the marker that it had. Returns whether the chapter is
 /// now marked as completed.
 ///
+/// The title is written only when the work has none. The provider request takes minutes,
+/// so a stored title can be newer than the one that was fetched with `source`.
+///
 /// `source` was fetched while nothing reserved the chapter. The write fails, in the
 /// same way, when the fetch began before the stored revision was written and would
 /// replace it: that revision is the newer one, and its translations must stay.
@@ -297,11 +320,19 @@ pub async fn store_fetched_chapter_translation_with_pool(
     let source = input.source;
     let mut connection = pool.acquire().await.map_err(|error| error.to_string())?;
     let mut transaction = begin_write_transaction(&mut connection).await?;
+    let stored_title: Option<String> =
+        sqlx::query_scalar("SELECT title FROM novels WHERE site = ? AND novel_id = ?")
+            .bind(source.site)
+            .bind(source.novel_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?
+            .flatten();
     upsert_novel_metadata_on(
         &mut *transaction,
         source.site,
         source.novel_id,
-        input.novel_title,
+        input.novel_title.filter(|_| stored_title.is_none()),
         None,
         None,
     )
@@ -370,6 +401,17 @@ async fn write_chapter_in(
             .map(|row| row.get::<Option<String>, _>("content_hash"));
         if content_changed && stored_now.as_ref() != before_fetch.get(&input.chapter_number) {
             return Err(STORED_SOURCE_IS_NEWER.to_string());
+        }
+    }
+    // A parser can find the body element of a page and still return no paragraph. That
+    // must not delete the translations of a chapter that has a body.
+    if content_changed && extract_chapter_paragraphs(input.original_content).is_empty() {
+        let stored_content = existing
+            .as_ref()
+            .and_then(|row| row.get::<Option<String>, _>("original_content"))
+            .unwrap_or_default();
+        if !extract_chapter_paragraphs(&stored_content).is_empty() {
+            return Err("가져온 챕터 본문이 비어 있어 저장된 원문을 유지했습니다.".to_string());
         }
     }
 
@@ -1732,5 +1774,96 @@ mod tests {
 
         assert!(!retried);
         assert_eq!(completion_marker_count(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_source_without_a_body_does_not_replace_a_chapter_with_a_body() {
+        let pool = setup_test_pool().await;
+        let before = insert_chapter(&pool).await;
+        let completed = persist_translations_with_pool(
+            &pool,
+            TranslationPersistenceContext {
+                completion: TranslationCompletion::MarkIfComplete,
+                ..translation_context(&before, "model")
+            },
+            TranslationWriteMode::Full { body_length: 1 },
+            &[TranslationWrite::success(0, "본문", "번역")],
+        )
+        .await
+        .expect("persist translation");
+        assert!(completed);
+        let source = |original_content| ChapterUpsert {
+            site: "syosetu",
+            novel_id: "n1234",
+            chapter_number: 1,
+            chapter_url: "https://example.invalid/1",
+            title: Some("제목"),
+            subtitle: None,
+            original_content,
+        };
+
+        for body in ["", "<div></div>", "<p> </p>"] {
+            let result = upsert_chapter_with_pool(&pool, source(body)).await;
+            assert!(result.is_err(), "{body:?} replaced the chapter");
+        }
+
+        let after = get_persisted_chapter_with_pool(&pool, "syosetu", "n1234", 1)
+            .await
+            .expect("read chapter")
+            .expect("chapter exists");
+        assert_eq!(after.content_hash, before.content_hash);
+        assert_eq!(after.translations.len(), 1);
+        assert_eq!(
+            is_chapter_completed_with_pool(&pool, "syosetu", "n1234", 1).await,
+            Ok(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_chapter_without_a_body_is_stored_and_can_get_a_body_later() {
+        let pool = setup_test_pool().await;
+        insert_chapter_with_content(&pool, "<div></div>").await;
+
+        let filled = upsert_chapter_with_pool(
+            &pool,
+            ChapterUpsert {
+                site: "syosetu",
+                novel_id: "n1234",
+                chapter_number: 1,
+                chapter_url: "https://example.invalid/1",
+                title: Some("제목"),
+                subtitle: None,
+                original_content: "<p>본문</p>",
+            },
+        )
+        .await
+        .expect("replace the empty chapter");
+
+        assert_eq!(filled.original_content, "<p>본문</p>");
+    }
+
+    #[tokio::test]
+    async fn a_completion_marker_is_read_for_its_own_chapter_only() {
+        let pool = setup_test_pool().await;
+        sqlx::query(
+            "INSERT INTO completed_chapters (site, novel_id, chapter_number, paragraph_count)
+             VALUES ('syosetu', 'n1234', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert marker");
+
+        let completed = |site, novel_id, chapter| {
+            is_chapter_completed_with_pool(&pool, site, novel_id, chapter)
+        };
+        assert_eq!(completed("syosetu", "n1234", 1).await, Ok(true));
+        assert_eq!(completed("syosetu", "n1234", 2).await, Ok(false));
+        assert_eq!(completed("nocturne", "n1234", 1).await, Ok(false));
+
+        sqlx::query("DELETE FROM completed_chapters")
+            .execute(&pool)
+            .await
+            .expect("clear the markers");
+        assert_eq!(completed("syosetu", "n1234", 1).await, Ok(false));
     }
 }

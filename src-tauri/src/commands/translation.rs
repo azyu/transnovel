@@ -8,7 +8,8 @@ use crate::services::background_translation::{
     claim_chapter_revision, is_prefetch_enabled, translate_chapter_in_background, StopMark,
 };
 use crate::services::chapter_persistence::{
-    chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
+    chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter,
+    is_chapter_completed_with_pool, PersistedChapter,
 };
 use crate::services::translation_control::{Job, Owner, TranslationEvents, TranslationGate};
 use crate::services::translator::{
@@ -43,6 +44,15 @@ pub struct TranslateParagraphsStreamingRequest {
     pub original_indices: Option<Vec<usize>>,
     pub chapter_number: Option<u32>,
     pub content_hash: Option<String>,
+}
+
+/// The completed chapter that a prefetch follows.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedChapter {
+    pub site: String,
+    pub novel_id: String,
+    pub chapter_number: u32,
 }
 
 fn canonical_translation_input(chapter: &PersistedChapter, has_subtitle: bool) -> Vec<String> {
@@ -228,13 +238,29 @@ pub(crate) async fn run_streaming_translation(
 
 /// Translates the chapter at `url` in the background so that opening it later is served
 /// from the cache. Returns `true` when the chapter is now stored as a completed chapter.
-/// Returns `false` without doing anything when the prefetch toggle is off.
+/// Returns `false` without doing anything when the prefetch toggle is off, or when `after`
+/// is no longer marked as completed: a cache clear can have deleted its marker since the
+/// frontend read it.
 #[tauri::command]
-pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
+pub async fn prefetch_chapter_translation(
+    url: String,
+    after: CompletedChapter,
+) -> Result<bool, String> {
     // Taken first: a Stop while the setting is read must end this prefetch too. This
     // waits while stored translations are deleted, so the setting is read after a reset.
     let requested = StopMark::now().await;
     if !is_prefetch_enabled().await? {
+        return Ok(false);
+    }
+    // Read after the mark: a deletion that comes later ends this prefetch.
+    if !is_chapter_completed_with_pool(
+        get_pool()?,
+        &after.site,
+        &after.novel_id,
+        after.chapter_number,
+    )
+    .await?
+    {
         return Ok(false);
     }
     translate_chapter_in_background(&url, requested).await

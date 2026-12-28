@@ -20,9 +20,9 @@ use crate::models::novel::ChapterContent;
 use crate::parsers::ParsedUrl;
 use crate::services::cache::cache_translations_with_pool;
 use crate::services::chapter_persistence::{
-    chapter_translation_texts, ensure_fetched_chapter_is_current_with_pool,
-    extract_chapter_paragraphs, get_persisted_chapter_with_pool,
-    store_fetched_chapter_translation_with_pool, stored_chapter_revisions,
+    chapter_content_hash, chapter_translation_texts, ensure_fetched_chapter_is_current_with_pool,
+    extract_chapter_paragraphs, get_persisted_chapter_with_pool, is_chapter_completed_with_pool,
+    store_fetched_chapter_translation_with_pool, stored_chapter_revisions, ChapterUpsert,
     FetchedChapterTranslation, StoredRevisions,
 };
 use crate::services::translation_control::{Control, Owner, TranslationGate};
@@ -246,6 +246,32 @@ pub async fn claim_chapter_revision(
     let stored = get_persisted_chapter_with_pool(pool, site, novel_id, chapter_number).await?;
     if !stored.is_some_and(|chapter| chapter.content_hash == content_hash) {
         return Err("챕터 원문이 변경되어 번역을 시작하지 않았습니다.".to_string());
+    }
+    Ok(Some(claim))
+}
+
+/// Reserves a fetched chapter for the batch translation, which selected the chapter
+/// before the wait. Returns `None` when nothing is left to translate: `should_stop` is
+/// true, or the chapter is completed with the text of `source`. A chapter that is
+/// completed with another text does not count: its translation does not cover `source`.
+/// Fails when another source was stored after `before_fetch` was read, because it is
+/// then unclear which of the two is the newer one.
+pub(crate) async fn claim_unfinished_chapter(
+    pool: &Pool<Sqlite>,
+    source: ChapterUpsert<'_>,
+    before_fetch: &StoredRevisions,
+    should_stop: impl Fn() -> bool,
+) -> Result<Option<ChapterClaim>, String> {
+    let (site, novel_id, chapter_number) = (source.site, source.novel_id, source.chapter_number);
+    let Some(claim) = claim_chapter(site, novel_id, chapter_number, should_stop).await else {
+        return Ok(None);
+    };
+    ensure_fetched_chapter_is_current_with_pool(pool, source, before_fetch).await?;
+    let fetched = chapter_content_hash(source.title, source.subtitle, source.original_content);
+    let stored = get_persisted_chapter_with_pool(pool, site, novel_id, chapter_number).await?;
+    let is_same_text = stored.is_some_and(|chapter| chapter.content_hash == fetched);
+    if is_same_text && is_chapter_completed_with_pool(pool, site, novel_id, chapter_number).await? {
+        return Ok(None);
     }
     Ok(Some(claim))
 }
@@ -1384,5 +1410,143 @@ mod tests {
         })
         .await;
         assert_eq!(result, Some("done"));
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_keeps_a_title_that_was_refreshed_while_it_ran() {
+        let pool = empty_pool().await;
+        let source = fetched("<p>本文</p>");
+        store_completed(&pool, &source, &[("本文", "본문")]).await;
+        let before_fetch = stored_revisions(&pool).await;
+        let requested = end_signal().mark().await;
+        // The chapter list was loaded during the provider request.
+        upsert_novel_metadata_with_pool(&pool, "syosetu", "n1234", Some("새 제목"), None, None)
+            .await
+            .expect("refresh the title");
+
+        let stored = store(
+            &pool,
+            requested,
+            &source,
+            &before_fetch,
+            &translated(&[("本文", "본문")]),
+        )
+        .await;
+
+        assert_eq!(stored, Ok(Some(true)));
+        assert_eq!(novel_title(&pool).await.as_deref(), Some("새 제목"));
+    }
+
+    /// `source` as a batch fetched it. A work of its own for each test: the tests of
+    /// this process share the registry of the claims.
+    fn batch_source<'a>(source: &'a FetchedChapter, novel_id: &'a str) -> ChapterUpsert<'a> {
+        ChapterUpsert {
+            novel_id,
+            ..source.as_upsert()
+        }
+    }
+
+    /// Stores `source` with a completion marker, as a prefetch does.
+    async fn complete_batch_chapter(pool: &Pool<Sqlite>, source: ChapterUpsert<'_>) {
+        upsert_novel_metadata_with_pool(pool, source.site, source.novel_id, None, None, None)
+            .await
+            .expect("insert novel");
+        upsert_chapter_with_pool(pool, source)
+            .await
+            .expect("insert chapter");
+        sqlx::query(
+            "INSERT INTO completed_chapters (site, novel_id, chapter_number, paragraph_count)
+             VALUES (?, ?, 1, 1)",
+        )
+        .bind(source.site)
+        .bind(source.novel_id)
+        .execute(pool)
+        .await
+        .expect("mark the chapter as completed");
+    }
+
+    #[tokio::test]
+    async fn a_batch_fails_when_a_prefetch_completed_another_revision_during_the_wait() {
+        let pool = empty_pool().await;
+        let (old, new) = (fetched("<p>本文</p>"), fetched("<p>改稿</p>"));
+        let before_fetch = StoredRevisions::new();
+        complete_batch_chapter(&pool, batch_source(&old, "batch-conflict")).await;
+
+        let source = batch_source(&new, "batch-conflict");
+        let claim = claim_unfinished_chapter(&pool, source, &before_fetch, || false).await;
+
+        assert!(claim.is_err(), "the new text was reported as translated");
+    }
+
+    #[tokio::test]
+    async fn a_batch_translates_a_newer_revision_of_a_chapter_that_a_prefetch_completed() {
+        let pool = empty_pool().await;
+        let (old, new) = (fetched("<p>本文</p>"), fetched("<p>改稿</p>"));
+        complete_batch_chapter(&pool, batch_source(&old, "batch-revised")).await;
+        // The old text was stored before the batch fetched the new one.
+        let before_fetch = stored_chapter_revisions_with_pool(&pool, "syosetu", "batch-revised")
+            .await
+            .expect("read stored revisions");
+
+        let source = batch_source(&new, "batch-revised");
+        let claim = claim_unfinished_chapter(&pool, source, &before_fetch, || false)
+            .await
+            .expect("claim");
+
+        assert!(claim.is_some(), "the new text was reported as translated");
+    }
+
+    #[tokio::test]
+    async fn a_batch_skips_a_chapter_that_a_prefetch_completed_while_the_batch_waited() {
+        let pool = empty_pool().await;
+        let source = fetched("<p>本文</p>");
+        let source = batch_source(&source, "batch-completed");
+        let before_fetch = StoredRevisions::new();
+        let prefetch = claim_chapter("syosetu", "batch-completed", 1, || false)
+            .await
+            .expect("the prefetch holds the chapter");
+        let claim = claim_unfinished_chapter(&pool, source, &before_fetch, || false);
+        tokio::pin!(claim);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut claim)
+                .await
+                .is_err(),
+            "the batch did not wait for the prefetch"
+        );
+
+        complete_batch_chapter(&pool, source).await;
+        drop(prefetch);
+
+        assert!(claim.await.expect("claim").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_batch_translates_a_chapter_that_the_prefetch_did_not_complete() {
+        let pool = empty_pool().await;
+        let source = fetched("<p>本文</p>");
+        let source = batch_source(&source, "batch-unfinished");
+        let before_fetch = StoredRevisions::new();
+        let prefetch = claim_chapter("syosetu", "batch-unfinished", 1, || false).await;
+        drop(prefetch);
+
+        let claim = claim_unfinished_chapter(&pool, source, &before_fetch, || false)
+            .await
+            .expect("claim");
+
+        assert!(claim.is_some());
+        // The batch holds the chapter now, so a prefetch has to wait.
+        assert!(try_claim(in_flight(), &chapter_key("syosetu", "batch-unfinished", 1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_batch_does_not_wait_for_the_prefetch() {
+        let pool = empty_pool().await;
+        let source = fetched("<p>本文</p>");
+        let source = batch_source(&source, "batch-stopped");
+        let _prefetch = claim_chapter("syosetu", "batch-stopped", 1, || false).await;
+
+        let claim = claim_unfinished_chapter(&pool, source, &StoredRevisions::new(), || true).await;
+
+        assert!(claim.expect("claim").is_none());
     }
 }

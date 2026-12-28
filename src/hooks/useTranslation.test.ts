@@ -194,6 +194,8 @@ describe('next chapter prefetch', () => {
   let listenGate: Promise<void> | null;
   let unlisteners: ReturnType<typeof vi.fn>[];
 
+  const completedChapter = { site: 'syosetu', novelId: 'n1234', chapterNumber: 2 };
+
   const prefetchCalls = () =>
     invokeMock.mock.calls.filter(([command]) => command === 'prefetch_chapter_translation');
 
@@ -334,7 +336,34 @@ describe('next chapter prefetch', () => {
 
     await complete(true);
 
-    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl, after: completedChapter }]]);
+  });
+
+  it('does not mark the chapters of another work that was opened during the completed-list read', async () => {
+    await startChapter(nextUrl);
+    useSeriesStore.setState({
+      chapterList: [{ number: 2, title: '第2話', url: chapterUrl, status: 'pending' }],
+    });
+    completedChapters = async () => {
+      const chapter = useTranslationStore.getState().chapter!;
+      useTranslationStore.setState({ chapter: { ...chapter, novelId: 'n9999' } });
+      return [2];
+    };
+
+    await complete(true);
+
+    expect(useSeriesStore.getState().chapterList[0].status).toBe('pending');
+  });
+
+  it('marks the completed chapters of the work on screen', async () => {
+    await startChapter(nextUrl);
+    useSeriesStore.setState({
+      chapterList: [{ number: 2, title: '第2話', url: chapterUrl, status: 'pending' }],
+    });
+
+    await complete(true);
+
+    expect(useSeriesStore.getState().chapterList[0].status).toBe('completed');
   });
 
   it('does not prefetch after a failed or stopped translation', async () => {
@@ -393,7 +422,7 @@ describe('next chapter prefetch', () => {
       useTranslationStore.getState().setPendingCharacterDictionaryReview(null);
     });
 
-    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl, after: completedChapter }]]);
   });
 
   it('drops the deferred prefetch when the reader left the chapter during the review', async () => {
@@ -469,7 +498,7 @@ describe('next chapter prefetch', () => {
       useTranslationStore.getState().setPendingCharacterDictionaryReview(null);
     });
 
-    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl, after: completedChapter }]]);
   });
 
   it('does not prefetch when another navigation started during candidate extraction', async () => {
@@ -588,7 +617,7 @@ describe('next chapter prefetch', () => {
     await complete(true);
 
     expect(completedListCalls()).toHaveLength(1);
-    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl, after: completedChapter }]]);
   });
 
   it('prefetches once when two retries of one load receive the same success event', async () => {
@@ -637,7 +666,7 @@ describe('next chapter prefetch', () => {
       ],
     ]);
     await complete(true);
-    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl, after: completedChapter }]]);
   });
 
   it('does not prefetch after a stopped retry', async () => {
@@ -674,7 +703,7 @@ describe('next chapter prefetch', () => {
       useTranslationStore.getState().setPendingCharacterDictionaryReview(null);
     });
 
-    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl }]]);
+    expect(prefetchCalls()).toEqual([['prefetch_chapter_translation', { url: nextUrl, after: completedChapter }]]);
   });
 
   it('refreshes the completed list after a stop that arrived while the result was saved', async () => {
@@ -1032,7 +1061,10 @@ describe('overlapping chapter loads', () => {
 
     await completeAll(true);
 
-    expect(callsWithArgs('prefetch_chapter_translation')).toEqual([{ url: urlOf(4) }]);
+    expect(callsWithArgs('prefetch_chapter_translation')).toEqual([{
+      url: urlOf(4),
+      after: { site: 'syosetu', novelId: 'n1234', chapterNumber: 3 },
+    }]);
   });
 
   it('does not prefetch when the winning load then fails to translate', async () => {
