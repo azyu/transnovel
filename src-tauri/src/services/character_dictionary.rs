@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 use crate::db::get_pool;
 
@@ -43,14 +43,49 @@ pub async fn save_novel_character_dictionary(
     novel_id: &str,
     entries: &[CharacterDictionaryEntry],
 ) -> Result<(), String> {
-    let pool = get_pool()?;
+    let mut connection = get_pool()?.acquire().await.map_err(|e| e.to_string())?;
+    write_entries(&mut connection, site, novel_id, entries).await
+}
+
+/// Saves the dictionary only when the work is stored, and returns whether it is. The check and
+/// the write are one transaction, so a reset cannot delete the work between them.
+#[cfg(desktop)]
+pub(crate) async fn save_stored_novel_character_dictionary(
+    site: &str,
+    novel_id: &str,
+    entries: &[CharacterDictionaryEntry],
+) -> Result<bool, String> {
+    let mut transaction = get_pool()?
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    let is_stored: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM novels WHERE site = ? AND novel_id = ?)")
+            .bind(site)
+            .bind(novel_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+    if is_stored {
+        write_entries(&mut transaction, site, novel_id, entries).await?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+    }
+    Ok(is_stored)
+}
+
+async fn write_entries(
+    connection: &mut SqliteConnection,
+    site: &str,
+    novel_id: &str,
+    entries: &[CharacterDictionaryEntry],
+) -> Result<(), String> {
     let normalized = normalize_entries(entries.to_vec());
 
     if normalized.is_empty() {
         sqlx::query("DELETE FROM novel_character_dictionary WHERE site = ? AND novel_id = ?")
             .bind(site)
             .bind(novel_id)
-            .execute(pool)
+            .execute(&mut *connection)
             .await
             .map_err(|e| e.to_string())?;
         return Ok(());
@@ -68,7 +103,7 @@ pub async fn save_novel_character_dictionary(
     .bind(site)
     .bind(novel_id)
     .bind(entries_json)
-    .execute(pool)
+    .execute(connection)
     .await
     .map_err(|e| e.to_string())?;
 

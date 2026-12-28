@@ -23,6 +23,11 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
+    pub(crate) fn has_explicit_chapter(&self, url: &str) -> bool {
+        self.chapter.is_some()
+            || (self.site == "kakuyomu" && kakuyomu::episode_id(url, &self.novel_id).is_some())
+    }
+
     pub fn from_url(url: &str) -> Option<Self> {
         if let Some(parsed) = syosetu::SyosetuParser::parse_url_static(url) {
             return Some(parsed);
@@ -128,10 +133,29 @@ fn normalize_eplist_datetime(value: &str) -> Option<String> {
     is_minute_datetime.then_some(collapsed)
 }
 
+fn is_novel_origin(url: &reqwest::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some("ncode.syosetu.com" | "novel18.syosetu.com" | "syosetu.org" | "kakuyomu.jp")
+        )
+}
+
+pub(crate) fn novel_url(url: &str) -> Result<reqwest::Url, String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(is_novel_origin)
+        .ok_or_else(|| "지원하지 않는 소설 주소입니다.".into())
+}
+
 pub async fn fetch_html(url: &str) -> Result<String, String> {
+    let url = novel_url(url)?;
     let mut headers = reqwest::header::HeaderMap::new();
     
-    if url.contains("novel18.syosetu.com") {
+    if url.host_str() == Some("novel18.syosetu.com") {
         headers.insert(
             reqwest::header::COOKIE,
             reqwest::header::HeaderValue::from_static("over18=yes"),
@@ -139,6 +163,14 @@ pub async fn fetch_html(url: &str) -> Result<String, String> {
     }
     
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 || !is_novel_origin(attempt.url()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .timeout(std::time::Duration::from_secs(30))
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
         .default_headers(headers)
         .build()

@@ -44,6 +44,13 @@ pub async fn mark_episode_viewed(
     site: String,
     novel_id: String,
     chapter_number: u32,
+    episode_id: Option<String>,
 ) -> Result<WatchlistViewedUpdate, String> {
-    crate::services::watchlist::mark_episode_viewed(&site, &novel_id, chapter_number).await
+    crate::services::watchlist::mark_episode_viewed(
+        &site,
+        &novel_id,
+        chapter_number,
+        episode_id.as_deref(),
+    )
+    .await
 }

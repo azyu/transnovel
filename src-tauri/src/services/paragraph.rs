@@ -51,36 +51,36 @@ pub fn decode_paragraph_id(id: &str, has_subtitle: bool) -> Option<usize> {
     }
 }
 
+static PARAGRAPH_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    // An opening tag without a recognized ID is still a boundary, never paragraph text.
+    regex::Regex::new(
+        r#"<p(?:\s+id\s*=\s*(?:"(title|subtitle|p-[0-9]+)"|'(title|subtitle|p-[0-9]+)')\s*|\s+[^<>]*|/)?>"#,
+    )
+    .unwrap()
+});
+
 pub fn extract_completed_paragraphs(text: &str) -> Vec<TranslationChunk> {
-    let open_re = regex::Regex::new(r#"<p id="(title|subtitle|p-\d+)">"#).unwrap();
+    let text = text.split_inclusive("</main>").next().unwrap_or_default();
     let mut chunks = Vec::new();
-
-    let matches: Vec<_> = open_re.find_iter(text).collect();
-    for (i, m) in matches.iter().enumerate() {
-        let cap = open_re.captures(&text[m.start()..]).unwrap();
-        let id = cap.get(1).unwrap().as_str();
-        let content_start = m.end();
-        let remaining = &text[content_start..];
-
-        if let Some(next_match) = matches.get(i + 1) {
-            // Next <p tag exists → this paragraph is complete
-            let span = next_match.start() - content_start;
-            let content_end =
-                content_start + find_paragraph_end(&remaining[..span]).unwrap_or(span);
-            let content = text[content_start..content_end].trim().to_string();
-            chunks.push(TranslationChunk {
-                paragraph_id: id.to_string(),
-                text: content,
-                is_complete: true,
-            });
-        } else if let Some(end) = find_paragraph_end(remaining) {
-            // Last paragraph — only complete once terminated; otherwise still streaming
-            chunks.push(TranslationChunk {
-                paragraph_id: id.to_string(),
-                text: remaining[..end].trim().to_string(),
-                is_complete: true,
-            });
-        }
+    let mut tags = PARAGRAPH_TAG.captures_iter(text).peekable();
+    while let Some(tag) = tags.next() {
+        let Some(id) = tag.get(1).or_else(|| tag.get(2)) else {
+            continue;
+        };
+        let start = tag.get(0).unwrap().end();
+        let next = tags.peek().map(|next| next.get(0).unwrap().start());
+        let content = &text[start..next.unwrap_or(text.len())];
+        // The next paragraph implicitly closes this one. End of transport never does.
+        let content = match find_paragraph_end(content) {
+            Some(end) => &content[..end],
+            None if next.is_some() => content,
+            None => break,
+        };
+        chunks.push(TranslationChunk {
+            paragraph_id: id.as_str().to_string(),
+            text: content.trim().to_string(),
+            is_complete: true,
+        });
     }
 
     chunks
@@ -130,9 +130,6 @@ pub fn parse_translated_paragraphs_by_indices(
     original_indices: &[usize],
     has_subtitle: bool,
 ) -> Result<Vec<String>, String> {
-    // Match opening tag and capture content until closing </p> or start of next <p (for malformed HTML)
-    let open_re = regex::Regex::new(r#"<p id="(title|subtitle|p-\d+)">"#).unwrap();
-
     let mut results: Vec<String> = vec![String::new(); original_indices.len()];
     let mut found_count = 0;
     // First non-empty occurrence wins, matching streaming emission and cache
@@ -141,39 +138,24 @@ pub fn parse_translated_paragraphs_by_indices(
     // downstream rather than failing the whole chunk.
     let mut matched = vec![false; original_indices.len()];
 
-    let matches: Vec<_> = open_re.find_iter(text).collect();
-    for (i, m) in matches.iter().enumerate() {
-        let cap = open_re.captures(&text[m.start()..]).unwrap();
-        let id = cap.get(1).unwrap().as_str();
-        let content_start = m.end();
-
-        // Find content end: either </p>, next <p, or </main>
-        let remaining = &text[content_start..];
-        let content_end = content_start
-            + match matches.get(i + 1) {
-                Some(next_match) => {
-                    let span = next_match.start() - content_start;
-                    find_paragraph_end(&remaining[..span]).unwrap_or(span)
-                }
-                None => find_paragraph_end(remaining).unwrap_or(remaining.len()),
-            };
-
-        let content = text[content_start..content_end].trim().to_string();
-
-        if let Some(decoded_index) = decode_paragraph_id(id, has_subtitle) {
+    for chunk in extract_completed_paragraphs(text) {
+        if let Some(decoded_index) = decode_paragraph_id(&chunk.paragraph_id, has_subtitle) {
             if let Some(pos) = original_indices.iter().position(|&x| x == decoded_index) {
                 if !matched[pos] {
                     matched[pos] = true;
                     found_count += 1;
                 }
-                if results[pos].is_empty() && !content.is_empty() {
-                    results[pos] = content;
+                if results[pos].is_empty() && !chunk.text.is_empty() {
+                    results[pos] = chunk.text;
                 }
             }
         }
     }
 
     if found_count == 0 {
+        if PARAGRAPH_TAG.is_match(text) {
+            return Err("응답에서 유효한 번역 태그를 찾을 수 없습니다.".to_string());
+        }
         let preview: String = text.chars().take(200).collect();
         return Err(format!(
             "응답에서 유효한 번역 태그를 찾을 수 없습니다. 응답 미리보기: {}...",
@@ -479,6 +461,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_off_last_paragraph_is_left_untranslated() {
+        // The provider stopped at its output limit in the middle of the last paragraph.
+        let text = r#"<p id="title">제목</p>
+<p id="p-1">첫 문단</p>
+<p id="p-2">끝나지 않은 문"#;
+        let indices = [0, 1, 2];
+
+        let parsed = parse_translated_paragraphs_by_indices(text, &indices, false).unwrap();
+        assert_eq!(parsed, ["제목", "첫 문단", ""]);
+    }
+
+    #[test]
+    fn a_terminated_last_paragraph_is_kept() {
+        let indices = [0, 1];
+        for text in [
+            // Closed by its own tag, by `</main>` alone, and with nothing after `</p>`.
+            "<p id=\"title\">제목</p>\n<p id=\"p-1\">마지막 문단</p>\n</main>",
+            "<p id=\"title\">제목</p>\n<p id=\"p-1\">마지막 문단</main>",
+            "<p id=\"title\">제목<p id=\"p-1\">마지막 문단</p>",
+        ] {
+            let parsed = parse_translated_paragraphs_by_indices(text, &indices, false).unwrap();
+            assert_eq!(parsed, ["제목", "마지막 문단"], "{text}");
+        }
+    }
+
+    #[test]
     fn test_parse_malformed_html_missing_closing_p_before_next() {
         // given: AI model forgot to close a <p> tag before starting the next one
         let text = r#"<p id="title">제목</p>
@@ -583,6 +591,52 @@ mod tests {
 
         let accepted = accept_streamed_chunk(chunk, &[2], true, &mut emitted).unwrap();
         assert_eq!(accepted.paragraph_id, "p-1");
+    }
+
+    #[test]
+    fn mixed_quotes_and_missing_ids_do_not_fill_empty_paragraphs() {
+        for next in ["<p id='p-2'>", "<p>", "<p/>", "<p />", "<p id='unknown'>"] {
+            let text =
+                format!(r#"<p id="title">제목</p><p id="p-1">{next}둘</p><p id="p-2">둘</p>"#);
+            let mut emitted = HashSet::new();
+            let chunks: Vec<_> = extract_completed_paragraphs(&text)
+                .into_iter()
+                .filter_map(|chunk| accept_streamed_chunk(chunk, &[0, 1, 2], false, &mut emitted))
+                .map(|chunk| chunk.text)
+                .collect();
+            assert_eq!(chunks, ["제목", "둘"]);
+            assert_eq!(
+                parse_translated_paragraphs_by_indices(&text, &[0, 1, 2], false).unwrap(),
+                ["제목", "", "둘"]
+            );
+        }
+    }
+
+    #[test]
+    fn main_terminator_excludes_trailing_unrequested_output() {
+        let text = r#"<p id="title">T</main><p id="p-1">extra</p>"#;
+        assert_eq!(extract_completed_paragraphs(text).len(), 1);
+        assert_eq!(
+            parse_translated_paragraphs_by_indices(text, &[0, 1], false).unwrap(),
+            ["T", ""]
+        );
+    }
+
+    #[test]
+    fn final_parse_preserves_closed_paragraphs_and_rejects_an_incomplete_tail() {
+        let response = r#"<p id="title">제목<p id="p-1">완료</p><p id="p-3">미완성</ma"#;
+        let parsed = parse_translated_paragraphs_by_indices(response, &[0, 1, 3], false).unwrap();
+        assert_eq!(parsed, ["제목", "완료", ""]);
+        assert_eq!(extract_completed_paragraphs(response).len(), 2);
+
+        let retry = r#"<p id="p-3">미완성"#;
+        let error = parse_translated_paragraphs_by_indices(retry, &[3], false).unwrap_err();
+        assert!(!error.contains("미완성"));
+        for end in ["</p>", "</main>"] {
+            let completed = format!("{retry}{end}");
+            let parsed = parse_translated_paragraphs_by_indices(&completed, &[3], false).unwrap();
+            assert_eq!(parsed, ["미완성"]);
+        }
     }
 
     #[test]

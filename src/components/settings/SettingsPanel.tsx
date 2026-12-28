@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { LLMSettings } from './LLMSettings';
 import { TranslationSettings } from './TranslationSettings';
 import { ViewSettings } from './ViewSettings';
@@ -7,14 +7,35 @@ import { ApiLogsSettings } from './ApiLogsSettings';
 import { AboutSettings } from './AboutSettings';
 import { useSettingsMessages } from './useSettingsMessages';
 import { useUIStore } from '../../stores/uiStore';
+import type { SettingsTab } from '../../types';
+import { useTranslationStore } from '../../stores/translationStore';
+import { isWeb } from '../../platform/runtime';
+import { getMessages } from '../../i18n';
+import { Button } from '../common/Button';
 
-type SettingsTab = 'llm' | 'translation' | 'view' | 'advanced' | 'api-logs' | 'about';
+export const SettingsPanel: React.FC = () => isWeb ? <BrowserSettings /> : <DesktopSettings />;
 
-export const SettingsPanel: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('llm');
+function BrowserSettings() {
+  const language = useUIStore(state => state.language);
+  const translating = useTranslationStore(state => state.isTranslating);
+  const labels = getMessages(language).common.web;
+  return (
+    <div className="max-w-7xl mx-auto p-4 sm:p-6 space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-sm">{labels.device}</p>
+        <Button variant="secondary" disabled={translating} onClick={() => window.location.reload()}>
+          {labels.disconnect}
+        </Button>
+      </div>
+      <ViewSettings />
+    </div>
+  );
+}
+
+const DesktopSettings: React.FC = () => {
+  const { theme, settingsTab: activeTab, setSettingsTab: setActiveTab } = useUIStore();
   const tabRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement>>>({});
   const previousTabRef = useRef(activeTab);
-  const { theme } = useUIStore();
   const settingsMessages = useSettingsMessages();
 
   const tabs: { id: SettingsTab; label: string }[] = [

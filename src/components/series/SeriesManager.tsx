@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ask } from '@tauri-apps/plugin-dialog';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useConfirmation } from '../../hooks/useConfirmation';
 import { useUIStore } from '../../stores/uiStore';
 import { useSeriesStore } from '../../stores/seriesStore';
 import { useTranslationStore } from '../../stores/translationStore';
@@ -10,6 +10,11 @@ import { Input } from '../common/Input';
 import type { WatchlistEpisode, WatchlistItem, WatchlistMoveDirection } from '../../types';
 import { getMessages } from '../../i18n';
 import { formatWatchlistSiteLabel, getWatchlistItemKey } from '../../utils/watchlist';
+
+const showEpisodeLoadError = (error: unknown) => {
+  const { language, showError } = useUIStore.getState();
+  showError(getMessages(language).series.loadErrorPrefix, error instanceof Error ? error.message : String(error));
+};
 
 const formatCheckedAt = (value: string | null, notCheckedYet: string): string => {
   if (!value) {
@@ -84,6 +89,7 @@ const EpisodeDates: React.FC<{
 };
 
 export const SeriesManager: React.FC = () => {
+  const { ask, confirmation } = useConfirmation();
   const theme = useUIStore((s) => s.theme);
   const language = useUIStore((s) => s.language);
   const showError = useUIStore((s) => s.showError);
@@ -128,23 +134,34 @@ export const SeriesManager: React.FC = () => {
     [selectedWatchlistNovelId, watchlistItems],
   );
 
+  const loadFirstItem = useCallback((item: WatchlistItem) => {
+    const targetKey = getWatchlistItemKey(item);
+    const requestId = selectionRequestIdRef.current;
+    const shouldApply = () => {
+      const state = useSeriesStore.getState();
+      return isMountedRef.current &&
+        requestId === selectionRequestIdRef.current &&
+        state.selectedWatchlistNovelId === null &&
+        state.watchlistItems[0] !== undefined &&
+        getWatchlistItemKey(state.watchlistItems[0]) === targetKey;
+    };
+    void loadWatchlistEpisodes(item.site, item.novelId, { implicit: true, shouldApply }).catch((error) => {
+      if (shouldApply()) {
+        showEpisodeLoadError(error);
+      }
+    });
+  }, [loadWatchlistEpisodes]);
+
   useEffect(() => {
-    if (!selectedWatchlistNovelId && watchlistItems.length > 0 && removingWatchlistKey === null) {
-      const targetItem = watchlistItems[0];
-      const targetKey = getWatchlistItemKey(targetItem);
-      const requestId = selectionRequestIdRef.current + 1;
-      selectionRequestIdRef.current = requestId;
-      selectionTargetKeyRef.current = targetKey;
-      void loadWatchlistEpisodes(targetItem.site, targetItem.novelId, {
-        shouldApply: () =>
-          isMountedRef.current &&
-          requestId === selectionRequestIdRef.current &&
-          useSeriesStore
-            .getState()
-            .watchlistItems.some((watchlistItem) => getWatchlistItemKey(watchlistItem) === targetKey),
-      });
+    if (
+      !selectedWatchlistNovelId &&
+      watchlistItems.length > 0 &&
+      removingWatchlistKey === null &&
+      selectionTargetKeyRef.current === null
+    ) {
+      loadFirstItem(watchlistItems[0]);
     }
-  }, [loadWatchlistEpisodes, removingWatchlistKey, selectedWatchlistNovelId, watchlistItems]);
+  }, [loadFirstItem, removingWatchlistKey, selectedWatchlistNovelId, watchlistItems]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -153,6 +170,24 @@ export const SeriesManager: React.FC = () => {
       selectionRequestIdRef.current += 1;
     };
   }, []);
+
+  const loadSelectionForMutation = async (item: WatchlistItem) => {
+    const targetKey = getWatchlistItemKey(item);
+    const requestId = ++selectionRequestIdRef.current;
+    selectionTargetKeyRef.current = targetKey;
+    try {
+      await loadWatchlistEpisodes(item.site, item.novelId, {
+        shouldApply: () =>
+          isMountedRef.current &&
+          requestId === selectionRequestIdRef.current &&
+          useSeriesStore
+            .getState()
+            .watchlistItems.some((entry) => getWatchlistItemKey(entry) === targetKey),
+      });
+    } finally {
+      if (requestId === selectionRequestIdRef.current) selectionTargetKeyRef.current = null;
+    }
+  };
 
   const handleRegister = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -164,23 +199,10 @@ export const SeriesManager: React.FC = () => {
     setRegistering(true);
     setRegisterError(null);
     try {
-      const item = await addWatchlistItem(registerUrl.trim());
-      if (!isMountedRef.current) {
-        return;
+      await addWatchlistItem(registerUrl.trim());
+      if (isMountedRef.current) {
+        setRegisterUrl('');
       }
-      const itemKey = getWatchlistItemKey(item);
-      const requestId = selectionRequestIdRef.current + 1;
-      selectionRequestIdRef.current = requestId;
-      selectionTargetKeyRef.current = itemKey;
-      await loadWatchlistEpisodes(item.site, item.novelId, {
-        shouldApply: () =>
-          isMountedRef.current &&
-          requestId === selectionRequestIdRef.current &&
-          useSeriesStore
-            .getState()
-            .watchlistItems.some((watchlistItem) => getWatchlistItemKey(watchlistItem) === itemKey),
-      });
-      setRegisterUrl('');
     } catch (error) {
       if (!isMountedRef.current) {
         return;
@@ -197,21 +219,8 @@ export const SeriesManager: React.FC = () => {
         currentState.watchlistItems[0] ??
         null;
       if (recoveryItem) {
-        const recoveryKey = getWatchlistItemKey(recoveryItem);
-        const recoveryRequestId = selectionRequestIdRef.current + 1;
-        selectionRequestIdRef.current = recoveryRequestId;
-        selectionTargetKeyRef.current = recoveryKey;
         try {
-          await loadWatchlistEpisodes(recoveryItem.site, recoveryItem.novelId, {
-            shouldApply: () =>
-              isMountedRef.current &&
-              recoveryRequestId === selectionRequestIdRef.current &&
-              useSeriesStore
-                .getState()
-                .watchlistItems.some(
-                  (watchlistItem) => getWatchlistItemKey(watchlistItem) === recoveryKey,
-                ),
-          });
+          await loadSelectionForMutation(recoveryItem);
         } catch {
           // Preserve the registration error when recovery loading also fails.
         }
@@ -261,6 +270,7 @@ export const SeriesManager: React.FC = () => {
       await removeWatchlistItem(item.site, item.novelId);
       if (wasSelected || wasImplicitlySelected || hasPendingSelection) {
         selectionRequestIdRef.current += 1;
+        selectionTargetKeyRef.current = null;
       }
       if (useSeriesStore.getState().watchlistItems.length === 0) {
         setIsEditing(false);
@@ -283,18 +293,7 @@ export const SeriesManager: React.FC = () => {
       // before the move, so reordering does not switch the selection. A load discarded on
       // unmount leaves the selection implicit, and the next mount loads it again.
       if (selectedWatchlistNovelId === null && selectedItem) {
-        const targetKey = getWatchlistItemKey(selectedItem);
-        const requestId = selectionRequestIdRef.current + 1;
-        selectionRequestIdRef.current = requestId;
-        selectionTargetKeyRef.current = targetKey;
-        await loadWatchlistEpisodes(selectedItem.site, selectedItem.novelId, {
-          shouldApply: () =>
-            isMountedRef.current &&
-            requestId === selectionRequestIdRef.current &&
-            useSeriesStore
-              .getState()
-              .watchlistItems.some((watchlistItem) => getWatchlistItemKey(watchlistItem) === targetKey),
-        });
+        await loadSelectionForMutation(selectedItem);
       }
       await moveWatchlistItem(item.site, item.novelId, direction);
     } catch (error) {
@@ -314,35 +313,8 @@ export const SeriesManager: React.FC = () => {
     }
 
     await refreshWatchlist({
-      shouldApply: () =>
-        isMountedRef.current && !useTranslationStore.getState().isTranslating,
+      shouldApply: () => !useTranslationStore.getState().isTranslating,
     });
-    if (!isMountedRef.current || useTranslationStore.getState().isTranslating) {
-      return;
-    }
-
-    const nextState = useSeriesStore.getState();
-    const nextItem =
-      nextState.watchlistItems.find(
-        (item) => getWatchlistItemKey(item) === nextState.selectedWatchlistNovelId,
-      ) ??
-      nextState.watchlistItems[0] ??
-      null;
-
-    if (nextItem) {
-      const targetNovelKey = getWatchlistItemKey(nextItem);
-      const requestId = selectionRequestIdRef.current + 1;
-      selectionRequestIdRef.current = requestId;
-      selectionTargetKeyRef.current = targetNovelKey;
-      await loadWatchlistEpisodes(nextItem.site, nextItem.novelId, {
-        shouldApply: () =>
-          !useTranslationStore.getState().isTranslating &&
-          requestId === selectionRequestIdRef.current &&
-          useSeriesStore
-            .getState()
-            .watchlistItems.some((watchlistItem) => getWatchlistItemKey(watchlistItem) === targetNovelKey),
-      });
-    }
   };
 
   const handleSelectItem = async (item: WatchlistItem) => {
@@ -362,15 +334,27 @@ export const SeriesManager: React.FC = () => {
     selectionRequestIdRef.current = requestId;
     selectionTargetKeyRef.current = targetNovelKey;
 
-    await loadWatchlistEpisodes(item.site, item.novelId, {
-      shouldApply: () =>
-        isMountedRef.current &&
-        !useTranslationStore.getState().isTranslating &&
-        requestId === selectionRequestIdRef.current &&
-        useSeriesStore
-          .getState()
-          .watchlistItems.some((watchlistItem) => getWatchlistItemKey(watchlistItem) === targetNovelKey),
-    });
+    const shouldApply = () =>
+      isMountedRef.current &&
+      !useTranslationStore.getState().isTranslating &&
+      requestId === selectionRequestIdRef.current &&
+      useSeriesStore
+        .getState()
+        .watchlistItems.some((watchlistItem) => getWatchlistItemKey(watchlistItem) === targetNovelKey);
+    try {
+      await loadWatchlistEpisodes(item.site, item.novelId, { shouldApply });
+    } catch (error) {
+      if (shouldApply()) {
+        showEpisodeLoadError(error);
+        const { selectedWatchlistNovelId, watchlistItems } = useSeriesStore.getState();
+        const first = watchlistItems[0];
+        if (!selectedWatchlistNovelId && first && getWatchlistItemKey(first) !== targetNovelKey) {
+          loadFirstItem(first);
+        }
+      }
+    } finally {
+      if (requestId === selectionRequestIdRef.current) selectionTargetKeyRef.current = null;
+    }
   };
 
   const handleOpenEpisode = async (episode: WatchlistEpisode) => {
@@ -389,6 +373,7 @@ export const SeriesManager: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto p-6 space-y-6 pb-20">
+      {confirmation}
       <div
         className={`rounded-2xl border p-6 shadow-lg ${
           isDark ? 'border-slate-700 bg-slate-800' : 'border-slate-200 bg-white'
@@ -657,7 +642,7 @@ export const SeriesManager: React.FC = () => {
                 <div className="space-y-2">
                   {watchlistEpisodes.map((episode) => (
                     <button
-                      key={episode.chapterNumber}
+                      key={episode.episodeId ?? episode.chapterNumber}
                       type="button"
                       onClick={() => void handleOpenEpisode(episode)}
                       disabled={isMutating}

@@ -54,12 +54,13 @@ const ParagraphRow = memo<ParagraphRowProps>(({ paragraphId, config, styles, isS
                   textIndent: styles.original.textIndent,
                   color: config.textColor,
                 }}
-                dangerouslySetInnerHTML={{ __html: paragraph.original }} 
-              />
+              >
+                {paragraph.original}
+              </div>
             </div>
           )}
           <div className="relative min-h-[1.5em]">
-            {paragraph.translated ? (
+            {paragraph.translated?.trim() ? (
               <div 
                 className="leading-relaxed break-words whitespace-pre-wrap font-kr animate-fade-in"
                 style={{
@@ -102,13 +103,14 @@ const ParagraphRow = memo<ParagraphRowProps>(({ paragraphId, config, styles, isS
                   textIndent: styles.original.textIndent,
                   color: config.textColor,
                 }}
-                dangerouslySetInnerHTML={{ __html: paragraph.original }} 
-              />
+              >
+                {paragraph.original}
+              </div>
             </div>
           )}
 
           <div className={`relative min-h-[1.5em] ${!config.showOriginal ? 'md:col-span-2' : ''}`}>
-            {paragraph.translated ? (
+            {paragraph.translated?.trim() ? (
               <div 
                 className="leading-relaxed break-words whitespace-pre-wrap font-kr animate-fade-in"
                 style={{

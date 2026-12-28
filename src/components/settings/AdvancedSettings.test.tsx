@@ -8,6 +8,8 @@ import { getMessages, messages } from '../../i18n';
 import { useUIStore } from '../../stores/uiStore';
 import { useDebugStore } from '../../stores/debugStore';
 import { useCacheDeletionStore } from '../../stores/cacheDeletionStore';
+import { reloadApp } from '../../utils/reloadApp';
+import { endResetAll, resumeAfterResetAll } from '../../utils/resetAllGate';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -16,6 +18,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   ask: vi.fn(),
   message: vi.fn(async () => {}),
+}));
+
+vi.mock('../../utils/reloadApp', () => ({
+  reloadApp: vi.fn(),
 }));
 
 describe('AdvancedSettings', () => {
@@ -168,7 +174,8 @@ describe('AdvancedSettings', () => {
       invokeMock.mock.calls.filter(([command]) => command === 'clear_cache_by_novel');
 
     const mutatingCalls = () =>
-      invokeMock.mock.calls.filter(([command]) => command !== 'get_cache_stats_detailed');
+      invokeMock.mock.calls.filter(([command]) =>
+        command !== 'get_cache_stats_detailed' && command !== 'web_server_status');
 
     const advanced = () => messages.settings.advanced;
     const targetLabel = 'Target Work | ncode.syosetu.com | n1111';
@@ -586,5 +593,253 @@ describe('AdvancedSettings', () => {
     expect(advanced.clearNovelCacheFailed(target, count, 'db locked')).toBe(
       `${target} (${count} translation cache ${noun} before the request)\n\nFailed to delete cache: db locked`,
     );
+  });
+
+  describe('reset all', () => {
+    const askMock = vi.mocked(ask);
+    const messageMock = vi.mocked(message);
+    const historyKey = 'url_history_chapter';
+    let resetImpl: () => Promise<unknown>;
+
+    beforeEach(() => {
+      resetImpl = async () => 'completed';
+      invokeMock.mockImplementation(async (command: string) => {
+        if (command === 'get_cache_stats_detailed') {
+          return { total_count: 1, total_hits: 0, by_novel: [] };
+        }
+        if (command === 'reset_all') {
+          return resetImpl();
+        }
+        return undefined;
+      });
+      localStorage.setItem(historyKey, JSON.stringify([{ url: 'https://example.com/' }]));
+      localStorage.setItem('url_history', '[]');
+      localStorage.setItem('other-data', 'keep');
+    });
+
+    afterEach(() => {
+      localStorage.clear();
+      endResetAll();
+      resumeAfterResetAll();
+    });
+
+    const advanced = () => messages.settings.advanced;
+
+    const flush = async () => {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    const clickReset = async () => {
+      await act(async () => {
+        root.render(<AdvancedSettings />);
+      });
+      await flush();
+      const resetLabel = advanced().dangerZone.resetAction;
+      const button = Array.from(container.querySelectorAll('button')).find(
+        (candidate) => candidate.textContent?.trim().endsWith(resetLabel),
+      );
+      expect(button).toBeDefined();
+      await act(async () => {
+        button!.click();
+      });
+      await flush();
+    };
+
+    const resetCalls = () => invokeMock.mock.calls.filter(([command]) => command === 'reset_all');
+
+    const reloadCalls = () => vi.mocked(reloadApp).mock.calls;
+
+    it.each([
+      ['first', [false]],
+      ['final', [true, false]],
+    ] as const)('does not reset when the %s confirmation is cancelled', async (_step, answers) => {
+      for (const answer of answers) {
+        askMock.mockResolvedValueOnce(answer);
+      }
+
+      await clickReset();
+
+      expect(askMock).toHaveBeenCalledTimes(answers.length);
+      expect(resetCalls()).toHaveLength(0);
+      expect(localStorage.getItem(historyKey)).not.toBeNull();
+      expect(messageMock).not.toHaveBeenCalled();
+      expect(reloadCalls()).toHaveLength(0);
+    });
+
+    it('resets once, clears local history and reloads the app', async () => {
+      askMock.mockResolvedValue(true);
+
+      await clickReset();
+
+      expect(askMock.mock.calls[0][0]).toBe(advanced().confirmResetAll);
+      expect(askMock.mock.calls[1][0]).toBe(advanced().confirmResetAllFinal);
+      expect(resetCalls()).toHaveLength(1);
+      expect(localStorage.getItem(historyKey)).toBeNull();
+      expect(localStorage.getItem('url_history')).toBeNull();
+      expect(localStorage.getItem('other-data')).toBe('keep');
+      expect(messageMock).toHaveBeenCalledWith(advanced().resetAllSuccess, {
+        title: advanced().resetAllSuccessTitle,
+      });
+      expect(reloadCalls()).toHaveLength(1);
+    });
+
+    it('reports a failed reset and keeps local history without reloading', async () => {
+      askMock.mockResolvedValue(true);
+      resetImpl = async () => {
+        throw 'credential store locked';
+      };
+
+      await clickReset();
+
+      expect(resetCalls()).toHaveLength(1);
+      expect(localStorage.getItem(historyKey)).not.toBeNull();
+      expect(messageMock).toHaveBeenCalledWith(
+        advanced().resetAllFailed('credential store locked'),
+        { title: advanced().resetAllFailedTitle, kind: 'error' },
+      );
+      expect(reloadCalls()).toHaveLength(0);
+    });
+
+    const renderAdvanced = async () => {
+      await act(async () => {
+        root.render(<AdvancedSettings />);
+      });
+      await flush();
+    };
+
+    const resetButton = () => {
+      const resetLabel = advanced().dangerZone.resetAction;
+      const button = Array.from(container.querySelectorAll('button')).find(
+        (candidate) => candidate.textContent?.trim().endsWith(resetLabel),
+      );
+      expect(button).toBeDefined();
+      return button!;
+    };
+
+    it.each([
+      { isClearingAll: true },
+      { clearingNovelKey: 'syosetu:n1111' },
+    ])('does not start a reset during a cache deletion (%o)', async (lock) => {
+      useCacheDeletionStore.setState(lock);
+      await renderAdvanced();
+      expect(resetButton().disabled).toBe(true);
+      await act(async () => resetButton().click());
+      expect(askMock).not.toHaveBeenCalled();
+    });
+
+    it('opens one confirmation for a double click and across a remount', async () => {
+      let answer!: (value: boolean) => void;
+      askMock.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      await renderAdvanced();
+
+      await act(async () => {
+        resetButton().click();
+        resetButton().click();
+      });
+      expect(askMock).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      await renderAdvanced();
+      expect(resetButton().disabled).toBe(true);
+      const clearButton = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim().endsWith(advanced().cache.clearAction),
+      );
+      expect(clearButton?.disabled).toBe(true);
+      await act(async () => {
+        resetButton().click();
+      });
+      expect(askMock).toHaveBeenCalledTimes(1);
+
+      answer(false);
+      await flush();
+      expect(clearButton?.disabled).toBe(false);
+      askMock.mockResolvedValue(false);
+      await act(async () => {
+        resetButton().click();
+      });
+      await flush();
+      expect(askMock).toHaveBeenCalledTimes(2);
+      expect(resetCalls()).toHaveLength(0);
+    });
+
+    it('reports success when local history cannot be cleared after the reset', async () => {
+      askMock.mockResolvedValue(true);
+      const remove = Storage.prototype.removeItem;
+      const clearSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, key) {
+        if (key === historyKey) throw new Error('storage denied');
+        remove.call(this, key);
+      });
+
+      await clickReset();
+      clearSpy.mockRestore();
+      expect(localStorage.getItem(historyKey)).not.toBeNull();
+      expect(localStorage.getItem('url_history')).toBeNull();
+
+      expect(resetCalls()).toHaveLength(1);
+      expect(messageMock).toHaveBeenCalledTimes(1);
+      expect(messageMock.mock.calls[0][0]).toBe(advanced().resetAllSuccessHistoryKept);
+      expect(reloadCalls()).toHaveLength(1);
+    });
+
+    it('reloads after a committed reset even when the success dialog fails', async () => {
+      askMock.mockResolvedValue(true);
+      messageMock.mockRejectedValueOnce(new Error('dialog closed'));
+
+      await clickReset();
+
+      expect(resetCalls()).toHaveLength(1);
+      expect(messageMock).toHaveBeenCalledTimes(1);
+      expect(messageMock.mock.calls[0][0]).toBe(advanced().resetAllSuccess);
+      expect(reloadCalls()).toHaveLength(1);
+    });
+
+    it.each([
+      ['ko', '계속 적용'],
+      ['en', 'stay in effect'],
+    ] as const)('tells in %s that config.yaml settings stay in effect', (language, text) => {
+      const advancedMessages = getMessages(language).settings.advanced;
+      for (const message of [advancedMessages.confirmResetAll, advancedMessages.dangerZone.resetAllDescription]) {
+        expect(message).toContain('config.yaml');
+        expect(message).toContain(text);
+      }
+    });
+
+    // One entry per data group the reset deletes, plus config.yaml, which it keeps.
+    it.each([
+      [
+        'ko',
+        ['작품', '번역 캐시', '고유명사 사전', '관심작품', 'API 로그', 'API 키', 'ChatGPT 로그인', 'URL', 'config.yaml'],
+      ],
+      [
+        'en',
+        ['Novels', 'Translation cache', 'proper noun dictionaries', 'Watchlist', 'API logs', 'API keys', 'ChatGPT sign-in', 'URL', 'config.yaml'],
+      ],
+    ] as const)('names every reset data group in the %s confirmation', (language, groups) => {
+      const confirmation = getMessages(language).settings.advanced.confirmResetAll;
+      for (const group of groups) {
+        expect(confirmation).toContain(group);
+      }
+    });
+
+    it.each([
+      ['ko', '삭제되지 않았습니다'],
+      ['en', 'was not deleted'],
+    ] as const)('tells in %s that a failed reset kept the data', (language, keptText) => {
+      const failure = getMessages(language).settings.advanced.resetAllFailed('db locked');
+      expect(failure).toContain('db locked');
+      expect(failure).toContain(keptText);
+      expect(failure).toContain('ChatGPT');
+    });
   });
 });

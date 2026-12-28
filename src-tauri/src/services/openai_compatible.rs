@@ -4,7 +4,6 @@ use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter};
 
 use super::api_logger;
 use super::paragraph::{
@@ -12,6 +11,7 @@ use super::paragraph::{
     parse_translated_paragraphs_by_indices,
 };
 use super::sse::{parse_sse_data_line, SseLineBuffer};
+use super::translation_control::TranslationEvents;
 use super::translator::{StreamingCacheWriter, TokenUsage};
 use crate::models::api_log::ApiLogEntry;
 
@@ -49,146 +49,6 @@ struct OpenRouterRequest {
     max_tokens: Option<u32>,
     temperature: Option<f32>,
     stream: Option<bool>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        build_chat_completions_url, provider_brand_name, should_send_openrouter_headers,
-        OpenAICompatibleClient, OpenAiCompatibleStreamParser, ProviderVariant,
-    };
-
-    #[test]
-    fn builds_chat_completions_url_from_root_or_v1_base() {
-        assert_eq!(
-            build_chat_completions_url("https://example.com"),
-            "https://example.com/v1/chat/completions"
-        );
-        assert_eq!(
-            build_chat_completions_url("https://example.com/"),
-            "https://example.com/v1/chat/completions"
-        );
-        assert_eq!(
-            build_chat_completions_url("https://example.com/v1"),
-            "https://example.com/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn only_openrouter_uses_openrouter_headers() {
-        assert!(should_send_openrouter_headers(ProviderVariant::OpenRouter));
-        assert!(!should_send_openrouter_headers(ProviderVariant::OpenAICompatible));
-    }
-
-    #[test]
-    fn reports_brand_name_from_variant() {
-        assert_eq!(provider_brand_name(ProviderVariant::OpenRouter), "OpenRouter");
-        assert_eq!(
-            provider_brand_name(ProviderVariant::OpenAICompatible),
-            "OpenAI-Compatible"
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_custom_base_url_returns_configuration_error() {
-        let client = OpenAICompatibleClient::new_with_base_url(
-            "test-key".to_string(),
-            Some("test-model".to_string()),
-            Some("not a URL".to_string()),
-            "Custom".to_string(),
-            "custom".to_string(),
-        );
-
-        let error = client
-            .generate_text("test prompt")
-            .await
-            .expect_err("invalid URL should fail while building request");
-
-        assert!(error.starts_with("API 요청 구성 실패:"));
-    }
-
-    #[test]
-    fn decodes_multibyte_utf8_and_crlf_split_across_chunks() {
-        let payload = concat!(
-            ": keepalive\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"<p id=\\\"title\\\">한국어\"}}]}\r\n\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\" 제목 😀</p>\"}}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":25}}\r\n\r\n",
-            "data: [DONE]\r\n",
-        )
-        .as_bytes();
-
-        let han_pos = payload
-            .windows(3)
-            .position(|w| w == "한".as_bytes())
-            .expect("korean bytes present");
-        let crlf_pos = payload
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("double crlf present");
-
-        let chunks = [
-            &payload[..han_pos + 1],
-            &payload[han_pos + 1..han_pos + 2],
-            &payload[han_pos + 2..crlf_pos + 1],
-            &payload[crlf_pos + 1..crlf_pos + 3],
-            &payload[crlf_pos + 3..],
-        ];
-
-        let mut parser = OpenAiCompatibleStreamParser::new();
-        let mut full_text = String::new();
-        let mut usage = None;
-
-        for chunk in chunks {
-            for delta in parser.push_chunk(chunk) {
-                if let Some(u) = delta.usage {
-                    usage = Some(u);
-                }
-                if let Some(t) = delta.text {
-                    full_text.push_str(&t);
-                }
-            }
-        }
-        if let Some(delta) = parser.finish() {
-            if let Some(u) = delta.usage {
-                usage = Some(u);
-            }
-            if let Some(t) = delta.text {
-                full_text.push_str(&t);
-            }
-        }
-
-        assert_eq!(full_text, "<p id=\"title\">한국어 제목 😀</p>");
-        let usage = usage.expect("usage parsed");
-        assert_eq!(usage.input_tokens, 15);
-        assert_eq!(usage.output_tokens, 25);
-    }
-
-    #[test]
-    fn decodes_one_byte_chunks_and_unterminated_final_line() {
-        let payload = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"한글\"}}]}\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"과 日本語\"}}]}",
-        )
-        .as_bytes();
-
-        let mut parser = OpenAiCompatibleStreamParser::new();
-        let mut full_text = String::new();
-
-        for byte in payload {
-            for delta in parser.push_chunk(&[*byte]) {
-                if let Some(t) = delta.text {
-                    full_text.push_str(&t);
-                }
-            }
-        }
-        if let Some(delta) = parser.finish() {
-            if let Some(t) = delta.text {
-                full_text.push_str(&t);
-            }
-        }
-
-        assert_eq!(full_text, "한글과 日本語");
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -367,8 +227,8 @@ impl OpenAICompatibleClient {
             return Err(format!("API 오류 ({}): {}", status, response_text));
         }
 
-        let openrouter_response: OpenRouterResponse = serde_json::from_str(&response_text)
-            .map_err(|e| format!("응답 파싱 실패: {}", e))?;
+        let openrouter_response: OpenRouterResponse =
+            serde_json::from_str(&response_text).map_err(|e| format!("응답 파싱 실패: {}", e))?;
 
         if let Some(ref usage) = openrouter_response.usage {
             log_entry.input_tokens = usage.prompt_tokens;
@@ -427,13 +287,14 @@ impl OpenAICompatibleClient {
 
         let start = Instant::now();
 
-        let response = match self.with_provider_headers(self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-        )
+        let response = match self
+            .with_provider_headers(
+                self.client
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .header("Content-Type", "application/json")
+                    .json(&request),
+            )
             .send()
             .await
         {
@@ -474,8 +335,8 @@ impl OpenAICompatibleClient {
             return Err(format!("API 오류 ({}): {}", status, response_text));
         }
 
-        let openrouter_response: OpenRouterResponse = serde_json::from_str(&response_text)
-            .map_err(|e| format!("응답 파싱 실패: {}", e))?;
+        let openrouter_response: OpenRouterResponse =
+            serde_json::from_str(&response_text).map_err(|e| format!("응답 파싱 실패: {}", e))?;
 
         if let Some(ref usage) = openrouter_response.usage {
             log_entry.input_tokens = usage.prompt_tokens;
@@ -502,14 +363,14 @@ impl OpenAICompatibleClient {
         parse_translated_paragraphs_by_indices(&text, original_indices, has_subtitle)
     }
 
-    pub async fn translate_streaming<R: tauri::Runtime>(
+    pub async fn translate_streaming<E: TranslationEvents>(
         &self,
         paragraphs: &[String],
         original_indices: &[usize],
         has_subtitle: bool,
         system_prompt: &str,
         cache_writer: &mut StreamingCacheWriter,
-        app_handle: &AppHandle<R>,
+        events: &E,
     ) -> Result<(Vec<String>, Option<TokenUsage>), String> {
         let url = self.build_url();
 
@@ -530,7 +391,7 @@ impl OpenAICompatibleClient {
         let request = self.build_request(&full_prompt, true);
 
         let request_json = serde_json::to_string_pretty(&request).unwrap_or_default();
-        let _ = app_handle.emit(
+        let _ = events.emit(
             "debug-api",
             serde_json::json!({
                 "type": "request",
@@ -546,13 +407,14 @@ impl OpenAICompatibleClient {
 
         let start = Instant::now();
 
-        let response = match self.with_provider_headers(self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-        )
+        let response = match self
+            .with_provider_headers(
+                self.client
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .header("Content-Type", "application/json")
+                    .json(&request),
+            )
             .send()
             .await
         {
@@ -576,7 +438,7 @@ impl OpenAICompatibleClient {
 
         if !status.is_success() {
             let error_text = response.text().await.unwrap_or_default();
-            let _ = app_handle.emit(
+            let _ = events.emit(
                 "debug-api",
                 serde_json::json!({
                     "type": "response",
@@ -621,7 +483,7 @@ impl OpenAICompatibleClient {
                     has_subtitle,
                     &mut emitted_indices,
                     cache_writer,
-                    app_handle,
+                    events,
                 )
                 .await;
             }
@@ -636,7 +498,7 @@ impl OpenAICompatibleClient {
                 has_subtitle,
                 &mut emitted_indices,
                 cache_writer,
-                app_handle,
+                events,
             )
             .await;
         }
@@ -650,7 +512,7 @@ impl OpenAICompatibleClient {
         let entry = log_entry;
         let _ = tokio::spawn(async move { api_logger::save_api_log(&entry).await });
 
-        let _ = app_handle.emit(
+        let _ = events.emit(
             "debug-api",
             serde_json::json!({
                 "type": "response",
@@ -727,7 +589,7 @@ impl OpenAiCompatibleStreamParser {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn apply_openai_compatible_delta<R: tauri::Runtime>(
+async fn apply_openai_compatible_delta<E: TranslationEvents>(
     delta: OpenAiCompatibleStreamDelta,
     full_text: &mut String,
     final_usage: &mut Option<TokenUsage>,
@@ -735,7 +597,7 @@ async fn apply_openai_compatible_delta<R: tauri::Runtime>(
     has_subtitle: bool,
     emitted_indices: &mut std::collections::HashSet<usize>,
     cache_writer: &mut StreamingCacheWriter,
-    app_handle: &AppHandle<R>,
+    events: &E,
 ) {
     if let Some(usage) = delta.usage {
         *final_usage = Some(usage);
@@ -749,9 +611,150 @@ async fn apply_openai_compatible_delta<R: tauri::Runtime>(
             if let Some(chunk) =
                 accept_streamed_chunk(chunk, original_indices, has_subtitle, emitted_indices)
             {
-                cache_writer.cache_completed_chunk(&chunk).await;
-                let _ = app_handle.emit("translation-chunk", chunk);
+                if let Some(chunk) = cache_writer.cache_completed_chunk(&chunk).await {
+                    let _ = events.emit("translation-chunk", chunk);
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_chat_completions_url, provider_brand_name, should_send_openrouter_headers,
+        OpenAICompatibleClient, OpenAiCompatibleStreamParser, ProviderVariant,
+    };
+
+    #[test]
+    fn builds_chat_completions_url_from_root_or_v1_base() {
+        assert_eq!(
+            build_chat_completions_url("https://example.com"),
+            "https://example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_completions_url("https://example.com/"),
+            "https://example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_completions_url("https://example.com/v1"),
+            "https://example.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn only_openrouter_uses_openrouter_headers() {
+        assert!(should_send_openrouter_headers(ProviderVariant::OpenRouter));
+        assert!(!should_send_openrouter_headers(ProviderVariant::OpenAICompatible));
+    }
+
+    #[test]
+    fn reports_brand_name_from_variant() {
+        assert_eq!(provider_brand_name(ProviderVariant::OpenRouter), "OpenRouter");
+        assert_eq!(
+            provider_brand_name(ProviderVariant::OpenAICompatible),
+            "OpenAI-Compatible"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_custom_base_url_returns_configuration_error() {
+        let client = OpenAICompatibleClient::new_with_base_url(
+            "test-key".to_string(),
+            Some("test-model".to_string()),
+            Some("not a URL".to_string()),
+            "Custom".to_string(),
+            "custom".to_string(),
+        );
+
+        let error = client
+            .generate_text("test prompt")
+            .await
+            .expect_err("invalid URL should fail while building request");
+
+        assert!(error.starts_with("API 요청 구성 실패:"));
+    }
+
+    #[test]
+    fn decodes_multibyte_utf8_and_crlf_split_across_chunks() {
+        let payload = concat!(
+            ": keepalive\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<p id=\\\"title\\\">한국어\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" 제목 😀</p>\"}}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":25}}\r\n\r\n",
+            "data: [DONE]\r\n",
+        )
+        .as_bytes();
+
+        let han_pos = payload
+            .windows(3)
+            .position(|w| w == "한".as_bytes())
+            .expect("korean bytes present");
+        let crlf_pos = payload
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("double crlf present");
+
+        let chunks = [
+            &payload[..han_pos + 1],
+            &payload[han_pos + 1..han_pos + 2],
+            &payload[han_pos + 2..crlf_pos + 1],
+            &payload[crlf_pos + 1..crlf_pos + 3],
+            &payload[crlf_pos + 3..],
+        ];
+
+        let mut parser = OpenAiCompatibleStreamParser::new();
+        let mut full_text = String::new();
+        let mut usage = None;
+
+        for chunk in chunks {
+            for delta in parser.push_chunk(chunk) {
+                if let Some(u) = delta.usage {
+                    usage = Some(u);
+                }
+                if let Some(t) = delta.text {
+                    full_text.push_str(&t);
+                }
+            }
+        }
+        if let Some(delta) = parser.finish() {
+            if let Some(u) = delta.usage {
+                usage = Some(u);
+            }
+            if let Some(t) = delta.text {
+                full_text.push_str(&t);
+            }
+        }
+
+        assert_eq!(full_text, "<p id=\"title\">한국어 제목 😀</p>");
+        let usage = usage.expect("usage parsed");
+        assert_eq!(usage.input_tokens, 15);
+        assert_eq!(usage.output_tokens, 25);
+    }
+
+    #[test]
+    fn decodes_one_byte_chunks_and_unterminated_final_line() {
+        let payload = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"한글\"}}]}\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"과 日本語\"}}]}",
+        )
+        .as_bytes();
+
+        let mut parser = OpenAiCompatibleStreamParser::new();
+        let mut full_text = String::new();
+
+        for byte in payload {
+            for delta in parser.push_chunk(&[*byte]) {
+                if let Some(t) = delta.text {
+                    full_text.push_str(&t);
+                }
+            }
+        }
+        if let Some(delta) = parser.finish() {
+            if let Some(t) = delta.text {
+                full_text.push_str(&t);
+            }
+        }
+
+        assert_eq!(full_text, "한글과 日本語");
     }
 }

@@ -1,23 +1,31 @@
 import { create } from 'zustand';
+import { invoke } from '../platform/client';
+import { runSettingsSave } from '../utils/resetAllGate';
 import type {
   CharacterDictionaryReview,
   Paragraph,
 } from '../types';
 
 const isParagraphComplete = (paragraph?: Paragraph): boolean =>
-  Boolean(paragraph?.isSpacer || paragraph?.translated);
+  Boolean(paragraph?.isSpacer || paragraph?.translated?.trim());
+
+// One queue for every mount of the settings screen, so that writes keep the click order.
+let prefetchSave: Promise<void> = Promise.resolve();
 
 interface ChapterMeta {
   site: string;
   novelId: string;
   novelTitle: string | null;
   chapterNumber: number;
+  episodeId?: string;
   contentHash: string;
   title: string;
   subtitle: string;
   prevUrl: string | null;
   nextUrl: string | null;
   sourceUrl: string;
+  // The load that put this chapter on screen. See `chapterLoadId`.
+  loadId?: number;
 }
 
 interface TranslationState {
@@ -35,9 +43,33 @@ interface TranslationState {
   isTranslating: boolean;
   setIsTranslating: (v: boolean) => void;
 
+  // An interactive translation is being prepared and its request is not sent yet.
+  // The backend has no job to stop then, so a Stop is recorded here.
+  translationUnsent: boolean;
+  stopBeforeSend: boolean;
+  beginUnsentTranslation: () => void;
+  cancelUnsentTranslation: () => boolean;
+  // Ends the unsent state and returns whether Stop was pressed in it.
+  takeUnsentStop: () => boolean;
+
   failedParagraphIndices: number[];
   setFailedParagraphIndices: (indices: number[]) => void;
   clearFailedParagraphIndices: () => void;
+
+  // Identity of the active chapter load. It changes as soon as a navigation starts.
+  chapterLoadId: number;
+  beginChapterLoad: () => number;
+  // The last load that asked for a next chapter prefetch.
+  prefetchRequestedLoadId: number;
+
+  // The last prefetch setting selected in this session. It wins over the stored value,
+  // which can be old while a write is pending.
+  prefetchChoice: boolean | null;
+  // True when the last write of that selection failed, so the stored value can be
+  // another one. No prefetch is requested until a write succeeds.
+  prefetchUnsaved: boolean;
+  // `resetRevision` is the revision of the settings snapshot the selection was made on.
+  choosePrefetch: (enabled: boolean, resetRevision?: string) => Promise<void>;
 
   pendingCharacterDictionaryReview: CharacterDictionaryReview | null;
   setPendingCharacterDictionaryReview: (review: CharacterDictionaryReview | null) => void;
@@ -47,6 +79,7 @@ interface TranslationState {
     novel_id: string;
     novel_title?: string | null;
     chapter_number?: number;
+    episode_id?: string;
     content_hash: string;
     title: string;
     subtitle: string;
@@ -54,6 +87,7 @@ interface TranslationState {
     prev_url: string | null;
     next_url: string | null;
     source_url: string;
+    load_id?: number;
     translatedTitle?: string;
     translatedSubtitle?: string;
   } | null) => void;
@@ -67,6 +101,7 @@ interface TranslationState {
     novel_id: string;
     novel_title: string | null;
     chapter_number: number;
+    episode_id?: string;
     content_hash: string;
     title: string;
     subtitle: string;
@@ -92,11 +127,59 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
   translatedCount: 0,
 
   isTranslating: false,
-  setIsTranslating: (v) => set({ isTranslating: v }),
+  setIsTranslating: (v) => set(v
+    ? { isTranslating: true }
+    : { isTranslating: false, translationUnsent: false, stopBeforeSend: false }),
+
+  translationUnsent: false,
+  stopBeforeSend: false,
+  beginUnsentTranslation: () =>
+    set({ isTranslating: true, translationUnsent: true, stopBeforeSend: false }),
+  cancelUnsentTranslation: () => {
+    if (!get().translationUnsent) return false;
+    set({ stopBeforeSend: true });
+    return true;
+  },
+  takeUnsentStop: () => {
+    const { stopBeforeSend } = get();
+    set({ translationUnsent: false, stopBeforeSend: false });
+    return stopBeforeSend;
+  },
 
   failedParagraphIndices: [],
   setFailedParagraphIndices: (indices) => set({ failedParagraphIndices: indices }),
   clearFailedParagraphIndices: () => set({ failedParagraphIndices: [] }),
+
+  chapterLoadId: 0,
+  beginChapterLoad: () => {
+    const chapterLoadId = get().chapterLoadId + 1;
+    set({ chapterLoadId });
+    return chapterLoadId;
+  },
+  prefetchRequestedLoadId: 0,
+
+  prefetchChoice: null,
+  prefetchUnsaved: false,
+  choosePrefetch: (enabled, resetRevision) => {
+    set({ prefetchChoice: enabled });
+    const save = async () => {
+      try {
+        await invoke<void>('set_setting', {
+          key: 'prefetch_next_chapter_enabled',
+          value: enabled ? 'true' : 'false',
+          resetRevision,
+        });
+        // The writes run in the order of the clicks, so the last result is the current one.
+        set({ prefetchUnsaved: false });
+      } catch (error) {
+        console.error('Failed to save settings:', error);
+        set({ prefetchUnsaved: true });
+      }
+    };
+    prefetchSave = prefetchSave.then(() => runSettingsSave('prefetch', save));
+    return prefetchSave;
+  },
+
   pendingCharacterDictionaryReview: null,
   setPendingCharacterDictionaryReview: (review) => set({ pendingCharacterDictionaryReview: review }),
 
@@ -104,11 +187,13 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
     if (!content) {
       set({
         chapter: null,
+        isTranslating: false,
         translatedTitle: undefined,
         translatedSubtitle: undefined,
         paragraphIds: [],
         paragraphById: {},
         translatedCount: 0,
+        failedParagraphIndices: [],
         pendingCharacterDictionaryReview: null,
       });
       return;
@@ -130,18 +215,22 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
         novelId: content.novel_id,
         novelTitle: content.novel_title ?? null,
         chapterNumber: content.chapter_number ?? 0,
+        episodeId: content.episode_id,
         contentHash: content.content_hash,
         title: content.title,
         subtitle: content.subtitle,
         prevUrl: content.prev_url,
         nextUrl: content.next_url,
         sourceUrl: content.source_url,
+        loadId: content.load_id,
       },
+      isTranslating: false,
       translatedTitle: content.translatedTitle,
       translatedSubtitle: content.translatedSubtitle,
       paragraphIds: ids,
       paragraphById: byId,
       translatedCount: count,
+      failedParagraphIndices: [],
       pendingCharacterDictionaryReview: null,
     });
   },
@@ -201,6 +290,7 @@ export const useTranslationStore = create<TranslationState>((set, get) => ({
       novel_id: state.chapter.novelId,
       novel_title: state.chapter.novelTitle,
       chapter_number: state.chapter.chapterNumber,
+      episode_id: state.chapter.episodeId,
       content_hash: state.chapter.contentHash,
       title: state.chapter.title,
       subtitle: state.chapter.subtitle,

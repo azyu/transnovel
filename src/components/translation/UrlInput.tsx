@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useId } from 'react';
 import { Combobox, ComboboxInput, ComboboxOption, ComboboxOptions } from '@headlessui/react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '../../platform/client';
 import { Button } from '../common/Button';
 import { useTranslation } from '../../hooks/useTranslation';
 import { useUIStore } from '../../stores/uiStore';
@@ -127,9 +127,9 @@ export const UrlInput: React.FC<UrlInputProps> = ({
 
 
   return (
-    <div className={`p-6 rounded-xl border shadow-lg ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
-      <form onSubmit={handleSubmit} className="flex gap-4 items-end">
-        <div className="flex-1 relative">
+    <div className={`p-3 sm:p-6 rounded-xl border shadow-lg ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
+      <form onSubmit={handleSubmit} className="flex gap-2 sm:gap-4 items-end">
+        <div className="min-w-0 flex-1 relative">
           <div className="mb-1.5 flex flex-col gap-1 md:flex-row md:items-center md:justify-between">
             <label htmlFor={inputId} className={`text-sm font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
               {localeMessages.translation.urlInput.label}

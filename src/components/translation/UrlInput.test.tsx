@@ -1,8 +1,9 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { UrlInput } from './UrlInput';
-import { messages } from '../../i18n';
+import { getMessages, messages } from '../../i18n';
 import { useTranslationStore } from '../../stores/translationStore';
 import { useUIStore } from '../../stores/uiStore';
 import { getUrlHistory } from '../../utils/urlHistory';
@@ -74,6 +75,30 @@ describe('UrlInput', () => {
     container.remove();
     (messages.translation as { urlInput?: unknown }).urlInput = originalUrlInputMessages;
     vi.clearAllMocks();
+  });
+
+  it('opens each supported site in the browser through the open_url command', async () => {
+    const sites = getMessages('ko').translation.urlInput.supportedSiteLinks;
+    expect(sites.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      root.render(<UrlInput historyKey="test_url_history" />);
+    });
+
+    for (const site of sites) {
+      const button = Array.from(container.querySelectorAll('button')).find(
+        (candidate) => candidate.textContent === site.name,
+      );
+      expect(button, site.name).toBeTruthy();
+      await act(async () => {
+        button?.click();
+        await Promise.resolve();
+      });
+    }
+
+    expect(vi.mocked(invoke).mock.calls).toEqual(
+      sites.map((site) => ['open_url', { url: site.url }]),
+    );
   });
 
   it('focuses and selects the URL input when the focus event is dispatched', async () => {

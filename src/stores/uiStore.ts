@@ -1,6 +1,8 @@
 import { create } from 'zustand';
-import type { UILanguage } from '../i18n';
-import type { TabType } from '../types';
+import { isUILanguage, type UILanguage } from '../i18n';
+import type { SettingsTab, TabType } from '../types';
+import { isWeb } from '../platform/runtime';
+import { readLocal } from '../utils/storage';
 
 interface ToastData {
   message: string;
@@ -11,6 +13,9 @@ interface ToastData {
 interface UIState {
   currentTab: TabType;
   setTab: (tab: TabType) => void;
+
+  settingsTab: SettingsTab;
+  setSettingsTab: (tab: SettingsTab) => void;
 
   theme: 'dark' | 'light';
   setTheme: (theme: 'dark' | 'light') => void;
@@ -28,15 +33,25 @@ interface UIState {
   bumpViewConfigVersion: () => void;
 }
 
+function initialLanguage(): UILanguage {
+  if (!isWeb) return 'ko';
+  const saved = readLocal('transnovel.ui_language');
+  if (saved && isUILanguage(saved)) return saved;
+  return navigator.language.startsWith('ko') ? 'ko' : 'en';
+}
+
 export const useUIStore = create<UIState>((set) => ({
   currentTab: 'translation',
   setTab: (tab) => set({ currentTab: tab }),
 
-  theme: 'dark',
+  settingsTab: 'llm',
+  setSettingsTab: (tab) => set({ settingsTab: tab }),
+
+  theme: isWeb && readLocal('transnovel.theme') === 'light' ? 'light' : 'dark',
   setTheme: (theme) => set({ theme }),
   toggleTheme: () => set((s) => ({ theme: s.theme === 'dark' ? 'light' : 'dark' })),
 
-  language: 'ko',
+  language: initialLanguage(),
   setLanguage: (language) => set({ language }),
 
   toast: null,

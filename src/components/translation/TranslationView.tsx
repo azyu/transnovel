@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '../../platform/client';
 import { message } from '@tauri-apps/plugin-dialog';
+import { isWeb } from '../../platform/runtime';
 import { UrlInput } from './UrlInput';
 import { saveUrlHistory } from '../../utils/urlHistory';
 import { ParagraphList } from './ParagraphList';
 import { CharacterDictionaryModal } from './CharacterDictionaryModal';
-import { SaveModal } from './SaveModal';
+import { SaveModal, type SaveResult } from './SaveModal';
 import { Button } from '../common/Button';
 import { DebugPanel } from '../common/DebugPanel';
 import { useWatchlist } from '../../hooks/useWatchlist';
@@ -20,7 +21,22 @@ import {
   resolveCharacterDictionaryTarget,
   useTranslation,
 } from '../../hooks/useTranslation';
-import type { CharacterDictionaryEntry } from '../../types';
+import type { CharacterDictionaryEntry, CharacterDictionaryReview } from '../../types';
+
+interface DictionaryWork {
+  site: string;
+  novelId: string;
+}
+
+interface DictionarySession extends DictionaryWork {
+  generation: number;
+  entries: CharacterDictionaryEntry[] | null;
+  review: CharacterDictionaryReview | null;
+  isSaving?: boolean;
+}
+
+const isSameDictionaryWork = (left: DictionaryWork | null, right: DictionaryWork | null) =>
+  left?.site === right?.site && left?.novelId === right?.novelId;
 
 export const TranslationView: React.FC = () => {
   const theme = useUIStore((s) => s.theme);
@@ -40,17 +56,16 @@ export const TranslationView: React.FC = () => {
   const failedParagraphIndices = useTranslationStore((s) => s.failedParagraphIndices);
   const pendingCharacterDictionaryReview = useTranslationStore((s) => s.pendingCharacterDictionaryReview);
   const setPendingCharacterDictionaryReview = useTranslationStore((s) => s.setPendingCharacterDictionaryReview);
+  const cancelUnsentTranslation = useTranslationStore((s) => s.cancelUnsentTranslation);
 
   const { parseAndTranslate, retryFailedParagraphs, getCharacterDictionary, saveCharacterDictionary } = useTranslation();
   const { addWatchlistItem } = useWatchlist();
   const { config: viewConfig } = useViewSettings();
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [showSaveModal, setShowSaveModal] = useState(false);
-  const [showDictionaryModal, setShowDictionaryModal] = useState(false);
-  const [dictionaryMode, setDictionaryMode] = useState<'review' | 'manual'>('manual');
-  const [dictionaryEntries, setDictionaryEntries] = useState<CharacterDictionaryEntry[]>([]);
-  const [dictionaryLoading, setDictionaryLoading] = useState(false);
-  const [dictionarySaving, setDictionarySaving] = useState(false);
+  const [dictionarySession, setDictionarySession] = useState<DictionarySession | null>(null);
+  // Generation of the session that is being saved. Read by handlers that can run before the re-render.
+  const savingDictionaryGeneration = useRef<number | null>(null);
   const [addingWatchlist, setAddingWatchlist] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
@@ -58,7 +73,13 @@ export const TranslationView: React.FC = () => {
   const localeMessages = getMessages(language);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const apiConfigRequestGeneration = useRef(0);
+  const dictionaryGeneration = useRef(0);
   const apiConfigStatusId = 'translation-llm-config-status';
+  const hasCurrentDictionarySession = dictionarySession !== null
+    && isSameDictionaryWork(dictionarySession, chapter)
+    && (!dictionarySession.review || dictionarySession.review === pendingCharacterDictionaryReview);
+  const dictionaryLoading = hasCurrentDictionarySession && dictionarySession.entries === null;
+  const manualDictionaryActive = hasCurrentDictionarySession && !dictionarySession.review;
   
   const isTranslationComplete = 
     translatedCount === paragraphIds.length && 
@@ -138,6 +159,12 @@ export const TranslationView: React.FC = () => {
 
   const handleStop = async () => {
     setIsStopping(true);
+    if (cancelUnsentTranslation()) {
+      // A prefetch of this chapter can be running. The backend ends the background work
+      // and then rejects the Stop, because the interactive job does not exist yet.
+      if (!isWeb) void invoke('stop_translation').catch(() => {});
+      return;
+    }
     try {
       await invoke('stop_translation');
     } catch (err) {
@@ -170,9 +197,9 @@ export const TranslationView: React.FC = () => {
     await parseAndTranslate(chapter.nextUrl);
   };
 
-  const handleSaveWithDialog = async (format: 'txt' | 'html' | 'md', includeOriginal: boolean) => {
+  const handleSaveWithDialog = async (format: 'txt' | 'html' | 'md', includeOriginal: boolean): Promise<SaveResult> => {
     const chapterContent = useTranslationStore.getState().getChapterContent();
-    if (!chapterContent) return;
+    if (!chapterContent) return 'failed';
     try {
       const path = await invoke<string>('save_chapter_with_dialog', {
         request: {
@@ -186,90 +213,151 @@ export const TranslationView: React.FC = () => {
           include_original: includeOriginal,
         },
       });
-      await message(localeMessages.translation.saveResult.successMessage(path), {
+      if (isWeb) {
+        showToast(localeMessages.common.web.download);
+        return 'success';
+      }
+      const successMessage = localeMessages.translation.saveResult.successMessage(path);
+      // The file is written, so a dialog that cannot open is not a failed save.
+      await message(successMessage, {
         title: localeMessages.translation.saveResult.successTitle,
-      });
+      }).catch(() => showToast(successMessage));
+      return 'success';
     } catch (err) {
       const errorMessage = String(err);
-      if (!errorMessage.includes('취소')) {
-        await message(localeMessages.translation.saveResult.failureMessage(String(err)), {
-          title: localeMessages.translation.saveResult.failureTitle,
-          kind: 'error',
-        });
+      if (isWeb) {
+        showError(localeMessages.translation.saveResult.failureTitle, errorMessage);
+        return 'failed';
       }
+      // The exact text from export.rs: a localized OS error can also contain '취소'.
+      if (errorMessage === '저장이 취소되었습니다.') return 'cancelled';
+      await message(localeMessages.translation.saveResult.failureMessage(String(err)), {
+        title: localeMessages.translation.saveResult.failureTitle,
+        kind: 'error',
+      });
+      return 'failed';
     }
   };
 
+  const nextDictionaryGeneration = useCallback(() => ++dictionaryGeneration.current, []);
+
+  const startDictionarySession = useCallback((
+    target: DictionaryWork,
+    review: CharacterDictionaryReview | null,
+  ) => {
+    const session: DictionarySession = {
+      ...target,
+      generation: nextDictionaryGeneration(),
+      entries: review?.entries ?? null,
+      review,
+    };
+    setDictionarySession(session);
+    return session;
+  }, [nextDictionaryGeneration]);
+
+  const clearDictionarySession = useCallback(() => {
+    nextDictionaryGeneration();
+    setDictionarySession(null);
+  }, [nextDictionaryGeneration]);
+
   useEffect(() => {
-    if (!pendingCharacterDictionaryReview) {
-      return;
-    }
+    const unsubscribe = useTranslationStore.subscribe((state, previous) => {
+      if (!isSameDictionaryWork(state.chapter, previous.chapter)) {
+        clearDictionarySession();
+      }
+    });
+    return () => {
+      unsubscribe();
+      nextDictionaryGeneration();
+    };
+  }, [clearDictionarySession, nextDictionaryGeneration]);
+
+  useEffect(() => {
+    // A review can arrive while the user is editing. Keep it pending until the manual session closes.
+    if (manualDictionaryActive) return;
+    const target = resolveCharacterDictionaryTarget('review', null, pendingCharacterDictionaryReview);
+    if (!target || !pendingCharacterDictionaryReview) return;
+
     let cancelled = false;
+    const generation = dictionaryGeneration.current;
     queueMicrotask(() => {
-      if (cancelled) return;
-      setDictionaryMode('review');
-      setDictionaryEntries(pendingCharacterDictionaryReview.entries);
-      setShowDictionaryModal(true);
+      const state = useTranslationStore.getState();
+      if (
+        cancelled
+        || generation !== dictionaryGeneration.current
+        || pendingCharacterDictionaryReview !== state.pendingCharacterDictionaryReview
+        || !isSameDictionaryWork(state.chapter, target)
+      ) return;
+
+      startDictionarySession(target, pendingCharacterDictionaryReview);
     });
     return () => {
       cancelled = true;
     };
-  }, [pendingCharacterDictionaryReview]);
+  }, [manualDictionaryActive, pendingCharacterDictionaryReview, startDictionarySession]);
+
+  const isCurrentDictionarySession = (session: DictionarySession) => {
+    const state = useTranslationStore.getState();
+    return session.generation === dictionaryGeneration.current
+      && isSameDictionaryWork(state.chapter, session)
+      && (!session.review || session.review === state.pendingCharacterDictionaryReview);
+  };
 
   const handleOpenDictionary = async () => {
-    if (!chapter) return;
+    const target = resolveCharacterDictionaryTarget('manual', chapter, null);
+    if (!target || !isSameDictionaryWork(useTranslationStore.getState().chapter, target)) return;
 
-    setDictionaryLoading(true);
+    const session = startDictionarySession(target, null);
     try {
-      const entries = await getCharacterDictionary(chapter.site, chapter.novelId);
-      setDictionaryMode('manual');
-      setDictionaryEntries(entries);
-      setShowDictionaryModal(true);
+      const entries = await getCharacterDictionary(session.site, session.novelId);
+      if (isCurrentDictionarySession(session)) {
+        setDictionarySession({ ...session, entries });
+      }
     } catch (err) {
-      showError(localeMessages.translation.dictionary.loadFailed, String(err));
-    } finally {
-      setDictionaryLoading(false);
+      if (isCurrentDictionarySession(session)) {
+        clearDictionarySession();
+        showError(localeMessages.translation.dictionary.loadFailed, String(err));
+      }
     }
   };
 
-  const handleCloseDictionary = () => {
-    setShowDictionaryModal(false);
-    if (dictionaryMode === 'review') {
+  const handleCloseDictionary = (session: DictionarySession) => {
+    // Closing a review releases the next chapter prefetch, which the save would outdate.
+    if (savingDictionaryGeneration.current === session.generation || !isCurrentDictionarySession(session)) return;
+
+    clearDictionarySession();
+    if (session.review) {
       setPendingCharacterDictionaryReview(null);
     }
   };
 
-  const handleSaveDictionary = async (entries: CharacterDictionaryEntry[]) => {
-    const dictionaryTarget = resolveCharacterDictionaryTarget(
-      dictionaryMode,
-      chapter,
-      pendingCharacterDictionaryReview,
-    );
-    if (!dictionaryTarget) {
-      showError(
-        localeMessages.translation.dictionary.saveFailed,
-        localeMessages.translation.dictionary.missingTarget,
-      );
-      return;
-    }
+  const handleSaveDictionary = async (session: DictionarySession, entries: CharacterDictionaryEntry[]) => {
+    if (!isCurrentDictionarySession(session) || savingDictionaryGeneration.current === session.generation) return;
 
-    setDictionarySaving(true);
+    savingDictionaryGeneration.current = session.generation;
+    setDictionarySession({ ...session, isSaving: true });
     try {
-      const entriesToSave = dictionaryMode === 'review'
+      const entriesToSave = session.review
         ? mergeCharacterDictionaryEntries(
-            await getCharacterDictionary(dictionaryTarget.site, dictionaryTarget.novelId),
+            await getCharacterDictionary(session.site, session.novelId),
             entries,
           )
         : entries;
+      if (!isCurrentDictionarySession(session)) return;
 
-      await saveCharacterDictionary(dictionaryTarget.site, dictionaryTarget.novelId, entriesToSave);
-      setShowDictionaryModal(false);
-      setPendingCharacterDictionaryReview(null);
+      await saveCharacterDictionary(session.site, session.novelId, entriesToSave);
+      if (!isCurrentDictionarySession(session)) return;
+
+      savingDictionaryGeneration.current = null;
+      handleCloseDictionary(session);
       showToast(localeMessages.translation.dictionary.saveSuccess);
     } catch (err) {
-      showError(localeMessages.translation.dictionary.saveFailed, String(err));
+      if (isCurrentDictionarySession(session)) {
+        setDictionarySession({ ...session, isSaving: false });
+        showError(localeMessages.translation.dictionary.saveFailed, String(err));
+      }
     } finally {
-      setDictionarySaving(false);
+      if (savingDictionaryGeneration.current === session.generation) savingDictionaryGeneration.current = null;
     }
   };
 
@@ -333,16 +421,18 @@ export const TranslationView: React.FC = () => {
               aria-atomic="true"
               className="text-yellow-500/80 text-sm mt-1"
             >
-              {localeMessages.translation.llmConfig.requiredDescription}
+              {isWeb ? localeMessages.common.web.hostSettings : localeMessages.translation.llmConfig.requiredDescription}
             </p>
-            <Button className="mt-3" size="sm" onClick={() => setTab('settings')}>
-              {localeMessages.translation.llmConfig.openSettings}
-            </Button>
+            {!isWeb && (
+              <Button className="mt-3" size="sm" onClick={() => setTab('settings')}>
+                {localeMessages.translation.llmConfig.openSettings}
+              </Button>
+            )}
           </div>
         </div>
       )}
       
-      <div className="p-6 pb-0">
+      <div className="p-3 pb-0 sm:p-6 sm:pb-0">
         <UrlInput
           historyKey="url_history_chapter"
           translationEnabled={apiConfigured === true}
@@ -350,7 +440,7 @@ export const TranslationView: React.FC = () => {
         />
       </div>
 
-      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto p-6">
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto p-2 sm:p-6">
         {chapter ? (
           <div className="space-y-8">
             <header className={`border-b pb-6 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
@@ -440,8 +530,11 @@ export const TranslationView: React.FC = () => {
                   variant="secondary"
                   onClick={async () => {
                     setRetrying(true);
-                    await retryFailedParagraphs();
-                    setRetrying(false);
+                    try {
+                      await retryFailedParagraphs();
+                    } finally {
+                      setRetrying(false);
+                    }
                   }}
                   disabled={retrying}
                 >
@@ -514,23 +607,25 @@ export const TranslationView: React.FC = () => {
         onClose={() => setShowSaveModal(false)}
         onSave={handleSaveWithDialog}
       />
-      <CharacterDictionaryModal
-        key={`${dictionaryMode}:${chapter?.novelId ?? 'none'}:${JSON.stringify(dictionaryEntries)}`}
-        isOpen={showDictionaryModal}
-        title={dictionaryMode === 'review'
-          ? localeMessages.translation.dictionary.reviewTitle
-          : localeMessages.translation.dictionary.manualTitle}
-        description={dictionaryMode === 'review'
-          ? localeMessages.translation.dictionary.reviewDescription
-          : localeMessages.translation.dictionary.manualDescription}
-        entries={dictionaryEntries}
-        saveLabel={dictionaryMode === 'review'
-          ? localeMessages.translation.dictionary.reviewSaveLabel
-          : localeMessages.translation.dictionary.manualSaveLabel}
-        isSaving={dictionarySaving}
-        onClose={handleCloseDictionary}
-        onSave={handleSaveDictionary}
-      />
+      {hasCurrentDictionarySession && dictionarySession.entries && (
+        <CharacterDictionaryModal
+          key={dictionarySession.generation}
+          isOpen
+          title={dictionarySession.review
+            ? localeMessages.translation.dictionary.reviewTitle
+            : localeMessages.translation.dictionary.manualTitle}
+          description={dictionarySession.review
+            ? localeMessages.translation.dictionary.reviewDescription
+            : localeMessages.translation.dictionary.manualDescription}
+          entries={dictionarySession.entries}
+          saveLabel={dictionarySession.review
+            ? localeMessages.translation.dictionary.reviewSaveLabel
+            : localeMessages.translation.dictionary.manualSaveLabel}
+          isSaving={dictionarySession.isSaving}
+          onClose={() => handleCloseDictionary(dictionarySession)}
+          onSave={(entries) => handleSaveDictionary(dictionarySession, entries)}
+        />
+      )}
     </div>
   );
 };

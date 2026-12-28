@@ -21,11 +21,14 @@ interface SeriesState {
   updateBatchProgress: (update: Partial<TranslationProgress>) => void;
 
   watchlistItems: WatchlistItem[];
-  setWatchlistItems: (items: WatchlistItem[]) => void;
+  setWatchlistItems: (
+    items: WatchlistItem[],
+    selection?: Pick<SeriesState, 'selectedWatchlistNovelId' | 'watchlistEpisodes'>,
+  ) => void;
   removeWatchlistItem: (site: string, novelId: string) => void;
   reorderWatchlistItems: (orderedKeys: string[]) => void;
   selectedWatchlistNovelId: string | null;
-  setSelectedWatchlistNovelId: (novelId: string | null) => void;
+  setSelectedWatchlistNovelId: (novelId: string | null, episodes?: WatchlistEpisode[]) => void;
   watchlistEpisodes: WatchlistEpisode[];
   setWatchlistEpisodes: (episodes: WatchlistEpisode[]) => void;
   markWatchlistEpisodeViewed: (
@@ -33,6 +36,7 @@ interface SeriesState {
     novelId: string,
     chapterNumber: number,
     remainingNewEpisodeCount: number,
+    episodeId?: string,
   ) => void;
   isRefreshingWatchlist: boolean;
   setIsRefreshingWatchlist: (value: boolean) => void;
@@ -67,8 +71,9 @@ export const useSeriesStore = create<SeriesState>((set) => ({
     })),
 
   watchlistItems: [],
-  setWatchlistItems: (items) =>
+  setWatchlistItems: (items, selection) =>
     set({
+      ...selection,
       watchlistItems: items,
       watchlistBadgeCount: countWatchlistBadgeItems(items),
     }),
@@ -115,17 +120,21 @@ export const useSeriesStore = create<SeriesState>((set) => ({
     }),
 
   selectedWatchlistNovelId: null,
-  setSelectedWatchlistNovelId: (novelId) => set({ selectedWatchlistNovelId: novelId }),
+  setSelectedWatchlistNovelId: (novelId, episodes = []) =>
+    set({ selectedWatchlistNovelId: novelId, watchlistEpisodes: episodes }),
   watchlistEpisodes: [],
   setWatchlistEpisodes: (episodes) => set({ watchlistEpisodes: episodes }),
-  markWatchlistEpisodeViewed: (site, novelId, chapterNumber, remainingNewEpisodeCount) =>
+  markWatchlistEpisodeViewed: (site, novelId, chapterNumber, remainingNewEpisodeCount, episodeId) =>
     set((state) => {
       const itemKey = getWatchlistItemKey(site, novelId);
       const shouldUpdateSelectedEpisodes = state.selectedWatchlistNovelId === itemKey;
 
       const watchlistEpisodes = shouldUpdateSelectedEpisodes
         ? state.watchlistEpisodes.map((episode) => {
-            if (episode.chapterNumber !== chapterNumber) {
+            const matches = site === 'kakuyomu'
+              ? episodeId && episode.episodeId === episodeId
+              : episode.chapterNumber === chapterNumber;
+            if (!matches) {
               return episode;
             }
 

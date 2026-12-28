@@ -5,7 +5,15 @@ import { Button } from '../common/Button';
 import { useUIStore } from '../../stores/uiStore';
 import { useDebugStore } from '../../stores/debugStore';
 import { useCacheDeletionStore } from '../../stores/cacheDeletionStore';
+import { reloadApp } from '../../utils/reloadApp';
+import {
+  endResetAll,
+  resumeAfterResetAll,
+  suspendForResetAll,
+  tryBeginResetAll,
+} from '../../utils/resetAllGate';
 import { useSettingsMessages } from './useSettingsMessages';
+import { WebServerSettings } from './WebServerSettings';
 
 interface NovelCacheStats {
   novel_id: string;
@@ -49,7 +57,7 @@ export const AdvancedSettings: React.FC = () => {
   // One cache deletion request at a time: a full clear and a per-novel
   // deletion lock each other out, from the confirmation onward.
   const isCacheDeletionBusy = isClearing || clearingNovelId !== null;
-  const [isResetting, setIsResetting] = useState(false);
+  const isResetting = useCacheDeletionStore((s) => s.isResetting);
   const theme = useUIStore((s) => s.theme);
   const { debugMode, setDebugMode } = useDebugStore();
   const settingsMessages = useSettingsMessages();
@@ -74,8 +82,8 @@ export const AdvancedSettings: React.FC = () => {
     e.preventDefault();
     e.stopPropagation();
     
-    const { isClearingAll, clearingNovelKey, setClearingAll } = useCacheDeletionStore.getState();
-    if (isClearingAll || clearingNovelKey !== null) return;
+    const { isClearingAll, clearingNovelKey, isResetting, setClearingAll } = useCacheDeletionStore.getState();
+    if (isClearingAll || clearingNovelKey !== null || isResetting) return;
 
     // Lock from the confirmation onward, so a remounted screen cannot open
     // a second dialog and start another clear.
@@ -106,8 +114,8 @@ export const AdvancedSettings: React.FC = () => {
     e.preventDefault();
     e.stopPropagation();
 
-    const { isClearingAll, clearingNovelKey, setClearingNovelKey } = useCacheDeletionStore.getState();
-    if (isClearingAll || clearingNovelKey !== null) return;
+    const { isClearingAll, clearingNovelKey, isResetting, setClearingNovelKey } = useCacheDeletionStore.getState();
+    if (isClearingAll || clearingNovelKey !== null || isResetting) return;
 
     const target = formatNovelCacheLabel(novel, settingsMessages);
     // Lock every per-novel delete button from the confirmation onward,
@@ -158,37 +166,73 @@ export const AdvancedSettings: React.FC = () => {
   const handleResetAll = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    
-    if (isResetting) return;
-    
-    const confirmed1 = await ask(settingsMessages.advanced.confirmResetAll, {
-      title: settingsMessages.advanced.confirmResetAllTitle,
-      kind: 'warning',
-    });
-    if (!confirmed1) return;
-    
-    const confirmed2 = await ask(settingsMessages.advanced.confirmResetAllFinal, {
-      title: settingsMessages.advanced.confirmResetAllFinalTitle,
-      kind: 'warning',
-    });
-    if (!confirmed2) return;
-    
-    setIsResetting(true);
+
+    // Taken synchronously, so a double click or a remounted screen cannot open a second dialog.
+    if (!tryBeginResetAll()) return;
     try {
-      await invoke('reset_all');
-      localStorage.clear();
-      await message(settingsMessages.advanced.resetAllSuccess, {
-        title: settingsMessages.advanced.resetAllSuccessTitle,
-      });
-      window.location.reload();
+      const confirmed =
+        (await ask(settingsMessages.advanced.confirmResetAll, {
+          title: settingsMessages.advanced.confirmResetAllTitle,
+          kind: 'warning',
+        })) &&
+        (await ask(settingsMessages.advanced.confirmResetAllFinal, {
+          title: settingsMessages.advanced.confirmResetAllFinalTitle,
+          kind: 'warning',
+        }));
+      if (!confirmed) {
+        endResetAll();
+        return;
+      }
+      await suspendForResetAll();
+      const outcome = await invoke<'completed' | 'busy'>('reset_all');
+      if (outcome === 'busy') {
+        resumeAfterResetAll();
+        endResetAll();
+        try {
+          await message(settingsMessages.advanced.resetAllBusy, {
+            title: settingsMessages.advanced.resetAllFailedTitle,
+            kind: 'warning',
+          });
+        } catch (dialogError) {
+          console.error('Failed to show the reset result:', dialogError);
+        }
+        return;
+      }
     } catch (error) {
-      await message(settingsMessages.advanced.resetAllFailed(String(error)), {
-        title: settingsMessages.advanced.resetAllFailedTitle,
-        kind: 'error',
-      });
-    } finally {
-      setIsResetting(false);
+      resumeAfterResetAll();
+      endResetAll();
+      try {
+        await message(settingsMessages.advanced.resetAllFailed(String(error)), {
+          title: settingsMessages.advanced.resetAllFailedTitle,
+          kind: 'error',
+        });
+      } catch (dialogError) {
+        console.error('Failed to show the reset error:', dialogError);
+      }
+      return;
     }
+
+    // The data is deleted from here on: later errors must not report it as kept, and settings
+    // saves stay held until the reload.
+    let historyCleared = true;
+    for (const key of ['url_history_chapter', 'url_history']) {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        historyCleared = false;
+      }
+    }
+    try {
+      await message(
+        historyCleared
+          ? settingsMessages.advanced.resetAllSuccess
+          : settingsMessages.advanced.resetAllSuccessHistoryKept,
+        { title: settingsMessages.advanced.resetAllSuccessTitle },
+      );
+    } catch (dialogError) {
+      console.error('Failed to show the reset result:', dialogError);
+    }
+    reloadApp();
   };
 
   return (
@@ -198,6 +242,7 @@ export const AdvancedSettings: React.FC = () => {
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{settingsMessages.advanced.description}</p>
       </div>
 
+      <WebServerSettings />
       <div className={`p-6 rounded-xl border space-y-6 ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
         <div>
           <h3 className={`text-lg font-medium mb-2 ${isDark ? 'text-white' : 'text-slate-900'}`}>{settingsMessages.advanced.cache.title}</h3>
@@ -221,7 +266,7 @@ export const AdvancedSettings: React.FC = () => {
                 size="sm"
                 onClick={handleClearCache}
                 isLoading={isClearing}
-                disabled={isCacheDeletionBusy || !cacheStats || cacheStats.total_count === 0}
+                disabled={isResetting || isCacheDeletionBusy || !cacheStats || cacheStats.total_count === 0}
               >
                 {settingsMessages.advanced.cache.clearAction}
               </Button>
@@ -254,7 +299,7 @@ export const AdvancedSettings: React.FC = () => {
                         size="sm"
                         onClick={(e) => handleClearNovelCache(e, novel)}
                         isLoading={clearingNovelId === getNovelCacheKey(novel)}
-                        disabled={isCacheDeletionBusy}
+                        disabled={isResetting || isCacheDeletionBusy}
                       >
                         {settingsMessages.advanced.cache.deleteAction}
                       </Button>
@@ -308,6 +353,7 @@ export const AdvancedSettings: React.FC = () => {
                 size="sm"
                 onClick={handleResetAll}
                 isLoading={isResetting}
+                disabled={isCacheDeletionBusy}
               >
                 {settingsMessages.advanced.dangerZone.resetAction}
               </Button>

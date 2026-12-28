@@ -192,28 +192,41 @@ pub struct SaveChapterWithDialogRequest {
     pub include_original: bool,
 }
 
+impl SaveChapterWithDialogRequest {
+    pub(crate) fn filename(&self) -> String {
+        let title = match &self.subtitle {
+            Some(subtitle) => format!("{} - {}", self.title, subtitle),
+            None => self.title.clone(),
+        };
+        let ext = match self.format {
+            SaveFormat::Txt => "txt",
+            SaveFormat::Html => "html",
+        };
+        format!("{}.{ext}", sanitize_filename(&title))
+    }
+
+    pub(crate) fn content(&self) -> String {
+        match self.format {
+            SaveFormat::Txt => generate_txt_content(self),
+            SaveFormat::Html => generate_html_content(self),
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn save_chapter_with_dialog(
     app: AppHandle,
     request: SaveChapterWithDialogRequest,
 ) -> Result<String, String> {
-    let title = if let Some(subtitle) = &request.subtitle {
-        format!("{} - {}", request.title, subtitle)
-    } else {
-        request.title.clone()
-    };
-
     let (extension, filter_name) = match request.format {
         SaveFormat::Txt => ("txt", "Text File"),
         SaveFormat::Html => ("html", "HTML File"),
     };
 
-    let default_filename = format!("{}.{}", sanitize_filename(&title), extension);
-
     let file_path = app
         .dialog()
         .file()
-        .set_file_name(&default_filename)
+        .set_file_name(request.filename())
         .add_filter(filter_name, &[extension])
         .blocking_save_file();
 
@@ -224,10 +237,7 @@ pub async fn save_chapter_with_dialog(
         None => return Err("저장이 취소되었습니다.".to_string()),
     };
 
-    let content = match request.format {
-        SaveFormat::Txt => generate_txt_content(&request),
-        SaveFormat::Html => generate_html_content(&request),
-    };
+    let content = request.content();
 
     let mut file = File::create(&path).map_err(|e| format!("파일 생성 실패: {}", e))?;
     file.write_all(content.as_bytes())
@@ -313,6 +323,26 @@ mod tests {
     use crate::models::export::{
         ExportChapter, ExportFormat, ExportOptions, ExportParagraph, ExportRequest,
     };
+
+    #[test]
+    fn reads_the_save_dialog_request_the_frontend_sends() {
+        // The `request` argument that TranslationView.save.test.tsx expects the save button to send.
+        let request: SaveChapterWithDialogRequest = serde_json::from_value(serde_json::json!({
+            "title": "번역 제목",
+            "subtitle": "번역 부제",
+            "paragraphs": [{ "original": "原文", "translated": "번역문" }],
+            "format": "html",
+            "include_original": true,
+        }))
+        .expect("frontend save payload should deserialize");
+
+        assert_eq!(request.title, "번역 제목");
+        assert_eq!(request.subtitle.as_deref(), Some("번역 부제"));
+        assert!(matches!(request.format, SaveFormat::Html));
+        assert!(request.include_original);
+        assert_eq!(request.paragraphs[0].original, "原文");
+        assert_eq!(request.paragraphs[0].translated.as_deref(), Some("번역문"));
+    }
 
     #[test]
     fn exports_epub_to_sanitized_output_path() {

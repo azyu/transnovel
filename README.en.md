@@ -32,6 +32,7 @@ It is built to reduce the manual work of hopping between raw source pages, trans
 - See translated text stream paragraph by paragraph instead of waiting for the entire chapter
 - Reuse cached translations to save time and API cost on repeated text
 - Add frequently followed works to a watchlist and check for new episodes
+- Optionally translate the next chapter ahead while you read, so it opens immediately
 - Export translated output as TXT, HTML, or EPUB for offline reading
 - Manage providers, models, prompts, substitutions, and reading view settings inside the app
 - Inspect API request and response logs when something fails
@@ -69,6 +70,28 @@ For a manual installation or another platform, choose the appropriate file from 
 
 > [!TIP]
 > Start with a short chapter first to check that the model, prompt, and substitution rules match the reading style you want.
+
+## Read from another device
+
+Keep the TransNovel window open to translate from a phone or another computer. The web server is off by default.
+
+1. Open `Settings > Advanced > Browser access` in the desktop app.
+2. Enter the computer's private IP address, such as `192.168.1.20`. Choose a port and select **Start server**.
+3. On a device on the same network, open the address with your IP and port, such as `http://192.168.1.20:8787/`. Enter the access code shown in the app.
+4. Select **Stop server** or quit the app when finished. The code changes each time the server starts.
+
+You can also pass options at launch. On macOS, quit the app first, then run
+
+```bash
+open -a TransNovel --args --listen 8787 --bind 0.0.0.0
+```
+
+`--listen` defaults to port `8787`. Omitting `--bind` limits access to `127.0.0.1`. Binding to `0.0.0.0` listens on all IPv4 interfaces. Enter the computer's actual IP address in your browser.
+
+Configure models and API keys in the desktop app. The app and browsers share the watchlist and per-novel dictionaries. Only one window can translate at a time. Each browser saves its own language, theme, reading preferences and recent URLs. Reloading the page requires the access code again.
+
+> [!WARNING]
+> HTTP traffic is unencrypted. Use only on a trusted private network or VPN. Anyone with the code can run paid translations and edit your watchlist and dictionaries.
 
 ## Advanced: Manage LLM Settings With External YAML
 
@@ -123,6 +146,7 @@ models:
 ## Current Limitations
 
 - Watchlist registration currently supports Syosetu, Nocturne, and Kakuyomu work pages.
+- On Linux, `OpenAI (Codex)` OAuth sign-in is kept in the kernel keyring, which a reboot clears. Sign in again after a reboot.
 
 > [!IMPORTANT]
 > Translation quality, speed, and cost depend heavily on the provider, model, and prompt you choose. The same novel can feel noticeably different when you switch models.
@@ -148,6 +172,13 @@ pnpm install
 
 ```bash
 pnpm run tauri dev
+```
+
+To run the desktop app and web server together from source, build the browser assets first.
+
+```bash
+pnpm build
+cargo run --manifest-path src-tauri/Cargo.toml -- --listen 8787 --bind 127.0.0.1
 ```
 
 ### Build

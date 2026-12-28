@@ -8,3 +8,5 @@ pub mod settings;
 pub mod translation;
 pub mod updater;
 pub mod watchlist;
+#[cfg(desktop)]
+pub mod web;
