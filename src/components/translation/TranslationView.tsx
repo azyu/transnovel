@@ -217,9 +217,11 @@ export const TranslationView: React.FC = () => {
         showToast(localeMessages.common.web.download);
         return 'success';
       }
-      await message(localeMessages.translation.saveResult.successMessage(path), {
+      const successMessage = localeMessages.translation.saveResult.successMessage(path);
+      // The file is written, so a dialog that cannot open is not a failed save.
+      await message(successMessage, {
         title: localeMessages.translation.saveResult.successTitle,
-      });
+      }).catch(() => showToast(successMessage));
       return 'success';
     } catch (err) {
       const errorMessage = String(err);

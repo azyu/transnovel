@@ -153,6 +153,18 @@ describe('TranslationView save result', () => {
     await expectClosedWithFocusRestored();
   });
 
+  it('returns success when the file was written but the message dialog fails', async () => {
+    vi.mocked(message).mockRejectedValueOnce(new Error('dialog unavailable'));
+    await startSave();
+    await act(async () => finishSave(savedPath));
+    await settle();
+
+    expect(saveResults).toEqual(['success']);
+    expect(vi.mocked(message)).toHaveBeenCalledTimes(1);
+    expect(useUIStore.getState().toast?.message).toBe(ko.translation.saveResult.successMessage(savedPath));
+    await expectClosedWithFocusRestored();
+  });
+
   it('returns cancelled and closes without a message when the native dialog is cancelled', async () => {
     await startSave();
     await act(async () => failSave('저장이 취소되었습니다.'));
