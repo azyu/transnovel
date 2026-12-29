@@ -1564,6 +1564,36 @@ describe('LLMSettings', () => {
       expect(providerSaves).toHaveLength(1);
     });
 
+    it('does not show an active model that is not stored', async () => {
+      seedModels();
+      stored.active_model_id = '';
+      await open();
+      await clickModel('m-1');
+      await advance(300);
+      expect(stored.active_model_id).toBe('m-1');
+    });
+
+    it('shows a stored key as stored when a later rename failed', async () => {
+      await open();
+      await addProvider();
+      await advance(300);
+      await act(async () => {
+        (providerModalProps as unknown as { onSave: (provider: unknown) => void }).onSave({
+          id: 'p-new', type: 'gemini', name: 'New name', baseUrl: '',
+        });
+      });
+      await settle(providerSaves[0]);
+      await advance(300);
+      await settle(providerSaves[1], 'fail');
+      await close();
+      await open();
+
+      const { providers } = modelModalProps as unknown as { providers: Record<string, unknown>[] };
+      const shown = providers.find(({ id }) => id === 'p-new')!;
+      expect(shown).toMatchObject({ name: 'New name', apiKeyConfigured: true });
+      expect(shown).not.toHaveProperty('keyRevision');
+    });
+
     it('shows unsaved deletions and selections again after the screen reopens', async () => {
       seedModels();
       await open();

@@ -202,6 +202,44 @@ describe('autosave of the translation and view settings', () => {
     expect(stored).toEqual({ reset_revision: '2' });
   });
 
+  /** Opens a screen whose load ends only when the returned function runs. */
+  const openLoading = async (screen?: React.JSX.Element) => {
+    let end!: (error?: Error) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      end = (error) => error
+        ? reject(error)
+        : resolve(Object.entries(stored).map(([key, value]) => ({ key, value })));
+    }));
+    await open(screen);
+    return async (error?: Error) => {
+      await act(async () => end(error));
+      await advance(500);
+    };
+  };
+
+  it('saves an edit made during the load when nothing is stored for it', async () => {
+    delete stored.translation_note;
+    const finishLoad = await openLoading();
+    await type(PROMPT, 'early');
+    await type(NOTE, 'early note');
+    await finishLoad();
+
+    // The stored prompt replaces the early one on the screen.
+    expect(field(PROMPT).value).toBe('stored prompt');
+    expect(field(NOTE).value).toBe('early note');
+    expect(stored).toMatchObject({ system_prompt: 'stored prompt', translation_note: 'early note' });
+  });
+
+  it.each([undefined, new Error('load failed')])(
+    'saves a view change made during a load without a stored view (error: %s)',
+    async (error) => {
+      const finishLoad = await openLoading(<ViewSettings />);
+      await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+      await finishLoad(error);
+      expect(JSON.parse(saves()[0].value)).toMatchObject({ showOriginal: false });
+    },
+  );
+
   it('retries a failed view save and refreshes the reader only after it is stored', async () => {
     const version = () => useUIStore.getState().viewConfigVersion;
     failing.add('view_config');

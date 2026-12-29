@@ -78,8 +78,11 @@ export class PendingEdits {
   applyTo<V extends LlmView>(view: V): V {
     const models = this.models.applyTo(view.models)
       .filter(({ providerId }) => !this.providers.removed.has(providerId));
-    const activeModelId = [this.activeModelId, view.activeModelId, models[0]?.id]
-      .find((id) => models.some((model) => model.id === id)) ?? null;
+    // Only a save that changes a list makes the backend choose another active model.
+    const activeModelId = this.providers.isEmpty && this.models.isEmpty
+      ? this.activeModelId ?? view.activeModelId
+      : [this.activeModelId, view.activeModelId, models[0]?.id]
+          .find((id) => models.some((model) => model.id === id)) ?? null;
     return {
       ...view,
       providers: this.providers.applyTo(view.providers),

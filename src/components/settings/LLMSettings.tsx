@@ -137,6 +137,9 @@ export const LLMSettings: React.FC = () => {
     }
 
     keys.settle(revisions);
+    // A provider edited during the save still names the key that is stored now.
+    const { changed } = unsavedLlm.edits.providers;
+    for (const provider of markKeysSaved([...changed.values()], revisions)) changed.set(provider.id, provider);
     setAutosaveStatus('llm', unsavedLlm.edits.isEmpty ? 'saved' : 'dirty');
     if (unsavedLlm.edits.isEmpty && !shownRef.current.modalOpen) {
       // The view also holds what another app instance changed and what a deletion removed.

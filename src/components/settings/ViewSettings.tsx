@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useConfirmation } from '../../hooks/useConfirmation';
 import { Button } from '../common/Button';
 import { Input } from '../common/Input';
@@ -70,16 +70,25 @@ export const ViewSettings: React.FC = () => {
   ];
 
 
+  /** A change made before the load ended. A stored config replaces it on the screen. */
+  const earlyConfigRef = useRef<ViewConfig | null>(null);
+
   useEffect(() => {
+    const saveEarlyConfig = () => {
+      if (earlyConfigRef.current) viewDraft.edit('view_config', JSON.stringify(earlyConfigRef.current));
+    };
     const loadSettings = async () => {
       try {
         const settings = await viewDraft.load();
         const viewConfig = settings.find(s => s.key === 'view_config');
         if (viewConfig) {
           setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(viewConfig.value) });
+        } else {
+          saveEarlyConfig();
         }
       } catch (error) {
         console.error('Failed to load view settings:', error);
+        saveEarlyConfig();
       } finally {
         setIsLoaded(true);
       }
@@ -91,8 +100,8 @@ export const ViewSettings: React.FC = () => {
 
   const changeConfig = (next: ViewConfig) => {
     setConfig(next);
-    // The load replaces a change made before it ends.
     if (isLoaded) viewDraft.edit('view_config', JSON.stringify(next));
+    else earlyConfigRef.current = next;
   };
 
   const handleReset = async () => {

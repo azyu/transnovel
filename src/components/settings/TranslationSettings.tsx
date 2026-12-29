@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { Toggle } from '../common/Toggle';
@@ -27,6 +27,8 @@ export const TranslationSettings: React.FC = () => {
   const settingsMessages = useSettingsMessages();
   const translationMessages = settingsMessages.translation;
 
+  /** Edits made before the load ended. A stored value replaces them on the screen. */
+  const earlyEditsRef = useRef(new Map<string, string>());
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -52,6 +54,9 @@ export const TranslationSettings: React.FC = () => {
           settings.find(s => s.key === 'prefetch_next_chapter_enabled')?.value === 'true',
         );
 
+        for (const [key, value] of earlyEditsRef.current) {
+          if (!settings.some((s) => s.key === key)) translationDraft.edit(key, value);
+        }
         setIsLoaded(true);
       } catch (error) {
         console.error('Failed to load settings:', error);
@@ -66,6 +71,7 @@ export const TranslationSettings: React.FC = () => {
   // A screen whose load failed shows defaults, which must not replace the stored values.
   const record = (key: string, value: string) => {
     if (isLoaded) translationDraft.edit(key, value);
+    else earlyEditsRef.current.set(key, value);
   };
   const changeSystemPrompt = (value: string) => {
     setSystemPrompt(value);
