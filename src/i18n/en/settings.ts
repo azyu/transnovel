@@ -357,6 +357,7 @@ Example:
       availableModels: 'Available models',
       fallback: {
         unsupported: 'This provider does not support online model lookup.',
+        keyPending: 'The online model list is available after the new API key is saved.',
         noKey: 'The online model list was not requested because there is no API key.',
         empty: 'The online lookup returned no models.',
         failed: 'The online model list could not be loaded.',

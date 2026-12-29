@@ -20,7 +20,7 @@ interface OpenRouterModel {
   context_length: number;
 }
 
-type FallbackReason = 'unsupported' | 'noKey' | 'empty' | 'failed';
+type FallbackReason = 'unsupported' | 'keyPending' | 'noKey' | 'empty' | 'failed';
 
 interface ModelModalProps {
   isOpen: boolean;
@@ -98,6 +98,7 @@ export const ModelModal: React.FC<ModelModalProps> = ({
 
     if (!selectedProvider || !providerType || selectedProvider.keyRevision !== undefined) {
       setModels([]);
+      if (selectedProvider) setFallbackReason('keyPending');
       setLoadingModels(false);
       return;
     }
@@ -301,7 +302,7 @@ export const ModelModal: React.FC<ModelModalProps> = ({
             <p className={`text-sm font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
               {modelModalMessages.availableModels}
             </p>
-            {fallbackReason && (
+            {selectedProvider && fallbackReason && (
               <p role="status" className={`text-xs ${isDark ? 'text-amber-400' : 'text-amber-600'}`}>
                 {modelModalMessages.fallback[fallbackReason]}{' '}
                 {models.length > 0 ? modelModalMessages.fallback.builtInList : modelModalMessages.fallback.typeModelId}

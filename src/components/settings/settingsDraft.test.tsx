@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { ask } from '@tauri-apps/plugin-dialog';
 import { messages } from '../../i18n';
 import { useAutosaveStore } from '../../stores/autosaveStore';
 import { useUIStore } from '../../stores/uiStore';
@@ -239,6 +240,58 @@ describe('autosave of the translation and view settings', () => {
       expect(JSON.parse(saves()[0].value)).toMatchObject({ showOriginal: false });
     },
   );
+
+  it('sends no known revision for a view change made after a failed load', async () => {
+    stored.view_config = JSON.stringify({ fontSize: '30' });
+    await open(<ViewSettings />);
+    await act(async () => root.unmount());
+    const finishLoad = await openLoading(<ViewSettings />);
+    await finishLoad(new Error('load failed'));
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    await advance(300);
+
+    // The backend refuses it when a revision exists, so the defaults do not replace the stored view.
+    expect(saves()).toHaveLength(1);
+    expect(saves()[0].resetRevision).toBeUndefined();
+  });
+
+  it.each(['fulfilled', 'rejected'])(
+    'ignores a %s save of edits that a Reset All in another window dropped',
+    async (outcome) => {
+      let finish!: () => void;
+      gate = new Promise((resolve) => { finish = resolve; });
+      if (outcome === 'rejected') failing.add('system_prompt');
+      await open();
+      await type(PROMPT, 'edited');
+      await advance(500);
+      stored = { reset_revision: '2' };
+      await reopen();
+      await type(PROMPT, 'edited');
+      finish();
+      await advance(0);
+
+      expect(status()).toBe('dirty');
+      expect(useUIStore.getState().toast).toBeNull();
+      failing.clear();
+      await advance(500);
+      expect(saves().map(({ resetRevision }) => resetRevision)).toEqual(['1', '2']);
+      expect(status()).toBe('saved');
+    },
+  );
+
+  it('saves a prompt reset that was confirmed after the load ended', async () => {
+    let confirm!: (value: boolean) => void;
+    vi.mocked(ask).mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }));
+    const finishLoad = await openLoading();
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find((button) => button.textContent === messages.settings.translation.resetPrompt)!.click();
+    });
+    await finishLoad();
+    await act(async () => confirm(true));
+    await advance(500);
+    expect(stored.system_prompt).toBe(messages.settings.translation.defaultSystemPrompt);
+  });
 
   it('retries a failed view save and refreshes the reader only after it is stored', async () => {
     const version = () => useUIStore.getState().viewConfigVersion;

@@ -45,7 +45,6 @@ const DEFAULT_CONFIG: ViewConfig = {
 
 export const ViewSettings: React.FC = () => {
   const { ask, confirmation } = useConfirmation();
-  const [isLoaded, setIsLoaded] = useState(false);
   const [config, setConfig] = useState<ViewConfig>(DEFAULT_CONFIG);
   const isDark = useUIStore((state) => state.theme) === 'dark';
   const settingsMessages = useSettingsMessages();
@@ -70,6 +69,8 @@ export const ViewSettings: React.FC = () => {
   ];
 
 
+  /** For handlers that end after a later render. */
+  const isLoadedRef = useRef(false);
   /** A change made before the load ended. A stored config replaces it on the screen. */
   const earlyConfigRef = useRef<ViewConfig | null>(null);
 
@@ -90,7 +91,7 @@ export const ViewSettings: React.FC = () => {
         console.error('Failed to load view settings:', error);
         saveEarlyConfig();
       } finally {
-        setIsLoaded(true);
+        isLoadedRef.current = true;
       }
     };
     loadSettings();
@@ -100,7 +101,7 @@ export const ViewSettings: React.FC = () => {
 
   const changeConfig = (next: ViewConfig) => {
     setConfig(next);
-    if (isLoaded) viewDraft.edit('view_config', JSON.stringify(next));
+    if (isLoadedRef.current) viewDraft.edit('view_config', JSON.stringify(next));
     else earlyConfigRef.current = next;
   };
 

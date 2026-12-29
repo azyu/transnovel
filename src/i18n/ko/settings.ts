@@ -354,6 +354,7 @@ export const settingsMessages = {
       availableModels: '사용 가능한 모델',
       fallback: {
         unsupported: '이 제공자는 온라인 모델 조회를 지원하지 않습니다.',
+        keyPending: '새 API 키가 저장된 뒤에 온라인 모델 목록을 조회할 수 있습니다.',
         noKey: 'API 키가 없어 온라인 모델 목록을 조회하지 않았습니다.',
         empty: '온라인 조회 결과에 모델이 없습니다.',
         failed: '온라인 모델 목록을 가져오지 못했습니다.',

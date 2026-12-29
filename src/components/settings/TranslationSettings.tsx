@@ -27,6 +27,8 @@ export const TranslationSettings: React.FC = () => {
   const settingsMessages = useSettingsMessages();
   const translationMessages = settingsMessages.translation;
 
+  /** For handlers that end after a later render. */
+  const isLoadedRef = useRef(false);
   /** Edits made before the load ended. A stored value replaces them on the screen. */
   const earlyEditsRef = useRef(new Map<string, string>());
 
@@ -57,6 +59,7 @@ export const TranslationSettings: React.FC = () => {
         for (const [key, value] of earlyEditsRef.current) {
           if (!settings.some((s) => s.key === key)) translationDraft.edit(key, value);
         }
+        isLoadedRef.current = true;
         setIsLoaded(true);
       } catch (error) {
         console.error('Failed to load settings:', error);
@@ -70,7 +73,7 @@ export const TranslationSettings: React.FC = () => {
 
   // A screen whose load failed shows defaults, which must not replace the stored values.
   const record = (key: string, value: string) => {
-    if (isLoaded) translationDraft.edit(key, value);
+    if (isLoadedRef.current) translationDraft.edit(key, value);
     else earlyEditsRef.current.set(key, value);
   };
   const changeSystemPrompt = (value: string) => {

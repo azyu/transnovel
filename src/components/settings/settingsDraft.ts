@@ -22,6 +22,8 @@ export class SettingsDraft {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private saving = false;
   private saveAgain = false;
+  /** Changes with each discard, so a save that still runs then does not touch later edits. */
+  private generation = 0;
 
   constructor(owner: Extract<AutosaveOwner, 'translation' | 'view'>, delayMs: number, onStored = () => {}) {
     this.owner = owner;
@@ -33,7 +35,14 @@ export class SettingsDraft {
   async load(): Promise<SettingEntry[]> {
     // A save can end while the read runs, after the read took the older value.
     const editsBefore = new Map(this.edits);
-    const settings = await invoke<SettingEntry[]>('get_settings');
+    let settings: SettingEntry[];
+    try {
+      settings = await invoke<SettingEntry[]>('get_settings');
+    } catch (error) {
+      // The screen now shows defaults. They belong to no known revision.
+      if (this.edits.size === 0) this.revision = undefined;
+      throw error;
+    }
     const revision = getResetRevision(settings);
     if (revision !== this.revision) {
       this.discard();
@@ -77,6 +86,7 @@ export class SettingsDraft {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.saveAgain = false;
+    this.generation += 1;
     this.edits.clear();
     this.setStatus('idle');
   }
@@ -87,13 +97,22 @@ export class SettingsDraft {
     this.saving = true;
     this.setStatus('saving');
     const sent = [...this.edits];
-    const resetRevision = this.revision;
+    const { generation, revision: resetRevision } = this;
     // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
     const results = await Promise.allSettled(
       sent.map(([key, value]) => invoke('set_setting', { resetRevision, key, value })),
     );
     this.saving = false;
+    if (generation === this.generation) this.settle(sent, results);
+    else this.setStatus(this.edits.size === 0 ? 'idle' : 'dirty');
 
+    if (this.saveAgain) {
+      this.saveAgain = false;
+      this.save();
+    }
+  }
+
+  private settle(sent: [string, string][], results: PromiseSettledResult<unknown>[]): void {
     results.forEach((result, index) => {
       const [key, value] = sent[index];
       if (result.status === 'fulfilled' && this.edits.get(key) === value) this.edits.delete(key);
@@ -112,11 +131,6 @@ export class SettingsDraft {
     }
     if (this.edits.size === 0) this.setStatus(failure ? 'idle' : 'saved');
     else this.setStatus(failure ? 'failed' : 'dirty');
-
-    if (this.saveAgain) {
-      this.saveAgain = false;
-      this.save();
-    }
   }
 
   private setStatus(status: AutosaveStatus): void {

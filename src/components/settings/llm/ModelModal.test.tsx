@@ -480,6 +480,8 @@ describe('ModelModal', () => {
     it.each([
       ['an empty result', {}, `${labels.empty} ${labels.builtInList}`],
       ['a missing key', { apiKeyConfigured: false }, `${labels.noKey} ${labels.builtInList}`],
+      ['a key that is not saved yet', { keyRevision: 1 }, `${labels.keyPending} ${labels.typeModelId}`],
+      ['an empty OAuth result', { type: 'openai-oauth', apiKeyConfigured: false }, `${labels.empty} ${labels.builtInList}`],
       ['a provider without lookup', { type: 'anthropic' }, `${labels.unsupported} ${labels.builtInList}`],
       ['a custom provider without a list', { type: 'custom' }, `${labels.empty} ${labels.typeModelId}`],
     ] as [string, Partial<ProviderConfig>, string][])('names %s', async (_, provider, notice) => {

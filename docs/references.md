@@ -502,8 +502,8 @@ the component. Therefore the screen shows them again when it reopens. The next e
 load drops them if the `reset_revision` changed, and drops LLM edits if `config.yaml` manages the settings. They do not
 survive an app restart.
 
-The model form names the reason when its list is the built-in one: no lookup support, no API key, an empty result or a failed
-lookup.
+The model form names the reason when its list does not come from the provider: no lookup support, no API key, a key that is
+not saved yet, an empty result or a failed lookup.
 
 Changing the type of a new provider clears the key and starts a new draft with a fresh ID.
 `prepare_openai_oauth_login` returns a webview resource ID before the browser opens. The screen passes it
