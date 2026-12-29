@@ -90,6 +90,9 @@ export const LLMSettings: React.FC = () => {
     shownRef.current = { providers, modalOpen: providerModalOpen || modelModalOpen };
   }, [providers, providerModalOpen, modelModalOpen]);
 
+  /** The view of the last save, while an open form keeps it off the screen. */
+  const heldViewRef = useRef<SettingsView | null>(null);
+
   const applyView = useCallback((settings: SettingsView) => {
     const view = readView(settings);
     setLlmConfigManaged(view.managed);
@@ -105,6 +108,7 @@ export const LLMSettings: React.FC = () => {
     const edits = editsRef.current;
     if (edits.isEmpty) return;
     editsRef.current = new PendingEdits();
+    heldViewRef.current = null;
     // Keys are looked up when the save runs, for the revisions of these edits only.
     const { providers: changedProviders, revisions } = pendingKeys.payload([...edits.providers.changed.values()]);
 
@@ -136,7 +140,8 @@ export const LLMSettings: React.FC = () => {
       // The view also holds what another app instance changed and what a deletion removed.
       applyView(view);
     } else {
-      // A later edit or an open form stays on the screen.
+      // A later edit or an open form stays on the screen. The save of a later edit returns a newer view.
+      if (editsRef.current.isEmpty) heldViewRef.current = view;
       setProviders((current) => markKeysSaved(current, revisions));
     }
     window.dispatchEvent(new Event('settings-changed'));
@@ -188,6 +193,12 @@ export const LLMSettings: React.FC = () => {
       active = false;
     };
   }, [applyView]);
+
+  const showHeldView = () => {
+    const view = heldViewRef.current;
+    heldViewRef.current = null;
+    if (view && editsRef.current.isEmpty) applyView(view);
+  };
 
   const handleAddProvider = () => {
     setEditingProviderId(null);
@@ -422,7 +433,10 @@ export const LLMSettings: React.FC = () => {
 
       <ProviderModal
         isOpen={providerModalOpen}
-        onClose={() => setProviderModalOpen(false)}
+        onClose={() => {
+          setProviderModalOpen(false);
+          showHeldView();
+        }}
         onSave={handleSaveProvider}
         editingProvider={editingProvider}
         disabled={isLocked}
@@ -430,7 +444,10 @@ export const LLMSettings: React.FC = () => {
 
       <ModelModal
         isOpen={modelModalOpen}
-        onClose={() => setModelModalOpen(false)}
+        onClose={() => {
+          setModelModalOpen(false);
+          showHeldView();
+        }}
         onSave={handleSaveModel}
         editingModel={editingModel}
         providers={providers}

@@ -18,10 +18,12 @@ class ListEdits<T extends { id: string }> {
     return this.changed.size === 0 && this.removed.size === 0;
   }
 
-  /** Adds older edits of entries without a later edit. */
+  /** Adds older edits of entries without a later edit. The order stays the order of the first edit. */
   addOlder(older: ListEdits<T>): void {
-    for (const [id, entry] of older.changed) {
-      if (!this.changed.has(id) && !this.removed.has(id)) this.changed.set(id, entry);
+    const later = [...this.changed];
+    this.changed.clear();
+    for (const [id, entry] of [...older.changed, ...later]) {
+      if (!this.removed.has(id)) this.changed.set(id, entry);
     }
     for (const id of older.removed) if (!this.changed.has(id)) this.removed.add(id);
   }

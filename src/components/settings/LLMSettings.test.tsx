@@ -1437,6 +1437,35 @@ describe('LLMSettings', () => {
       expect(stored.active_model_id).toBe('m-2');
     });
 
+    it('shows the view of a save that ended behind an open form after the form closes', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await advance(300);
+      stored.active_model_id = 'm-2';
+      await act(async () => {
+        (container.querySelector('button[aria-label="Bee 수정"]') as HTMLButtonElement).click();
+      });
+      await settle(providerSaves[0]);
+      await act(async () => (providerModalProps as unknown as { onClose: () => void }).onClose());
+
+      // The screen shows m-2 as active, so a click on m-1 is a new selection.
+      await clickModel('m-1');
+      await advance(300);
+      expect(stored.active_model_id).toBe('m-1');
+    });
+
+    it('keeps the order of added models when a failed save is sent again', async () => {
+      await open();
+      await renameProvider();
+      await saveModel('m-a', 'p-old');
+      await advance(300);
+      await saveModel('m-b', 'p-old');
+      await settle(providerSaves[0], 'fail');
+      await advance(300);
+      expect(lastChanges().models?.changed.map(({ id }) => id)).toEqual(['m-a', 'm-b']);
+    });
+
     it('keeps an edit made while a save runs', async () => {
       await open();
       await renameProvider();
