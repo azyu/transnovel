@@ -40,6 +40,9 @@ describe('watchlist helpers', () => {
     ['https://kakuyomu.jp/users/42', null],
     ['https://kakuyomu.jp.example.com/works/42', null],
     ['https://example.com/?url=https://kakuyomu.jp/works/42', null],
+    ['https://kakuyomu.jp/works/42/episodes/1/extra', null],
+    ['https://kakuyomu.jp/works/42/reviews', null],
+    ['https://kakuyomu.jp/works/42/episodes/1/?ref=list#part', '42'],
     ['not a url', null],
   ])('reads the Kakuyomu work ID of %s', (url, workId) => {
     expect(getKakuyomuWorkId(url)).toBe(workId);
