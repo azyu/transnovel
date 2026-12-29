@@ -173,6 +173,7 @@ async fn listener_checks_auth_before_parsing_and_rotates_access_on_restart() {
         "open_url",
         "web_server_status",
         "set_setting",
+        "save_llm_settings",
         "export_novel",
     ] {
         let denied = post(name).send().await.unwrap();

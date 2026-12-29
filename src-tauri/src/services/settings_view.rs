@@ -36,6 +36,8 @@ const NO_STORED_KEY: &str = "저장된 API 키를 찾을 수 없습니다. 프�
 const NO_BASE_URL: &str =
     "Base URL이 저장되지 않은 프로바이더입니다. 프로바이더 설정을 확인해주세요.";
 const BLANK_KEY: &str = "API 키에 공백만 입력할 수 없습니다.";
+const INVALID_LIST: &str = "저장할 설정 목록의 형식이 올바르지 않습니다.";
+const UNREADABLE_LIST: &str = "저장된 설정 목록을 읽을 수 없어 덮어쓰지 않았습니다.";
 const UNREADABLE_PROVIDERS: &str = "저장된 프로바이더 설정을 읽을 수 없어 덮어쓰지 않았습니다.";
 
 /// Reduces the effective settings to the frontend contract: only [`FRONTEND_KEYS`], providers
@@ -211,7 +213,7 @@ pub(crate) fn stored_providers(current: Option<&str>) -> Result<Vec<Value>, Stri
 
 /// Keeps the stored legacy models (see [`migrate_legacy_model_list`]) in a frontend `llm_models`
 /// save. The view sends them without `providerId` and without their keys; an entry with the same
-/// id and no `providerId` keeps the stored entry. A model left out of the save is removed.
+/// id and no `providerId` keeps the stored entry.
 pub(crate) fn keep_legacy_models(incoming: &str, current: Option<&str>) -> Result<String, String> {
     let current: Vec<Value> = current
         .map(serde_json::from_str)
@@ -241,6 +243,47 @@ pub(crate) fn keep_legacy_models(incoming: &str, current: Option<&str>) -> Resul
         return Ok(incoming.to_string());
     }
     Ok(Value::Array(models).to_string())
+}
+
+fn entry_id(entry: &Value) -> Option<&str> {
+    entry.get("id").and_then(Value::as_str)
+}
+
+pub(crate) fn entry_ids(entries: &[Value]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(entry_id)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Applies a frontend save to the stored list: removes `removed_ids`, replaces the stored entries
+/// with the id of a `changed` entry and appends the new ones. Every other stored entry stays.
+pub(crate) fn apply_list_changes(
+    changed: &str,
+    removed_ids: &[String],
+    current: Option<&str>,
+) -> Result<String, String> {
+    let changed: Vec<Value> = serde_json::from_str(changed).map_err(|_| INVALID_LIST)?;
+    if changed
+        .iter()
+        .any(|e| entry_id(e).is_none_or(str::is_empty))
+    {
+        return Err(INVALID_LIST.to_string());
+    }
+    let mut entries: Vec<Value> = current
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| UNREADABLE_LIST)?
+        .unwrap_or_default();
+    entries.retain(|e| entry_id(e).is_none_or(|id| !removed_ids.iter().any(|r| r == id)));
+    for entry in changed {
+        match entries.iter_mut().find(|e| entry_id(e) == entry_id(&entry)) {
+            Some(stored) => *stored = entry,
+            None => entries.push(entry),
+        }
+    }
+    Ok(Value::Array(entries).to_string())
 }
 
 /// Moves the models of the format before providers existed (each with `providerType`, `apiKey`

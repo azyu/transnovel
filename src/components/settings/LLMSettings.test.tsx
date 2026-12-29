@@ -35,6 +35,41 @@ vi.mock('./llm/ModelModal', () => ({
   },
 }));
 
+type Entry = Record<string, unknown> & { id: string };
+type Changes = {
+  providers?: { changed: Entry[]; removedIds: string[] };
+  models?: { changed: Entry[]; removedIds: string[] };
+  activeModelId?: string;
+  useStreaming?: boolean;
+};
+const changesOf = (args: unknown) => (args as { changes: Changes }).changes;
+
+/** `save_llm_settings` of the backend, applied to its settings view. */
+const applyChanges = (view: Record<string, string>, changes: Changes) => {
+  const merge = (key: string, list: Changes['providers']) => {
+    let entries = JSON.parse(view[key] ?? '[]') as Entry[];
+    entries = entries.filter(({ id }) => !list?.removedIds.includes(id));
+    for (const { apiKey, ...entry } of list?.changed ?? []) {
+      const index = entries.findIndex(({ id }) => id === entry.id);
+      const saved = key === 'llm_providers'
+        ? { ...entry, apiKeyConfigured: Boolean(apiKey) || Boolean(entry.apiKeyConfigured) }
+        : entry;
+      if (index >= 0) entries[index] = saved;
+      else entries.push(saved);
+    }
+    return entries;
+  };
+  const models = merge('llm_models', changes.models).filter(
+    ({ providerId }) => !changes.providers?.removedIds.includes(providerId as string),
+  );
+  view.llm_providers = JSON.stringify(merge('llm_providers', changes.providers));
+  view.llm_models = JSON.stringify(models);
+  const exists = (id?: string) => models.some((model) => model.id === id);
+  view.active_model_id = [changes.activeModelId, view.active_model_id, models[0]?.id].find(exists) ?? '';
+  if (changes.useStreaming !== undefined) view.use_streaming = String(changes.useStreaming);
+};
+const toSettings = (view: Record<string, string>) => Object.entries(view).map(([key, value]) => ({ key, value }));
+
 describe('LLMSettings', () => {
   const invokeMock = vi.mocked(invoke);
   let container: HTMLDivElement;
@@ -145,7 +180,7 @@ describe('LLMSettings', () => {
     expect(addProviderButtonAfterLoad).toBeTruthy();
     expect(addProviderButtonAfterLoad).toBeDisabled();
 
-    const setSettingCallsBeforeUnmount = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
+    const setSettingCallsBeforeUnmount = invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings');
     expect(setSettingCallsBeforeUnmount).toHaveLength(0);
 
     await act(async () => {
@@ -156,7 +191,7 @@ describe('LLMSettings', () => {
       vi.runOnlyPendingTimers();
     });
 
-    const setSettingCallsAfterUnmount = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
+    const setSettingCallsAfterUnmount = invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings');
     expect(setSettingCallsAfterUnmount).toHaveLength(0);
   });
 
@@ -478,9 +513,7 @@ describe('LLMSettings', () => {
 
     const activeModelSaveCalls = invokeMock.mock.calls.filter(
       ([command, payload]) =>
-        command === 'set_setting'
-        && (payload as { key?: string; value?: string } | undefined)?.key === 'active_model_id'
-        && (payload as { key?: string; value?: string } | undefined)?.value === 'model-2',
+        command === 'save_llm_settings' && changesOf(payload).activeModelId === 'model-2',
     );
     expect(activeModelSaveCalls).toHaveLength(0);
   });
@@ -585,7 +618,7 @@ describe('LLMSettings', () => {
     },
   );
 
-  it('saves the loaded provider view without inventing a key', async () => {
+  it('saves only the setting that the user changed', async () => {
     vi.useFakeTimers();
     const viewProviders = [
       { id: 'p-saved', type: 'gemini', name: 'Saved', baseUrl: '', apiKeyConfigured: true },
@@ -598,6 +631,9 @@ describe('LLMSettings', () => {
           { key: 'llm_models', value: '[]' },
           { key: 'use_streaming', value: 'false' },
         ];
+      }
+      if (command === 'save_llm_settings') {
+        return [{ key: 'llm_providers', value: JSON.stringify(viewProviders) }, { key: 'use_streaming', value: 'true' }];
       }
       return undefined;
     });
@@ -616,11 +652,10 @@ describe('LLMSettings', () => {
       await Promise.resolve();
     });
 
-    const providerSave = invokeMock.mock.calls.find(
-      ([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers',
-    );
-    expect(providerSave).toBeTruthy();
-    expect(JSON.parse((providerSave![1] as { value: string }).value)).toEqual(viewProviders);
+    const saves = invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings');
+    expect(saves.map(([, args]) => args)).toEqual([
+      { resetRevision: undefined, changes: { useStreaming: true } },
+    ]);
     expect(container.textContent).toContain('••••••••');
   });
 
@@ -646,12 +681,15 @@ describe('LLMSettings', () => {
 
     const providerSaves = () =>
       invokeMock.mock.calls
-        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers')
-        .map(([, args]) => JSON.parse((args as { value: string }).value) as Record<string, unknown>[]);
+        .filter(([command, args]) => command === 'save_llm_settings' && changesOf(args).providers)
+        .map(([, args]) => changesOf(args).providers!.changed);
 
     const runSession = async (failKeySave: boolean) => {
       vi.useFakeTimers();
       let failNext = failKeySave;
+      const view: Record<string, string> = {
+        llm_providers: JSON.stringify([{ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: false }]),
+      };
       invokeMock.mockImplementation(async (command: string, args?: unknown) => {
         if (command === 'get_settings') {
           return [
@@ -662,10 +700,13 @@ describe('LLMSettings', () => {
             { key: 'llm_models', value: '[]' },
           ];
         }
-        const value = (args as { key?: string; value?: string } | undefined)?.value ?? '';
-        if (command === 'set_setting' && failNext && value.includes('fake-typed-157')) {
-          failNext = false;
-          throw new Error('database is locked');
+        if (command === 'save_llm_settings') {
+          if (failNext && JSON.stringify(args).includes('fake-typed-157')) {
+            failNext = false;
+            throw new Error('database is locked');
+          }
+          applyChanges(view, changesOf(args));
+          return toSettings(view);
         }
         return undefined;
       });
@@ -688,22 +729,15 @@ describe('LLMSettings', () => {
 
     it('is sent once and only the configured status stays after the save succeeds', async () => {
       const saves = await runSession(false);
-      const withKey = saves.filter((providers) => providers.some((p) => 'apiKey' in p));
-      expect(withKey).toHaveLength(1);
-      expect(withKey[0][0]).toMatchObject({ id: 'p-g', apiKey: 'fake-typed-157' });
-      const last = saves[saves.length - 1];
-      expect(saves.indexOf(withKey[0])).toBeLessThan(saves.length - 1);
-      expect(last[0]).toEqual({ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: true });
+      expect(saves).toHaveLength(1);
+      expect(saves[0]).toEqual([typedProvider]);
       expect(container.textContent).toContain('••••••••');
     });
 
     it('is sent again by the next save after a failed save', async () => {
       const saves = await runSession(true);
-      const withKey = saves.filter((providers) => providers.some((p) => p.apiKey === 'fake-typed-157'));
-      expect(withKey.length).toBeGreaterThanOrEqual(2);
-      const last = saves[saves.length - 1];
-      expect(last[0]).toMatchObject({ apiKeyConfigured: true });
-      expect(last[0]).not.toHaveProperty('apiKey');
+      expect(saves).toEqual([[typedProvider], [typedProvider]]);
+      expect(container.textContent).toContain('••••••••');
     });
   });
 
@@ -724,8 +758,8 @@ describe('LLMSettings', () => {
       };
     const providerSaves = () =>
       invokeMock.mock.calls
-        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers')
-        .map(([, args]) => (JSON.parse((args as { value: string }).value) as Record<string, unknown>[])[0]);
+        .filter(([command, args]) => command === 'save_llm_settings' && changesOf(args).providers)
+        .map(([, args]) => changesOf(args).providers!.changed[0]);
 
     let inFlight = 0;
     let maxInFlight = 0;
@@ -744,6 +778,9 @@ describe('LLMSettings', () => {
       maxInFlight = 0;
       const pending: Deferred[] = [];
       outstanding = pending;
+      const view: Record<string, string> = {
+        llm_providers: JSON.stringify([{ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: false }]),
+      };
       invokeMock.mockImplementation((command: string, args?: unknown) => {
         if (command === 'get_settings') {
           return Promise.resolve([
@@ -754,10 +791,14 @@ describe('LLMSettings', () => {
             { key: 'llm_models', value: '[]' },
           ]);
         }
-        if (command === 'set_setting' && (args as { key: string }).key === 'llm_providers') {
+        if (command === 'save_llm_settings' && !changesOf(args).providers) {
+          applyChanges(view, changesOf(args));
+          return Promise.resolve(toSettings(view));
+        }
+        if (command === 'save_llm_settings') {
           inFlight += 1;
           maxInFlight = Math.max(maxInFlight, inFlight);
-          return new Promise<void>((resolve, reject) => {
+          return new Promise((resolve, reject) => {
             let settled = false;
             const done = () => {
               if (settled) return false;
@@ -767,7 +808,9 @@ describe('LLMSettings', () => {
             };
             pending.push({
               resolve: () => {
-                if (done()) resolve();
+                if (!done()) return;
+                applyChanges(view, changesOf(args));
+                resolve(toSettings(view));
               },
               reject: (error) => {
                 if (done()) reject(error);
@@ -856,10 +899,8 @@ describe('LLMSettings', () => {
       await finishAll(pending, 2);
 
       expect(modal().editingProvider ?? null).toBeNull();
-      const last = providerSaves().at(-1)!;
-      expect(last).not.toHaveProperty('apiKey');
-      expect(last).toMatchObject({ apiKeyConfigured: true });
-      expect(JSON.stringify(providerSaves().slice(-1))).not.toContain('fake-first-157');
+      expect(providerSaves()).toHaveLength(2);
+      expect(container.textContent).toContain('••••••••');
     });
 
     it('keeps the key after a failed save and sends it with the next metadata edit', async () => {
@@ -884,8 +925,8 @@ describe('LLMSettings', () => {
     };
     const streamingSaves = () =>
       invokeMock.mock.calls
-        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'use_streaming')
-        .map(([, args]) => (args as { value: string }).value);
+        .filter(([command, args]) => command === 'save_llm_settings' && changesOf(args).useStreaming !== undefined)
+        .map(([, args]) => String(changesOf(args).useStreaming));
 
     it('runs one provider save at a time and an unrelated edit does not resend the key', async () => {
       const pending = await start();
@@ -896,11 +937,9 @@ describe('LLMSettings', () => {
       expect(providerSaves()).toHaveLength(savesBefore);
 
       await finish(pending[0]);
-      expect(providerSaves().length).toBeGreaterThan(savesBefore);
-      await finishAll(pending, 1);
       expect(maxInFlight).toBe(1);
-      for (const saved of providerSaves().slice(savesBefore)) expect(saved).not.toHaveProperty('apiKey');
-      expect(providerSaves().at(-1)).toMatchObject({ apiKeyConfigured: true });
+      expect(providerSaves()).toHaveLength(savesBefore);
+      expect(container.textContent).toContain('••••••••');
       expect(streamingSaves().at(-1)).toBe('false');
     });
 
@@ -916,13 +955,13 @@ describe('LLMSettings', () => {
       expect(later[0]).toMatchObject({ apiKey: 'fake-second-157' });
       await finishAll(pending, 1);
       expect(maxInFlight).toBe(1);
-      expect(JSON.stringify(providerSaves().slice(savesBefore))).not.toContain('fake-first-157');
-      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+      expect(providerSaves()).toHaveLength(savesBefore + 1);
     });
 
     it('lets Reset All wait for the running save and hold the next one', async () => {
       const pending = await start();
       await saveFromModal({ apiKey: 'fake-typed-157' });
+      await saveFromModal({ name: 'Renamed' });
       await toggleStreaming();
       const savesBefore = providerSaves().length;
 
@@ -986,14 +1025,14 @@ describe('LLMSettings', () => {
       await saveFromModal({ apiKey: 'fake-typed-157' });
       await finishAll(pending, 0);
 
-      expect(providerSaves().slice(savesBefore)[0]).toMatchObject({ apiKey: 'fake-typed-157' });
-      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+      expect(providerSaves()).toHaveLength(savesBefore + 1);
+      expect(providerSaves().at(-1)).toMatchObject({ apiKey: 'fake-typed-157' });
       expect(providerSaves().at(-1)).not.toHaveProperty('keyRevision');
     });
   });
 
   describe('when Settings is reopened during a save', () => {
-    type Save = { key: string; value: string; commit: () => void; fail: () => void };
+    type Save = { changed: Entry[]; removedIds: string[]; commit: () => void; fail: () => void };
 
     let stored: Record<string, string>;
     let providerSaves: Save[];
@@ -1015,24 +1054,21 @@ describe('LLMSettings', () => {
         if (command === 'get_settings') {
           return Promise.resolve(Object.entries(stored).map(([key, value]) => ({ key, value })));
         }
-        if (command !== 'set_setting') return Promise.resolve(undefined);
-        const { key, value } = args as { key: string; value: string };
-        if (key !== 'llm_providers') {
-          stored[key] = value;
-          return Promise.resolve(undefined);
-        }
-        return new Promise<void>((resolve, reject) => {
+        if (command !== 'save_llm_settings') return Promise.resolve(undefined);
+        const changes = changesOf(args);
+        const commit = () => {
+          applyChanges(stored, changes);
+          return toSettings(stored);
+        };
+        if (!changes.providers) return Promise.resolve(commit());
+        return new Promise((resolve, reject) => {
+          let settled = false;
           providerSaves.push({
-            key,
-            value,
+            ...changes.providers!,
             commit: () => {
-              stored[key] = JSON.stringify(
-                (JSON.parse(value) as Record<string, unknown>[]).map(({ apiKey, ...provider }) => ({
-                  ...provider,
-                  apiKeyConfigured: Boolean(apiKey) || provider.apiKeyConfigured,
-                })),
-              );
-              resolve();
+              if (settled) return;
+              settled = true;
+              resolve(commit());
             },
             fail: () => reject(new Error('database is locked')),
           });
@@ -1067,6 +1103,13 @@ describe('LLMSettings', () => {
         (container.querySelector('button[role="switch"]') as HTMLButtonElement).click();
       });
     };
+    const renameProvider = async (name = 'Renamed') => {
+      await act(async () => {
+        (providerModalProps as unknown as { onSave: (provider: unknown) => void }).onSave({
+          id: 'p-old', type: 'gemini', name, baseUrl: '',
+        });
+      });
+    };
     const addProvider = async () => {
       await act(async () => {
         (providerModalProps as unknown as { onSave: (provider: unknown) => void }).onSave({
@@ -1083,7 +1126,7 @@ describe('LLMSettings', () => {
     /** Leaves one save running and a new provider with a key in the save that waits behind it. */
     const closeWithWaitingProvider = async () => {
       await open();
-      await toggleStreaming();
+      await renameProvider();
       await advance(300);
       expect(providerSaves).toHaveLength(1);
       await addProvider();
@@ -1097,7 +1140,7 @@ describe('LLMSettings', () => {
       // Both saves finish within the autosave delay of the reopened screen.
       await open();
       await settle(providerSaves[0]);
-      expect(JSON.parse(providerSaves[1].value)[1]).toMatchObject({ id: 'p-new', apiKey: 'fake-new-176' });
+      expect(providerSaves[1].changed).toEqual([expect.objectContaining({ id: 'p-new', apiKey: 'fake-new-176' })]);
       await settle(providerSaves[1]);
       await advance(1_000);
       for (const save of providerSaves.slice(2)) await settle(save);
@@ -1111,8 +1154,8 @@ describe('LLMSettings', () => {
 
       await toggleStreaming();
       await advance(300);
-      expect(providerSaves).toHaveLength(3);
-      expect(JSON.parse(providerSaves[2].value)).toHaveLength(2);
+      expect(stored.use_streaming).toBe('false');
+      expect(providerSaves).toHaveLength(2);
     });
 
     it('stays locked and does not load while a save of the closed screen runs or waits', async () => {
@@ -1135,13 +1178,12 @@ describe('LLMSettings', () => {
       await close();
       await open();
       await advance(1_000);
-      expect(commands).not.toContain('set_setting');
+      expect(commands).not.toContain('save_llm_settings');
 
       await toggleStreaming();
       await advance(300);
-      expect(providerSaves).toHaveLength(1);
+      expect(providerSaves).toHaveLength(0);
       expect(stored.use_streaming).toBe('false');
-      await settle(providerSaves[0]);
 
       // Back to the loaded value, which is no longer the stored one.
       await toggleStreaming();
@@ -1157,9 +1199,295 @@ describe('LLMSettings', () => {
         for (const save of providerSaves) save.commit();
       }
       const saveCount = providerSaves.length;
-      expect(saveCount).toBeLessThanOrEqual(2);
+      expect(saveCount).toBe(1);
       await advance(3_000);
       expect(providerSaves).toHaveLength(saveCount);
+    });
+
+    it('keeps what another app instance stored after this screen loaded', async () => {
+      const other = { id: 'p-other', type: 'gemini', name: 'Other', baseUrl: '', apiKeyConfigured: true };
+      await open();
+      stored.llm_providers = JSON.stringify([...storedProviders(), other]);
+      stored.llm_models = JSON.stringify([{ id: 'm-other', name: 'M', providerId: 'p-other', modelId: 'g' }]);
+      stored.active_model_id = 'm-other';
+
+      await toggleStreaming();
+      await advance(300);
+      for (const save of providerSaves) await settle(save);
+      expect(stored.use_streaming).toBe('false');
+
+      await addProvider();
+      await advance(300);
+      await settle(providerSaves[providerSaves.length - 1]);
+      await act(async () => {
+        (container.querySelector('button[aria-label="Old 삭제"]') as HTMLButtonElement).click();
+      });
+      await advance(300);
+      await settle(providerSaves[providerSaves.length - 1]);
+
+      expect(storedProviders().map(({ id }) => id)).toEqual(['p-other', 'p-new']);
+      expect(stored.llm_models).toContain('m-other');
+      expect(stored.active_model_id).toBe('m-other');
+      // The saved view also shows them.
+      expect(container.textContent).toContain('Other');
+    });
+
+    it.each(['provider', 'model'])(
+      'leaves the active model and moved models to the backend when a %s is deleted',
+      async (deleted) => {
+        const model = (id: string, providerId: string) => ({ id, name: id, providerId, modelId: 'g' });
+        stored.llm_providers = JSON.stringify([
+          ...storedProviders(),
+          { id: 'p-keep', type: 'gemini', name: 'Keep', baseUrl: '', apiKeyConfigured: true },
+        ]);
+        stored.llm_models = JSON.stringify([model('m-1', 'p-old'), model('m-2', 'p-old'), model('m-3', 'p-keep')]);
+        stored.active_model_id = 'm-1';
+        await open();
+        // Another app instance moves m-2 to the other provider and selects it.
+        stored.llm_models = JSON.stringify([model('m-1', 'p-old'), model('m-2', 'p-keep'), model('m-3', 'p-keep')]);
+        stored.active_model_id = 'm-2';
+
+        await act(async () => {
+          (container.querySelector(`button[aria-label="${deleted === 'provider' ? 'Old' : 'm-1'} 삭제"]`) as HTMLButtonElement).click();
+        });
+        await advance(300);
+        for (const save of providerSaves) await settle(save);
+
+        const changes = invokeMock.mock.calls
+          .filter(([command]) => command === 'save_llm_settings')
+          .map(([, args]) => changesOf(args));
+        expect(changes).toEqual([
+          deleted === 'provider'
+            ? { providers: { changed: [], removedIds: ['p-old'] } }
+            : { models: { changed: [], removedIds: ['m-1'] } },
+        ]);
+        expect(stored.active_model_id).toBe('m-2');
+        expect(container.textContent).toContain('m-2');
+
+        // A click on a model is saved as the selection of the user.
+        await act(async () => {
+          Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('m-3'))!.click();
+        });
+        await advance(300);
+        expect(stored.active_model_id).toBe('m-3');
+      },
+    );
+
+    const saveModel = async (id: string, providerId: string) => {
+      await act(async () => {
+        (modelModalProps as unknown as { onSave: (model: unknown) => void }).onSave({
+          id, name: id, providerId, modelId: 'g',
+        });
+      });
+    };
+    const clickModel = async (id: string) => {
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes(id))!.click();
+      });
+    };
+    const deleteProvider = async (name: string) => {
+      await act(async () => {
+        (container.querySelector(`button[aria-label="${name} 삭제"]`) as HTMLButtonElement).click();
+      });
+    };
+    const seedModels = () => {
+      stored.llm_providers = JSON.stringify([
+        ...storedProviders(),
+        { id: 'p-b', type: 'gemini', name: 'Bee', baseUrl: '', apiKeyConfigured: true },
+      ]);
+      stored.llm_models = JSON.stringify([
+        { id: 'm-1', name: 'm-1', providerId: 'p-old', modelId: 'g' },
+        { id: 'm-2', name: 'm-2', providerId: 'p-old', modelId: 'g' },
+      ]);
+      stored.active_model_id = 'm-1';
+    };
+    const lastChanges = () =>
+      changesOf(invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings').at(-1)![1]);
+
+    it('keeps the selection of a new model while an older save waits', async () => {
+      seedModels();
+      await open();
+      await renameProvider('First');
+      await advance(300);
+      await renameProvider('Second');
+      await advance(300);
+      expect(providerSaves).toHaveLength(1);
+
+      // The waiting save starts before the save with the new model is due.
+      await saveModel('m-new', 'p-old');
+      await clickModel('m-new');
+      await settle(providerSaves[0]);
+      await settle(providerSaves[1]);
+      await advance(300);
+
+      expect(stored.llm_models).toContain('m-new');
+      expect(stored.active_model_id).toBe('m-new');
+    });
+
+    it('does not send a click on the active model with a later save', async () => {
+      seedModels();
+      await open();
+      await clickModel('m-1');
+      await advance(300);
+      stored.active_model_id = 'm-2';
+      await toggleStreaming();
+      await advance(300);
+      expect(lastChanges()).toEqual({ useStreaming: false });
+      expect(stored.active_model_id).toBe('m-2');
+    });
+
+    it('deletes a model that moved to the deleted provider before a save stored the move', async () => {
+      seedModels();
+      await open();
+      await saveModel('m-2', 'p-b');
+      await deleteProvider('Bee');
+      await advance(300);
+      await settle(providerSaves[0]);
+      expect(stored.llm_models).not.toContain('m-2');
+      expect(container.textContent).not.toContain('m-2');
+    });
+
+    it('leaves the models of a deleted provider to the backend when an earlier save runs', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await saveModel('m-new', 'p-b');
+      await advance(300);
+      await deleteProvider('Bee');
+      await settle(providerSaves[0]);
+      await advance(300);
+      expect(lastChanges()).toEqual({ providers: { changed: [], removedIds: ['p-b'] } });
+      await settle(providerSaves[1]);
+      expect(stored.llm_models).not.toContain('m-new');
+    });
+
+    it('does not delete what the view of a running save added when an older save waits', async () => {
+      await open();
+      await renameProvider();
+      await advance(300);
+      stored.llm_providers = JSON.stringify([
+        ...storedProviders(),
+        { id: 'p-other', type: 'gemini', name: 'Other', baseUrl: '', apiKeyConfigured: true },
+      ]);
+      // Back to the first value, so the screen shows what the running save sent.
+      await toggleStreaming();
+      await toggleStreaming();
+      await advance(300);
+      await settle(providerSaves[0]);
+      await advance(300);
+      for (const save of providerSaves) await settle(save);
+
+      // A deletion followed by an addition would restore the entry without its key.
+      expect(providerSaves.flatMap(({ removedIds }) => removedIds)).toEqual([]);
+      expect(storedProviders().map(({ id }) => id)).toEqual(['p-old', 'p-other']);
+      expect(container.textContent).toContain('Other');
+    });
+
+    it('sends a selection once when another edit waits behind its save', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await clickModel('m-2');
+      await advance(300);
+      await toggleStreaming();
+      await advance(300);
+      await settle(providerSaves[0]);
+      expect(lastChanges()).toEqual({ useStreaming: false });
+      // The view of the last save is shown, also after a save that ended behind a later edit.
+      stored.active_model_id = 'm-1';
+      await toggleStreaming();
+      await advance(300);
+      expect(container.textContent).toContain('Renamed');
+      expect(lastChanges()).toEqual({ useStreaming: true });
+      expect(stored.active_model_id).toBe('m-1');
+    });
+
+    it('deletes a model that the user deleted before its provider, after a failed save', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await deleteProvider('m-2');
+      await advance(300);
+      await settle(providerSaves[0], 'fail');
+      // Another app instance moves the model.
+      stored.llm_models = stored.llm_models.replace('"id":"m-2","name":"m-2","providerId":"p-old"', '"id":"m-2","name":"m-2","providerId":"p-b"');
+      await deleteProvider('Renamed');
+      await advance(300);
+      await settle(providerSaves[1]);
+      expect(stored.llm_models).toBe('[]');
+    });
+
+    it('sends the edits of a failed save again, below the later edits', async () => {
+      seedModels();
+      await open();
+      await renameProvider('First');
+      await clickModel('m-2');
+      await saveModel('m-3', 'p-b');
+      await advance(300);
+      await renameProvider('Second');
+      await deleteProvider('Bee');
+      await settle(providerSaves[0], 'fail');
+      await advance(300);
+      expect(lastChanges()).toEqual({
+        providers: { changed: [expect.objectContaining({ id: 'p-old', name: 'Second' })], removedIds: ['p-b'] },
+        models: { changed: [], removedIds: ['m-3'] },
+        activeModelId: 'm-2',
+      });
+      await settle(providerSaves[1]);
+      expect(stored.active_model_id).toBe('m-2');
+    });
+
+    it('shows the view of a save that ended behind an open form after the form closes', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await advance(300);
+      stored.active_model_id = 'm-2';
+      await act(async () => {
+        (container.querySelector('button[aria-label="Bee 수정"]') as HTMLButtonElement).click();
+      });
+      await settle(providerSaves[0]);
+      await act(async () => (providerModalProps as unknown as { onClose: () => void }).onClose());
+
+      // The screen shows m-2 as active, so a click on m-1 is a new selection.
+      await clickModel('m-1');
+      await advance(300);
+      expect(stored.active_model_id).toBe('m-1');
+    });
+
+    it('keeps the order of added models when a failed save is sent again', async () => {
+      await open();
+      await renameProvider();
+      await saveModel('m-a', 'p-old');
+      await advance(300);
+      await saveModel('m-b', 'p-old');
+      await settle(providerSaves[0], 'fail');
+      await advance(300);
+      expect(lastChanges().models?.changed.map(({ id }) => id)).toEqual(['m-a', 'm-b']);
+    });
+
+    it('keeps an edit made while a save runs', async () => {
+      await open();
+      await renameProvider();
+      await advance(300);
+      await toggleStreaming();
+      await settle(providerSaves[0]);
+      expect(container.querySelector('button[role="switch"]')).toHaveAttribute('aria-checked', 'false');
+      await advance(300);
+      expect(stored.use_streaming).toBe('false');
+      expect(storedProviders()[0]).toMatchObject({ name: 'Renamed' });
+      expect(providerSaves).toHaveLength(1);
+    });
+
+    it('removes a provider that was added and deleted before a save stored it', async () => {
+      await open();
+      await addProvider();
+      await act(async () => {
+        (container.querySelector('button[aria-label="New 삭제"]') as HTMLButtonElement).click();
+      });
+      await advance(300);
+      expect(providerSaves).toHaveLength(1);
+      expect(providerSaves[0]).toMatchObject({ changed: [], removedIds: ['p-new'] });
     });
 
     it('reports a failed save of the closed screen and then loads the stored settings', async () => {

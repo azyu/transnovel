@@ -47,7 +47,17 @@ async fn frontend_settings_with_pool(
     pool: &Pool<Sqlite>,
     config_path: Option<&std::path::Path>,
 ) -> Result<Vec<Setting>, String> {
-    let (settings, revision) = settings_snapshot(pool).await?;
+    frontend_settings(pool, config_path).await
+}
+
+async fn frontend_settings<'e, E>(
+    executor: E,
+    config_path: Option<&std::path::Path>,
+) -> Result<Vec<Setting>, String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let (settings, revision) = settings_snapshot(executor).await?;
     let mut settings = llm_config::load_effective_settings_at_path(settings, config_path)?;
     add_reset_revision(&mut settings, revision);
     Ok(settings_view::for_frontend(settings))
@@ -66,8 +76,11 @@ async fn settings_or_defaults(pool: &Pool<Sqlite>) -> Result<Vec<Setting>, Strin
     Ok(settings_snapshot(pool).await?.0)
 }
 
-async fn settings_snapshot(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<String>), String> {
-    let (mut settings, revision) = read_settings_rows(pool).await?;
+async fn settings_snapshot<'e, E>(executor: E) -> Result<(Vec<Setting>, Option<String>), String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let (mut settings, revision) = read_settings_rows(executor).await?;
     if settings.is_empty() {
         settings = get_default_settings();
     }
@@ -75,9 +88,12 @@ async fn settings_snapshot(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<
 }
 
 /// Read the revision and the values in one SQLite snapshot so a reset cannot split them.
-async fn read_settings_rows(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<String>), String> {
+async fn read_settings_rows<'e, E>(executor: E) -> Result<(Vec<Setting>, Option<String>), String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     let rows = sqlx::query("SELECT key, value FROM settings")
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -127,6 +143,51 @@ pub async fn set_setting(
     save_setting(get_pool()?, &key, &value, reset_revision.as_deref()).await
 }
 
+/// Saves the edits of the LLM settings screen and returns the settings view after them.
+#[tauri::command]
+pub async fn save_llm_settings(
+    changes: LlmChanges,
+    reset_revision: Option<String>,
+) -> Result<Vec<Setting>, String> {
+    let config_path = llm_config::config_file_path().ok();
+    save_llm_changes(
+        get_pool()?,
+        &changes,
+        reset_revision.as_deref(),
+        config_path.as_deref(),
+    )
+    .await
+}
+
+/// The edits of one LLM settings screen. The lists hold changes and not the complete lists: another
+/// app instance can have changed the stored lists after the screen loaded them.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmChanges {
+    #[serde(default)]
+    providers: ListChanges,
+    #[serde(default)]
+    models: ListChanges,
+    /// A model that the user selected. Without it, the stored selection stays while its model exists.
+    active_model_id: Option<String>,
+    use_streaming: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListChanges {
+    /// Added and edited entries.
+    changed: Vec<serde_json::Value>,
+    removed_ids: Vec<String>,
+}
+
+impl ListChanges {
+    fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed_ids.is_empty()
+    }
+}
+
+/// Test shorthand: for the two lists, `value` holds the added and edited entries.
 #[cfg(test)]
 pub(crate) async fn set_setting_with_pool(
     pool: &Pool<Sqlite>,
@@ -135,7 +196,22 @@ pub(crate) async fn set_setting_with_pool(
 ) -> Result<(), String> {
     let revision =
         current_reset_revision(&mut *pool.acquire().await.map_err(|e| e.to_string())?).await?;
-    save_setting(pool, key, value, revision.as_deref()).await
+    if key != "llm_providers" && key != "llm_models" {
+        return save_setting(pool, key, value, revision.as_deref()).await;
+    }
+    let list = ListChanges {
+        changed: serde_json::from_str(value).map_err(|e| e.to_string())?,
+        removed_ids: Vec::new(),
+    };
+    let mut changes = LlmChanges::default();
+    if key == "llm_providers" {
+        changes.providers = list;
+    } else {
+        changes.models = list;
+    }
+    save_llm_changes(pool, &changes, revision.as_deref(), None)
+        .await
+        .map(drop)
 }
 
 pub(crate) async fn current_reset_revision(
@@ -148,6 +224,22 @@ pub(crate) async fn current_reset_revision(
         .map_err(|e| e.to_string())
 }
 
+/// Starts a settings write for values that were read at `reset_revision`.
+async fn begin_settings_write(
+    pool: &Pool<Sqlite>,
+    reset_revision: Option<&str>,
+) -> Result<sqlx::Transaction<'static, Sqlite>, String> {
+    // Another instance can finish Reset All while a settings tab has a debounced save pending.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    if current_reset_revision(&mut tx).await?.as_deref() != reset_revision {
+        return Err("다른 창에서 초기화했습니다. 설정을 다시 열어주세요.".into());
+    }
+    Ok(tx)
+}
+
 async fn save_setting(
     pool: &Pool<Sqlite>,
     key: &str,
@@ -157,31 +249,127 @@ async fn save_setting(
     if key == API_LOG_FENCE_KEY || key == "reset_revision" || work_lease::is_lease_key(key) {
         return Err("내부 설정은 변경할 수 없습니다.".into());
     }
-    // Another instance can finish Reset All while a settings tab has a debounced save pending.
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| e.to_string())?;
-    if current_reset_revision(&mut tx).await?.as_deref() != reset_revision {
-        return Err("다른 창에서 초기화했습니다. 설정을 다시 열어주세요.".into());
+    if key == "llm_providers" || key == "llm_models" {
+        return Err("프로바이더와 모델 목록은 변경된 항목으로만 저장할 수 있습니다.".into());
     }
-    if key != "llm_providers" && key != "llm_models" {
-        upsert_setting(&mut *tx, key, value).await?;
-        return tx.commit().await.map_err(|e| e.to_string());
-    }
-    let current: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-    let value = if key == "llm_models" {
-        settings_view::keep_legacy_models(value, current.as_deref())?
-    } else {
-        let value = settings_view::merge_provider_api_keys(value, current.as_deref())?;
-        openai_oauth::preserve_oauth_api_keys(&value, current.as_deref())
-    };
-    upsert_setting(&mut *tx, key, &value).await?;
+    let mut tx = begin_settings_write(pool, reset_revision).await?;
+    upsert_setting(&mut *tx, key, value).await?;
     tx.commit().await.map_err(|e| e.to_string())
+}
+
+/// Applies the edits to the stored values in one transaction. The references between providers,
+/// models and the active model are settled here, because only this transaction sees the current
+/// values:
+/// - A deleted provider takes its models with it.
+/// - An added or edited model whose provider no longer exists is dropped.
+/// - The active model is the selected one if it exists, or else the stored one, or else the first
+///   added model, or else the first model.
+async fn save_llm_changes(
+    pool: &Pool<Sqlite>,
+    changes: &LlmChanges,
+    reset_revision: Option<&str>,
+    config_path: Option<&std::path::Path>,
+) -> Result<Vec<Setting>, String> {
+    let mut tx = begin_settings_write(pool, reset_revision).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM settings
+         WHERE key IN ('llm_providers', 'llm_models', 'active_model_id')",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let stored = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let to_json =
+        |entries: &[serde_json::Value]| serde_json::to_string(entries).map_err(|e| e.to_string());
+
+    let mut providers = stored("llm_providers").map(str::to_string);
+    if !changes.providers.is_empty() {
+        let current = stored("llm_providers");
+        let changed = to_json(&changes.providers.changed)?;
+        let changed = settings_view::merge_provider_api_keys(&changed, current)?;
+        let changed = openai_oauth::preserve_oauth_api_keys(&changed, current);
+        let removed = &changes.providers.removed_ids;
+        let merged = settings_view::apply_list_changes(&changed, removed, current)?;
+        upsert_setting(&mut *tx, "llm_providers", &merged).await?;
+        providers = Some(merged);
+    }
+
+    let touches_models = !changes.models.is_empty()
+        || !changes.providers.removed_ids.is_empty()
+        || changes.active_model_id.is_some();
+    if touches_models {
+        // `None` for an unreadable provider list: no reference can be checked against it.
+        let provider_ids = settings_view::stored_providers(providers.as_deref())
+            .ok()
+            .map(|entries| settings_view::entry_ids(&entries));
+        let provider_missing = |model: &serde_json::Value| {
+            let id = model["providerId"].as_str();
+            matches!((&provider_ids, id), (Some(ids), Some(id)) if !ids.iter().any(|p| p == id))
+        };
+        let current = stored("llm_models");
+        let mut json = current.map(str::to_string);
+        let mut added = Vec::new();
+        if !changes.models.is_empty() {
+            let mut changed = changes.models.changed.clone();
+            // An entry without an id stays here, so that `apply_list_changes` refuses the save.
+            let has_id =
+                |model: &serde_json::Value| model["id"].as_str().is_some_and(|id| !id.is_empty());
+            changed.retain(|model| !has_id(model) || !provider_missing(model));
+            let known = settings_view::entry_ids(
+                &current
+                    .and_then(|json| serde_json::from_str::<Vec<_>>(json).ok())
+                    .unwrap_or_default(),
+            );
+            added = settings_view::entry_ids(&changed);
+            added.retain(|id| !known.contains(id));
+            let changed = settings_view::keep_legacy_models(&to_json(&changed)?, current)?;
+            let removed = &changes.models.removed_ids;
+            json = Some(settings_view::apply_list_changes(
+                &changed, removed, current,
+            )?);
+        }
+        // An unreadable model list stays as it is: it can hold legacy keys.
+        let models = json
+            .as_deref()
+            .map(serde_json::from_str::<Vec<serde_json::Value>>)
+            .transpose()
+            .ok()
+            .map(Option::unwrap_or_default);
+        if let Some(mut models) = models {
+            let removed = &changes.providers.removed_ids;
+            models.retain(|model| {
+                !provider_missing(model)
+                    || !removed.iter().any(|id| model["providerId"] == id.as_str())
+            });
+            let merged = to_json(&models)?;
+            if current != Some(merged.as_str()) {
+                upsert_setting(&mut *tx, "llm_models", &merged).await?;
+            }
+            let ids = settings_view::entry_ids(&models);
+            let exists = |id: &&str| ids.iter().any(|model| model == id);
+            let previous = stored("active_model_id").unwrap_or_default();
+            let active = changes
+                .active_model_id
+                .as_deref()
+                .filter(exists)
+                .or(Some(previous).filter(exists))
+                .or(added.first().map(String::as_str).filter(exists))
+                .or(ids.first().map(String::as_str))
+                .unwrap_or_default();
+            if active != previous {
+                upsert_setting(&mut *tx, "active_model_id", active).await?;
+            }
+        }
+    }
+
+    if let Some(use_streaming) = changes.use_streaming {
+        let value = if use_streaming { "true" } else { "false" };
+        upsert_setting(&mut *tx, "use_streaming", value).await?;
+    }
+    // Read the view before the commit, so an error always means that nothing was stored.
+    let view = frontend_settings(&mut *tx, config_path).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(view)
 }
 
 pub(crate) async fn upsert_setting<'e, E>(executor: E, key: &str, value: &str) -> Result<(), String>
@@ -2311,6 +2499,246 @@ mod tests {
         assert_reset_state(&pool).await;
     }
 
+    async fn remove_llm_entries(
+        pool: &Pool<Sqlite>,
+        key: &str,
+        ids: &[&str],
+    ) -> Result<(), String> {
+        let list = ListChanges {
+            changed: Vec::new(),
+            removed_ids: ids.iter().map(|id| id.to_string()).collect(),
+        };
+        let mut changes = LlmChanges::default();
+        if key == "llm_providers" {
+            changes.providers = list;
+        } else {
+            changes.models = list;
+        }
+        save_llm_changes(pool, &changes, None, None).await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn a_list_save_keeps_the_entries_another_instance_stored() {
+        let dir = std::env::temp_dir().join(format!("transnovel-181-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let first = crate::db::open_test_database(&url).await;
+        let second = crate::db::open_test_database(&url).await;
+        let gemini = |id: &str, key: &str| {
+            serde_json::json!([{"id": id, "type": "gemini", "name": id, "apiKey": key}]).to_string()
+        };
+        let model = |id: &str| {
+            serde_json::json!([{"id": id, "name": id, "providerId": "p-old", "modelId": "g"}])
+                .to_string()
+        };
+        for (key, value) in [
+            ("llm_providers", gemini("p-old", "fake-old-181")),
+            ("llm_models", model("m-old")),
+        ] {
+            set_setting_with_pool(&first, key, &value).await.unwrap();
+        }
+
+        // The second instance loads the lists. Then the first one adds to them and replaces a key.
+        let loaded = view_providers(&frontend_settings_with_pool(&second, None).await.unwrap());
+        for (key, value) in [
+            ("llm_providers", gemini("p-new", "fake-new-181")),
+            ("llm_providers", gemini("p-old", "fake-replaced-181")),
+            ("llm_models", model("m-new")),
+        ] {
+            set_setting_with_pool(&first, key, &value).await.unwrap();
+        }
+        let mut renamed = loaded[0].clone();
+        renamed["name"] = "Renamed".into();
+        let renamed = serde_json::Value::Array(vec![renamed]).to_string();
+        set_setting_with_pool(&second, "llm_providers", &renamed)
+            .await
+            .unwrap();
+        remove_llm_entries(&second, "llm_models", &["m-old"])
+            .await
+            .unwrap();
+
+        let stored = stored_providers(&first).await;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(by_id(&stored, "p-old")["name"], "Renamed");
+        assert_eq!(by_id(&stored, "p-old")["apiKey"], "fake-replaced-181");
+        assert_eq!(by_id(&stored, "p-new")["apiKey"], "fake-new-181");
+        let (settings, _) = read_settings_rows(&first).await.unwrap();
+        let models: serde_json::Value =
+            serde_json::from_str(&setting_value(&settings, "llm_models").unwrap()).unwrap();
+        assert_eq!(models.as_array().unwrap().len(), 1);
+        assert_eq!(models[0]["id"], "m-new");
+
+        // A deleted provider goes away with its key.
+        remove_llm_entries(&second, "llm_providers", &["p-old"])
+            .await
+            .unwrap();
+        let (settings, _) = read_settings_rows(&first).await.unwrap();
+        let providers = setting_value(&settings, "llm_providers").unwrap();
+        assert!(!providers.contains("fake-replaced-181"));
+        assert!(providers.contains("fake-new-181"));
+
+        save_setting(&second, "llm_providers", "[]", None)
+            .await
+            .expect_err("a complete list");
+        // An entry that a later save could not address is refused.
+        for invalid in ["not json", r#"[{"name":"no id"}]"#, r#"[{"id":""}]"#] {
+            for key in ["llm_providers", "llm_models"] {
+                set_setting_with_pool(&second, key, invalid)
+                    .await
+                    .expect_err("invalid entries");
+            }
+        }
+        let (settings, _) = read_settings_rows(&first).await.unwrap();
+        assert_eq!(
+            setting_value(&settings, "llm_providers").unwrap(),
+            providers
+        );
+        first.close().await;
+        second.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_deletion_covers_the_models_another_instance_added_or_selected() {
+        let pool = setup_test_pool().await;
+        let model = |id: &str, provider: &str| serde_json::json!({"id": id, "name": id, "providerId": provider, "modelId": "g"});
+        let providers = r#"[{"id":"p-1","type":"gemini","apiKey":"fake-1"},{"id":"p-2","type":"gemini","apiKey":"fake-2"}]"#;
+        let models = serde_json::json!([
+            model("m-1", "p-1"),
+            model("m-2", "p-2"),
+            model("m-3", "p-1"),
+            model("m-4", "p-2")
+        ]);
+        let state = || async {
+            let (settings, _) = read_settings_rows(&pool).await.unwrap();
+            let models: Vec<serde_json::Value> =
+                serde_json::from_str(&setting_value(&settings, "llm_models").unwrap()).unwrap();
+            let ids: Vec<String> = models
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect();
+            (ids, setting_value(&settings, "active_model_id").unwrap())
+        };
+        for (key, value) in [
+            ("llm_providers", providers),
+            ("llm_models", &models.to_string()),
+            ("active_model_id", "m-2"),
+        ] {
+            set_setting_with_pool(&pool, key, value).await.unwrap();
+        }
+
+        // The caller does not know that another instance selected m-2.
+        remove_llm_entries(&pool, "llm_models", &["m-2"])
+            .await
+            .unwrap();
+        assert_eq!(
+            state().await,
+            (vec!["m-1".into(), "m-3".into(), "m-4".into()], "m-1".into())
+        );
+        // A deletion of another model keeps the selection.
+        remove_llm_entries(&pool, "llm_models", &["m-3"])
+            .await
+            .unwrap();
+        assert_eq!(state().await.1, "m-1");
+
+        // The caller does not know the models of the provider.
+        remove_llm_entries(&pool, "llm_providers", &["p-1"])
+            .await
+            .unwrap();
+        assert_eq!(state().await, (vec!["m-4".into()], "m-4".into()));
+        remove_llm_entries(&pool, "llm_providers", &["p-2"])
+            .await
+            .unwrap();
+        assert_eq!(state().await, (vec![], String::new()));
+
+        // One save adds a provider and its models; the first added model becomes active.
+        let changes = |json: serde_json::Value| serde_json::from_value::<LlmChanges>(json).unwrap();
+        let add = changes(serde_json::json!({
+            "providers": {"changed": [{"id": "p-3", "type": "gemini", "apiKey": "fake-3"}], "removedIds": []},
+            "models": {"changed": [model("m-5", "p-3"), model("m-6", "p-3")], "removedIds": []},
+        }));
+        save_llm_changes(&pool, &add, None, None).await.unwrap();
+        assert_eq!(
+            state().await,
+            (vec!["m-5".into(), "m-6".into()], "m-5".into())
+        );
+
+        // A model of a provider that another instance deleted is dropped, also when selected.
+        let stale = changes(serde_json::json!({
+            "models": {"changed": [model("m-7", "p-gone")], "removedIds": []},
+            "activeModelId": "m-7", "useStreaming": false,
+        }));
+        save_llm_changes(&pool, &stale, None, None).await.unwrap();
+        assert_eq!(
+            state().await,
+            (vec!["m-5".into(), "m-6".into()], "m-5".into())
+        );
+
+        // An explicit selection wins, and an entry that is both changed and removed stays usable.
+        let select = changes(serde_json::json!({
+            "providers": {"changed": [{"id": "p-3", "type": "gemini"}], "removedIds": ["p-3"]},
+            "activeModelId": "m-6",
+        }));
+        save_llm_changes(&pool, &select, None, None).await.unwrap();
+        assert_eq!(
+            state().await,
+            (vec!["m-5".into(), "m-6".into()], "m-6".into())
+        );
+        remove_llm_entries(&pool, "llm_providers", &["p-3"])
+            .await
+            .unwrap();
+
+        // An edited model is not an added one.
+        put_setting(&pool, "llm_providers", providers).await;
+        put_setting(&pool, "llm_models", &models.to_string()).await;
+        put_setting(&pool, "active_model_id", "m-1").await;
+        let mut edited = model("m-3", "p-1");
+        edited["name"] = "Edited".into();
+        let replace = changes(serde_json::json!({
+            "models": {"changed": [edited, model("m-8", "p-2")], "removedIds": ["m-1"]},
+        }));
+        save_llm_changes(&pool, &replace, None, None).await.unwrap();
+        assert_eq!(state().await.1, "m-8");
+        let edit = changes(serde_json::json!({
+            "models": {"changed": [model("m-3", "p-1")], "removedIds": ["m-8"]},
+        }));
+        save_llm_changes(&pool, &edit, None, None).await.unwrap();
+        assert_eq!(state().await.1, "m-2");
+
+        // A missing provider does not hide an entry without an id.
+        let invalid = r#"[{"id":"","providerId":"p-gone"}]"#;
+        set_setting_with_pool(&pool, "llm_models", invalid)
+            .await
+            .expect_err("no id");
+        remove_llm_entries(&pool, "llm_providers", &["p-1", "p-2"])
+            .await
+            .unwrap();
+
+        // A view that cannot be read rolls the save back.
+        let config =
+            std::env::temp_dir().join(format!("transnovel-181-{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&config, "not: [valid").unwrap();
+        save_llm_changes(&pool, &add, None, Some(&config))
+            .await
+            .expect_err("unreadable config");
+        std::fs::remove_file(&config).unwrap();
+        assert_eq!(state().await.0, Vec::<String>::new());
+
+        // An unreadable model list survives, and the provider and its key still go away.
+        set_setting_with_pool(&pool, "llm_providers", providers)
+            .await
+            .unwrap();
+        put_setting(&pool, "llm_models", "not json").await;
+        remove_llm_entries(&pool, "llm_providers", &["p-1"])
+            .await
+            .unwrap();
+        let (settings, _) = read_settings_rows(&pool).await.unwrap();
+        assert_eq!(setting_value(&settings, "llm_models").unwrap(), "not json");
+        assert!(!setting_value(&settings, "llm_providers")
+            .unwrap()
+            .contains("fake-1"));
+    }
+
     #[tokio::test]
     async fn reset_blocks_settings_saves_from_another_instances_old_snapshot() {
         let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
@@ -2333,7 +2761,14 @@ mod tests {
             reset_all_with_pool(&store, &first).await.unwrap(),
             ResetAllOutcome::Completed
         );
-        let stale = save_setting(&second, "llm_providers", pending, revision.as_deref()).await;
+        let pending = LlmChanges {
+            providers: ListChanges {
+                changed: serde_json::from_str(pending).unwrap(),
+                removed_ids: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let stale = save_llm_changes(&second, &pending, revision.as_deref(), None).await;
         let stale_prompt = save_setting(&second, "system_prompt", "old", revision.as_deref()).await;
         let (remaining, latest) = read_settings_rows(&first).await.unwrap();
         assert!(latest.is_some());
@@ -3587,17 +4022,15 @@ mod tests {
             crate::db::migrate_legacy_settings(&pool, None).await;
             let view = frontend_settings_with_pool(&pool, None).await.unwrap();
             assert_hidden(&serde_json::to_string(&view).unwrap(), &["fake-damaged"]);
-            let incoming = setting_value(&view, "llm_models").unwrap();
-            let result = set_setting_with_pool(&pool, "llm_models", &incoming).await;
+            assert_eq!(setting_value(&view, "llm_models").unwrap(), "[]");
+            let added = r#"[{"id":"m-new","name":"New","modelId":"g"}]"#;
+            let result = set_setting_with_pool(&pool, "llm_models", added).await;
             let saved: String =
                 sqlx::query_scalar("SELECT value FROM settings WHERE key = 'llm_models'")
                     .fetch_one(&pool)
                     .await
                     .unwrap();
-            assert!(
-                saved == raw,
-                "an unreadable model list must survive an autosave"
-            );
+            assert!(saved == raw, "an unreadable model list must survive a save");
             assert_hidden(&result.unwrap_err(), &["fake-damaged"]);
         }
     }
@@ -4103,12 +4536,12 @@ mod tests {
             &serde_json::to_string(&view).unwrap(),
             &[RAW_PROVIDERS_SECRET, LEGACY_MODEL_KEY],
         );
-        // The autosave after load sends the view back: no unreadable row is replaced, no legacy
+        // A save after load: no unreadable row is replaced, no legacy
         // model loses its key.
         let providers_save = set_setting_with_pool(
             &pool,
             "llm_providers",
-            &serde_json::to_string(&view_providers(&view)).unwrap(),
+            r#"[{"id":"p-new","type":"gemini","name":"New"}]"#,
         )
         .await;
         let error = providers_save.expect_err("unreadable providers replaced");
@@ -4140,13 +4573,9 @@ mod tests {
             LEGACY_MODEL_KEY
         );
         // A model deleted in the UI goes away, with its key.
-        set_setting_with_pool(
-            &pool,
-            "llm_models",
-            r#"[{"id":"m-modern","name":"Modern","providerId":"p-gemini","modelId":"g"}]"#,
-        )
-        .await
-        .expect("delete legacy model");
+        remove_llm_entries(&pool, "llm_models", &["m-a", "m-b"])
+            .await
+            .expect("delete legacy model");
         assert!(!stored_value("llm_models").await.contains(LEGACY_MODEL_KEY));
 
         // Reset All clears the unreadable state; OAuth sign-in works afterwards.
