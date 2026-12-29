@@ -11,6 +11,7 @@ import { ProviderModal } from './llm/ProviderModal';
 import { ProviderList } from './llm/ProviderList';
 import { PendingKeys } from './llm/pendingKeys';
 import { llmSavesSettled, queueLlmSave } from './llm/saveQueue';
+import { StoredList } from './llm/storedList';
 import { sameKeyDestination, type ModelConfig, type ProviderConfig } from './llm/types';
 import { getMessages } from '../../i18n';
 import { useSettingsMessages } from './useSettingsMessages';
@@ -68,23 +69,62 @@ export const LLMSettings: React.FC = () => {
 
   const [pendingKeys] = useState(() => new PendingKeys());
 
+  /** The values as this screen last loaded or saved them; null until the settings are loaded. */
+  const storedRef = useRef<{
+    providers: StoredList<ProviderConfig>;
+    models: StoredList<ModelConfig>;
+    activeModelId: string | null;
+    useStreaming: boolean;
+  } | null>(null);
+
   const handleSaveAll = useCallback(async () => {
+    const stored = storedRef.current;
+    if (!stored) return;
     // Keys are looked up when the save runs, for the revisions in this snapshot only.
     const { providers: sentProviders, revisions } = pendingKeys.payload(providers);
-    // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
-    const results = await Promise.allSettled([
-      invoke('set_setting', { resetRevision, key: 'llm_providers', value: JSON.stringify(sentProviders) }),
-      invoke('set_setting', { resetRevision, key: 'llm_models', value: JSON.stringify(models) }),
-      invoke('set_setting', { resetRevision, key: 'active_model_id', value: activeModelId || '' }),
-      invoke('set_setting', { resetRevision, key: 'use_streaming', value: useStreaming ? 'true' : 'false' }),
-    ]);
-    // A failed provider save keeps the typed keys, so the next save sends them again.
-    if (results[0].status === 'fulfilled') {
-      pendingKeys.settle(revisions);
-      setProviders((current) => markKeysSaved(current, revisions));
-    } else {
-      showError(getMessages(useUIStore.getState().language).settings.llm.providers.saveFailed);
+    const providerChanges = stored.providers.changes(sentProviders);
+    const modelChanges = stored.models.changes(models);
+
+    const saves: Promise<void>[] = [];
+    const save = async (key: string, value: string, onStored: () => void, removedIds?: string[]) => {
+      await invoke('set_setting', { resetRevision, key, value, removedIds });
+      onStored();
+    };
+    if (providerChanges) {
+      const { changed, removedIds } = providerChanges;
+      saves.push(
+        save('llm_providers', JSON.stringify(changed), () => {
+          stored.providers.settle(providerChanges, (provider) => {
+            if (!revisions.has(provider.id)) return provider;
+            const withoutKey = { ...provider };
+            delete withoutKey.apiKey;
+            return withoutKey;
+          });
+          pendingKeys.settle(revisions);
+          setProviders((current) => markKeysSaved(current, revisions));
+        }, removedIds).catch((error) => {
+          // The typed keys stay pending, so the next save sends them again.
+          showError(getMessages(useUIStore.getState().language).settings.llm.providers.saveFailed);
+          throw error;
+        }),
+      );
     }
+    if (modelChanges) {
+      const { changed, removedIds } = modelChanges;
+      saves.push(
+        save('llm_models', JSON.stringify(changed), () => stored.models.settle(modelChanges), removedIds),
+      );
+    }
+    if (stored.activeModelId !== activeModelId) {
+      saves.push(save('active_model_id', activeModelId || '', () => { stored.activeModelId = activeModelId; }));
+    }
+    if (stored.useStreaming !== useStreaming) {
+      saves.push(save('use_streaming', useStreaming ? 'true' : 'false', () => { stored.useStreaming = useStreaming; }));
+    }
+    if (saves.length === 0) return;
+
+    // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
+    const results = await Promise.allSettled(saves);
     const failure = results.find((result) => result.status === 'rejected');
     if (failure) {
       console.error('Failed to save settings:', failure.reason);
@@ -92,14 +132,6 @@ export const LLMSettings: React.FC = () => {
     }
     window.dispatchEvent(new Event('settings-changed'));
   }, [providers, models, activeModelId, useStreaming, showError, pendingKeys, resetRevision]);
-
-  /** The loaded values until the first change to one of them. Saving them unchanged could undo a newer save. */
-  const loadedRef = useRef<{
-    providers: ProviderConfig[];
-    models: ModelConfig[];
-    activeModelId: string | null;
-    useStreaming: boolean;
-  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -126,7 +158,11 @@ export const LLMSettings: React.FC = () => {
           activeModelId: settings.find(s => s.key === 'active_model_id')?.value || null,
           useStreaming: settings.find(s => s.key === 'use_streaming')?.value !== 'false',
         };
-        loadedRef.current = loaded;
+        storedRef.current = {
+          ...loaded,
+          providers: new StoredList(loaded.providers),
+          models: new StoredList(loaded.models),
+        };
         setProviders(loaded.providers);
         setModels(loaded.models);
         setActiveModelId(loaded.activeModelId);
@@ -153,18 +189,6 @@ export const LLMSettings: React.FC = () => {
       pendingSaveRef.current = null;
       return;
     }
-    const loaded = loadedRef.current;
-    if (
-      loaded
-      && loaded.providers === providers
-      && loaded.models === models
-      && loaded.activeModelId === activeModelId
-      && loaded.useStreaming === useStreaming
-    ) {
-      pendingSaveRef.current = null;
-      return;
-    }
-    loadedRef.current = null;
     pendingSaveRef.current = handleSaveAll;
     const t = setTimeout(() => {
       queueLlmSave(handleSaveAll);
@@ -239,6 +263,8 @@ export const LLMSettings: React.FC = () => {
     }
 
     pendingKeys.discard(id);
+    // Finishing an OAuth sign-in stores a new provider before the first save of this screen.
+    storedRef.current?.providers.expectStored(id);
     setProviders(prev => prev.filter(p => p.id !== id));
     setModels(prev => {
       const remaining = prev.filter(m => m.providerId !== id);

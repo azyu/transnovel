@@ -36,7 +36,7 @@ const STORED_SETTINGS = [
   { key: 'system_prompt', value: 'stored prompt' },
   { key: 'view_config', value: '{}' },
   { key: 'llm_providers', value: '[]' },
-  { key: 'llm_models', value: '[]' },
+  { key: 'llm_models', value: JSON.stringify([{ id: 'm-1', name: 'Model A', providerId: 'p-1', modelId: 'g' }]) },
 ];
 
 const deferred = () => {
@@ -150,7 +150,7 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
     await advance(1_000);
     const saves = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
     expect(saves.map(([, args]) => (args as { key: string }).key)).toEqual(
-      expect.arrayContaining(['llm_providers', 'system_prompt', 'view_config']),
+      expect.arrayContaining(['use_streaming', 'system_prompt', 'view_config']),
     );
     for (const [, args] of saves) {
       expect(args).toMatchObject({ resetRevision: '123' });
@@ -195,13 +195,16 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
     askMock.mockResolvedValue(true);
     const hanging = deferred();
     setSettingImpl = (key) => {
-      if (key === 'llm_models') return Promise.reject(new Error('disk full'));
-      if (key === 'llm_providers') return hanging.promise;
+      if (key === 'use_streaming') return Promise.reject(new Error('disk full'));
+      if (key === 'active_model_id') return hanging.promise;
       return Promise.resolve();
     };
     await renderLoadedPanel();
+    await act(async () => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Model A'))!.click();
+    });
     await advance(600);
-    expect(events).toContain('set_setting:llm_providers');
+    expect(events).toEqual(expect.arrayContaining(['set_setting:use_streaming', 'set_setting:active_model_id']));
 
     await clickReset();
     expect(events).not.toContain('reset_all');
@@ -243,7 +246,7 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
     await advance(0);
     expect(events).toContain('set_setting:system_prompt');
     expect(events).toContain('set_setting:view_config');
-    expect(events).toContain('set_setting:llm_providers');
+    expect(events).toContain('set_setting:use_streaming');
     expect(vi.mocked(reloadApp)).not.toHaveBeenCalled();
   });
 
@@ -257,6 +260,6 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
     expect(events).not.toContain('reset_all');
     expect(events).toContain('set_setting:system_prompt');
     expect(events).toContain('set_setting:view_config');
-    expect(events).toContain('set_setting:llm_providers');
+    expect(events).toContain('set_setting:use_streaming');
   });
 });

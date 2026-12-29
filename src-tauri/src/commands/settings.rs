@@ -123,8 +123,16 @@ pub async fn set_setting(
     key: String,
     value: String,
     reset_revision: Option<String>,
+    removed_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
-    save_setting(get_pool()?, &key, &value, reset_revision.as_deref()).await
+    save_setting(
+        get_pool()?,
+        &key,
+        &value,
+        &removed_ids.unwrap_or_default(),
+        reset_revision.as_deref(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -135,7 +143,7 @@ pub(crate) async fn set_setting_with_pool(
 ) -> Result<(), String> {
     let revision =
         current_reset_revision(&mut *pool.acquire().await.map_err(|e| e.to_string())?).await?;
-    save_setting(pool, key, value, revision.as_deref()).await
+    save_setting(pool, key, value, &[], revision.as_deref()).await
 }
 
 pub(crate) async fn current_reset_revision(
@@ -148,10 +156,14 @@ pub(crate) async fn current_reset_revision(
         .map_err(|e| e.to_string())
 }
 
+/// Stores a setting. For `llm_providers` and `llm_models`, `value` holds only the added and edited
+/// entries and `removed_ids` the deleted ones; every other stored entry stays, because another app
+/// instance can have stored it after the caller read the list.
 async fn save_setting(
     pool: &Pool<Sqlite>,
     key: &str,
     value: &str,
+    removed_ids: &[String],
     reset_revision: Option<&str>,
 ) -> Result<(), String> {
     if key == API_LOG_FENCE_KEY || key == "reset_revision" || work_lease::is_lease_key(key) {
@@ -180,6 +192,7 @@ async fn save_setting(
         let value = settings_view::merge_provider_api_keys(value, current.as_deref())?;
         openai_oauth::preserve_oauth_api_keys(&value, current.as_deref())
     };
+    let value = settings_view::apply_list_changes(&value, removed_ids, current.as_deref())?;
     upsert_setting(&mut *tx, key, &value).await?;
     tx.commit().await.map_err(|e| e.to_string())
 }
@@ -2312,6 +2325,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_save_keeps_the_entries_another_instance_stored() {
+        let dir = std::env::temp_dir().join(format!("transnovel-181-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let first = crate::db::open_test_database(&url).await;
+        let second = crate::db::open_test_database(&url).await;
+        let gemini = |id: &str, key: &str| {
+            serde_json::json!([{"id": id, "type": "gemini", "name": id, "apiKey": key}]).to_string()
+        };
+        let model = |id: &str| {
+            serde_json::json!([{"id": id, "name": id, "providerId": "p-old", "modelId": "g"}])
+                .to_string()
+        };
+        for (key, value) in [
+            ("llm_providers", gemini("p-old", "fake-old-181")),
+            ("llm_models", model("m-old")),
+        ] {
+            set_setting_with_pool(&first, key, &value).await.unwrap();
+        }
+
+        // The second instance loads the lists. Then the first one adds to them and replaces a key.
+        let loaded = view_providers(&frontend_settings_with_pool(&second, None).await.unwrap());
+        for (key, value) in [
+            ("llm_providers", gemini("p-new", "fake-new-181")),
+            ("llm_providers", gemini("p-old", "fake-replaced-181")),
+            ("llm_models", model("m-new")),
+        ] {
+            set_setting_with_pool(&first, key, &value).await.unwrap();
+        }
+        let mut renamed = loaded[0].clone();
+        renamed["name"] = "Renamed".into();
+        let renamed = serde_json::Value::Array(vec![renamed]).to_string();
+        set_setting_with_pool(&second, "llm_providers", &renamed)
+            .await
+            .unwrap();
+        save_setting(&second, "llm_models", "[]", &["m-old".into()], None)
+            .await
+            .unwrap();
+
+        let stored = stored_providers(&first).await;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(by_id(&stored, "p-old")["name"], "Renamed");
+        assert_eq!(by_id(&stored, "p-old")["apiKey"], "fake-replaced-181");
+        assert_eq!(by_id(&stored, "p-new")["apiKey"], "fake-new-181");
+        let (settings, _) = read_settings_rows(&first).await.unwrap();
+        let models: serde_json::Value =
+            serde_json::from_str(&setting_value(&settings, "llm_models").unwrap()).unwrap();
+        assert_eq!(models.as_array().unwrap().len(), 1);
+        assert_eq!(models[0]["id"], "m-new");
+
+        // A deleted provider goes away with its key.
+        save_setting(&second, "llm_providers", "[]", &["p-old".into()], None)
+            .await
+            .unwrap();
+        let (settings, _) = read_settings_rows(&first).await.unwrap();
+        let providers = setting_value(&settings, "llm_providers").unwrap();
+        assert!(!providers.contains("fake-replaced-181"));
+        assert!(providers.contains("fake-new-181"));
+
+        // An entry that a later save could not address is refused.
+        for invalid in ["not json", r#"[{"name":"no id"}]"#, r#"[{"id":""}]"#] {
+            for key in ["llm_providers", "llm_models"] {
+                set_setting_with_pool(&second, key, invalid)
+                    .await
+                    .expect_err("invalid entries");
+            }
+        }
+        let (settings, _) = read_settings_rows(&first).await.unwrap();
+        assert_eq!(
+            setting_value(&settings, "llm_providers").unwrap(),
+            providers
+        );
+        first.close().await;
+        second.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn reset_blocks_settings_saves_from_another_instances_old_snapshot() {
         let dir = std::env::temp_dir().join(format!("transnovel-155-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2333,18 +2424,19 @@ mod tests {
             reset_all_with_pool(&store, &first).await.unwrap(),
             ResetAllOutcome::Completed
         );
-        let stale = save_setting(&second, "llm_providers", pending, revision.as_deref()).await;
-        let stale_prompt = save_setting(&second, "system_prompt", "old", revision.as_deref()).await;
+        let stale = save_setting(&second, "llm_providers", pending, &[], revision.as_deref()).await;
+        let stale_prompt =
+            save_setting(&second, "system_prompt", "old", &[], revision.as_deref()).await;
         let (remaining, latest) = read_settings_rows(&first).await.unwrap();
         assert!(latest.is_some());
-        save_setting(&second, "system_prompt", "fresh", latest.as_deref())
+        save_setting(&second, "system_prompt", "fresh", &[], latest.as_deref())
             .await
             .unwrap();
         let (fresh, _) = read_settings_rows(&first).await.unwrap();
         assert_eq!(fresh[0].value, "fresh");
         reset_all_with_pool(&store, &first).await.unwrap();
         assert!(
-            save_setting(&second, "system_prompt", "stale", latest.as_deref())
+            save_setting(&second, "system_prompt", "stale", &[], latest.as_deref())
                 .await
                 .is_err()
         );
@@ -4140,10 +4232,12 @@ mod tests {
             LEGACY_MODEL_KEY
         );
         // A model deleted in the UI goes away, with its key.
-        set_setting_with_pool(
+        save_setting(
             &pool,
             "llm_models",
-            r#"[{"id":"m-modern","name":"Modern","providerId":"p-gemini","modelId":"g"}]"#,
+            "[]",
+            &["m-a".into(), "m-b".into()],
+            None,
         )
         .await
         .expect("delete legacy model");

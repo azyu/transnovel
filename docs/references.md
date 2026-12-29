@@ -452,6 +452,11 @@ After Reset All, the view includes a `reset_revision` string. Each `set_setting`
 snapshot's `resetRevision`. The write transaction rejects older snapshots so a delayed save in
 another app instance cannot restore deleted settings.
 
+For `llm_providers` and `llm_models`, `set_setting` receives changes and not the complete list: `value` holds the
+added and edited entries, and `removedIds` holds the ids of the deleted entries. The write transaction applies them to
+the stored list. Every other stored entry stays, so a save does not remove an entry that another app instance
+added. If two instances edit the same entry, the later save wins. An entry without an `id` rejects the save.
+
 A `set_setting("llm_providers")` entry handles `apiKey` as follows:
 - A non-blank value is a new key. A blank value rejects the save.
 - `""` removes the key.
@@ -469,9 +474,10 @@ providers at app startup, after the database is available (`db::migrate_legacy_s
 time; current entries stay unchanged. The conversion does nothing while `config.yaml` exists. A stored
 `llm_providers` value that is not a JSON array stops it; a failure rolls back and is logged, and the
 database stays available. Until the conversion runs, a `llm_providers` save over an unreadable stored value
-is refused, and a `llm_models` save keeps the stored legacy entries it sends back without `providerId`.
+is refused, and a `llm_models` save keeps the stored legacy entries, also those it sends back without `providerId`.
 
-The LLM settings screen saves only after the user changes a value. Its autosaves run one at a time, and a save
+The LLM settings screen saves only the values that differ from those it last loaded or saved (`llm/storedList.ts`). It
+does not show the changes of another app instance until it loads the settings again. Its autosaves run one at a time, and a save
 requested meanwhile replaces the waiting one. All mounts of the screen share this queue (`llm/saveQueue.ts`), and
 the screen loads the settings only when no save runs or waits. The screen holds a typed key only until a save
 stores it (`llm/pendingKeys.ts`); the provider list and queued saves carry a revision number instead of the key. A failed provider save shows a localized message.

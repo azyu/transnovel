@@ -2677,8 +2677,7 @@ mod credential_tests {
         let pool = memory_pool().await;
         let initial = serde_json::json!([
             {"id":"p", "type":"openai-oauth", "apiKey":"current"},
-            {"id":"other", "type":"custom", "baseUrl":"https://example.invalid", "apiKey":"original"},
-            {"id":"deleted", "type":"openai-oauth", "apiKey":"removed"}
+            {"id":"other", "type":"custom", "baseUrl":"https://example.invalid", "apiKey":"original"}
         ]);
         put(&pool, "llm_providers", &initial.to_string()).await;
         let edits = serde_json::json!([
@@ -2696,9 +2695,9 @@ mod credential_tests {
         let saved = read_setting(&pool, "llm_providers").await.unwrap().unwrap();
         let saved: Vec<serde_json::Value> = serde_json::from_str(&saved).unwrap();
         assert_eq!(saved.len(), 3);
-        assert_eq!(saved[0]["apiKey"], "edited");
-        assert_eq!(saved[1]["apiKey"], "current");
-        assert_eq!(saved[1]["name"], "renamed");
+        assert_eq!(saved[0]["apiKey"], "current");
+        assert_eq!(saved[0]["name"], "renamed");
+        assert_eq!(saved[1]["apiKey"], "edited");
         assert_eq!(saved[2]["id"], "added");
         assert_eq!(saved[2]["apiKey"], "");
     }

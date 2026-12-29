@@ -585,7 +585,7 @@ describe('LLMSettings', () => {
     },
   );
 
-  it('saves the loaded provider view without inventing a key', async () => {
+  it('saves only the setting that the user changed', async () => {
     vi.useFakeTimers();
     const viewProviders = [
       { id: 'p-saved', type: 'gemini', name: 'Saved', baseUrl: '', apiKeyConfigured: true },
@@ -616,11 +616,10 @@ describe('LLMSettings', () => {
       await Promise.resolve();
     });
 
-    const providerSave = invokeMock.mock.calls.find(
-      ([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers',
-    );
-    expect(providerSave).toBeTruthy();
-    expect(JSON.parse((providerSave![1] as { value: string }).value)).toEqual(viewProviders);
+    const saves = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
+    expect(saves.map(([, args]) => args)).toEqual([
+      { resetRevision: undefined, key: 'use_streaming', value: 'true', removedIds: undefined },
+    ]);
     expect(container.textContent).toContain('••••••••');
   });
 
@@ -688,22 +687,15 @@ describe('LLMSettings', () => {
 
     it('is sent once and only the configured status stays after the save succeeds', async () => {
       const saves = await runSession(false);
-      const withKey = saves.filter((providers) => providers.some((p) => 'apiKey' in p));
-      expect(withKey).toHaveLength(1);
-      expect(withKey[0][0]).toMatchObject({ id: 'p-g', apiKey: 'fake-typed-157' });
-      const last = saves[saves.length - 1];
-      expect(saves.indexOf(withKey[0])).toBeLessThan(saves.length - 1);
-      expect(last[0]).toEqual({ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: true });
+      expect(saves).toHaveLength(1);
+      expect(saves[0]).toEqual([typedProvider]);
       expect(container.textContent).toContain('••••••••');
     });
 
     it('is sent again by the next save after a failed save', async () => {
       const saves = await runSession(true);
-      const withKey = saves.filter((providers) => providers.some((p) => p.apiKey === 'fake-typed-157'));
-      expect(withKey.length).toBeGreaterThanOrEqual(2);
-      const last = saves[saves.length - 1];
-      expect(last[0]).toMatchObject({ apiKeyConfigured: true });
-      expect(last[0]).not.toHaveProperty('apiKey');
+      expect(saves).toEqual([[typedProvider], [typedProvider]]);
+      expect(container.textContent).toContain('••••••••');
     });
   });
 
@@ -856,10 +848,8 @@ describe('LLMSettings', () => {
       await finishAll(pending, 2);
 
       expect(modal().editingProvider ?? null).toBeNull();
-      const last = providerSaves().at(-1)!;
-      expect(last).not.toHaveProperty('apiKey');
-      expect(last).toMatchObject({ apiKeyConfigured: true });
-      expect(JSON.stringify(providerSaves().slice(-1))).not.toContain('fake-first-157');
+      expect(providerSaves()).toHaveLength(2);
+      expect(container.textContent).toContain('••••••••');
     });
 
     it('keeps the key after a failed save and sends it with the next metadata edit', async () => {
@@ -896,11 +886,9 @@ describe('LLMSettings', () => {
       expect(providerSaves()).toHaveLength(savesBefore);
 
       await finish(pending[0]);
-      expect(providerSaves().length).toBeGreaterThan(savesBefore);
-      await finishAll(pending, 1);
       expect(maxInFlight).toBe(1);
-      for (const saved of providerSaves().slice(savesBefore)) expect(saved).not.toHaveProperty('apiKey');
-      expect(providerSaves().at(-1)).toMatchObject({ apiKeyConfigured: true });
+      expect(providerSaves()).toHaveLength(savesBefore);
+      expect(container.textContent).toContain('••••••••');
       expect(streamingSaves().at(-1)).toBe('false');
     });
 
@@ -916,13 +904,13 @@ describe('LLMSettings', () => {
       expect(later[0]).toMatchObject({ apiKey: 'fake-second-157' });
       await finishAll(pending, 1);
       expect(maxInFlight).toBe(1);
-      expect(JSON.stringify(providerSaves().slice(savesBefore))).not.toContain('fake-first-157');
-      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+      expect(providerSaves()).toHaveLength(savesBefore + 1);
     });
 
     it('lets Reset All wait for the running save and hold the next one', async () => {
       const pending = await start();
       await saveFromModal({ apiKey: 'fake-typed-157' });
+      await saveFromModal({ name: 'Renamed' });
       await toggleStreaming();
       const savesBefore = providerSaves().length;
 
@@ -986,14 +974,14 @@ describe('LLMSettings', () => {
       await saveFromModal({ apiKey: 'fake-typed-157' });
       await finishAll(pending, 0);
 
-      expect(providerSaves().slice(savesBefore)[0]).toMatchObject({ apiKey: 'fake-typed-157' });
-      expect(providerSaves().at(-1)).not.toHaveProperty('apiKey');
+      expect(providerSaves()).toHaveLength(savesBefore + 1);
+      expect(providerSaves().at(-1)).toMatchObject({ apiKey: 'fake-typed-157' });
       expect(providerSaves().at(-1)).not.toHaveProperty('keyRevision');
     });
   });
 
   describe('when Settings is reopened during a save', () => {
-    type Save = { key: string; value: string; commit: () => void; fail: () => void };
+    type Save = { key: string; value: string; removedIds?: string[]; commit: () => void; fail: () => void };
 
     let stored: Record<string, string>;
     let providerSaves: Save[];
@@ -1016,7 +1004,7 @@ describe('LLMSettings', () => {
           return Promise.resolve(Object.entries(stored).map(([key, value]) => ({ key, value })));
         }
         if (command !== 'set_setting') return Promise.resolve(undefined);
-        const { key, value } = args as { key: string; value: string };
+        const { key, value, removedIds } = args as { key: string; value: string; removedIds?: string[] };
         if (key !== 'llm_providers') {
           stored[key] = value;
           return Promise.resolve(undefined);
@@ -1025,13 +1013,16 @@ describe('LLMSettings', () => {
           providerSaves.push({
             key,
             value,
+            removedIds,
             commit: () => {
-              stored[key] = JSON.stringify(
-                (JSON.parse(value) as Record<string, unknown>[]).map(({ apiKey, ...provider }) => ({
-                  ...provider,
-                  apiKeyConfigured: Boolean(apiKey) || provider.apiKeyConfigured,
-                })),
+              const changed = (JSON.parse(value) as Record<string, unknown>[]).map(({ apiKey, ...provider }) => ({
+                ...provider,
+                apiKeyConfigured: Boolean(apiKey) || provider.apiKeyConfigured,
+              }) as Record<string, unknown>);
+              const kept = storedProviders().filter(
+                ({ id }) => !removedIds?.includes(id as string) && !changed.some((provider) => provider.id === id),
               );
+              stored[key] = JSON.stringify([...kept, ...changed]);
               resolve();
             },
             fail: () => reject(new Error('database is locked')),
@@ -1067,6 +1058,13 @@ describe('LLMSettings', () => {
         (container.querySelector('button[role="switch"]') as HTMLButtonElement).click();
       });
     };
+    const renameProvider = async (name = 'Renamed') => {
+      await act(async () => {
+        (providerModalProps as unknown as { onSave: (provider: unknown) => void }).onSave({
+          id: 'p-old', type: 'gemini', name, baseUrl: '',
+        });
+      });
+    };
     const addProvider = async () => {
       await act(async () => {
         (providerModalProps as unknown as { onSave: (provider: unknown) => void }).onSave({
@@ -1083,7 +1081,7 @@ describe('LLMSettings', () => {
     /** Leaves one save running and a new provider with a key in the save that waits behind it. */
     const closeWithWaitingProvider = async () => {
       await open();
-      await toggleStreaming();
+      await renameProvider();
       await advance(300);
       expect(providerSaves).toHaveLength(1);
       await addProvider();
@@ -1097,7 +1095,7 @@ describe('LLMSettings', () => {
       // Both saves finish within the autosave delay of the reopened screen.
       await open();
       await settle(providerSaves[0]);
-      expect(JSON.parse(providerSaves[1].value)[1]).toMatchObject({ id: 'p-new', apiKey: 'fake-new-176' });
+      expect(JSON.parse(providerSaves[1].value)).toEqual([expect.objectContaining({ id: 'p-new', apiKey: 'fake-new-176' })]);
       await settle(providerSaves[1]);
       await advance(1_000);
       for (const save of providerSaves.slice(2)) await settle(save);
@@ -1111,8 +1109,8 @@ describe('LLMSettings', () => {
 
       await toggleStreaming();
       await advance(300);
-      expect(providerSaves).toHaveLength(3);
-      expect(JSON.parse(providerSaves[2].value)).toHaveLength(2);
+      expect(stored.use_streaming).toBe('false');
+      expect(providerSaves).toHaveLength(2);
     });
 
     it('stays locked and does not load while a save of the closed screen runs or waits', async () => {
@@ -1139,9 +1137,8 @@ describe('LLMSettings', () => {
 
       await toggleStreaming();
       await advance(300);
-      expect(providerSaves).toHaveLength(1);
+      expect(providerSaves).toHaveLength(0);
       expect(stored.use_streaming).toBe('false');
-      await settle(providerSaves[0]);
 
       // Back to the loaded value, which is no longer the stored one.
       await toggleStreaming();
@@ -1157,9 +1154,46 @@ describe('LLMSettings', () => {
         for (const save of providerSaves) save.commit();
       }
       const saveCount = providerSaves.length;
-      expect(saveCount).toBeLessThanOrEqual(2);
+      expect(saveCount).toBe(1);
       await advance(3_000);
       expect(providerSaves).toHaveLength(saveCount);
+    });
+
+    it('keeps what another app instance stored after this screen loaded', async () => {
+      const other = { id: 'p-other', type: 'gemini', name: 'Other', baseUrl: '', apiKeyConfigured: true };
+      await open();
+      stored.llm_providers = JSON.stringify([...storedProviders(), other]);
+      stored.llm_models = JSON.stringify([{ id: 'm-other', name: 'M', providerId: 'p-other', modelId: 'g' }]);
+      stored.active_model_id = 'm-other';
+
+      await toggleStreaming();
+      await advance(300);
+      for (const save of providerSaves) await settle(save);
+      expect(stored.use_streaming).toBe('false');
+
+      await addProvider();
+      await advance(300);
+      await settle(providerSaves[providerSaves.length - 1]);
+      await act(async () => {
+        (container.querySelector('button[aria-label="Old 삭제"]') as HTMLButtonElement).click();
+      });
+      await advance(300);
+      await settle(providerSaves[providerSaves.length - 1]);
+
+      expect(storedProviders().map(({ id }) => id)).toEqual(['p-other', 'p-new']);
+      expect(stored.llm_models).toContain('m-other');
+      expect(stored.active_model_id).toBe('m-other');
+    });
+
+    it('removes a provider that was added and deleted before a save stored it', async () => {
+      await open();
+      await addProvider();
+      await act(async () => {
+        (container.querySelector('button[aria-label="New 삭제"]') as HTMLButtonElement).click();
+      });
+      await advance(300);
+      expect(providerSaves).toHaveLength(1);
+      expect(providerSaves[0]).toMatchObject({ value: '[]', removedIds: ['p-new'] });
     });
 
     it('reports a failed save of the closed screen and then loads the stored settings', async () => {
