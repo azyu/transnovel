@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import { invoke } from '../../platform/client';
+import { useEffect, useState } from 'react';
 import { useConfirmation } from '../../hooks/useConfirmation';
 import { Button } from '../common/Button';
 import { Input } from '../common/Input';
 import { NumberStepper } from '../common/NumberStepper';
 import { Toggle } from '../common/Toggle';
 import { useUIStore } from '../../stores/uiStore';
-import { getResetRevision, runSettingsSave } from '../../utils/resetAllGate';
+import { AutosaveStatus } from './AutosaveStatus';
+import { viewDraft } from './settingsDraft';
 import { useSettingsMessages } from './useSettingsMessages';
 
 type DisplayLayout = 'sideBySide' | 'stacked';
@@ -46,11 +46,7 @@ const DEFAULT_CONFIG: ViewConfig = {
 export const ViewSettings: React.FC = () => {
   const { ask, confirmation } = useConfirmation();
   const [isLoaded, setIsLoaded] = useState(false);
-  const [resetRevision, setResetRevision] = useState<string>();
   const [config, setConfig] = useState<ViewConfig>(DEFAULT_CONFIG);
-  const loadFailedRef = useRef(false);
-  const hasUserEditedRef = useRef(false);
-  const bumpViewConfigVersion = useUIStore((state) => state.bumpViewConfigVersion);
   const isDark = useUIStore((state) => state.theme) === 'dark';
   const settingsMessages = useSettingsMessages();
   const layoutOptions: { value: DisplayLayout; label: string; description: string }[] = [
@@ -77,14 +73,12 @@ export const ViewSettings: React.FC = () => {
   useEffect(() => {
     const loadSettings = async () => {
       try {
-        const settings = await invoke<{ key: string; value: string }[]>('get_settings');
-        setResetRevision(getResetRevision(settings));
+        const settings = await viewDraft.load();
         const viewConfig = settings.find(s => s.key === 'view_config');
         if (viewConfig) {
           setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(viewConfig.value) });
         }
       } catch (error) {
-        loadFailedRef.current = true;
         console.error('Failed to load view settings:', error);
       } finally {
         setIsLoaded(true);
@@ -93,34 +87,13 @@ export const ViewSettings: React.FC = () => {
     loadSettings();
   }, []);
 
-  const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
+  useEffect(() => () => viewDraft.flush(), []);
 
-  useEffect(() => {
-    if (!isLoaded) return;
-    // After load failure, do not overwrite persisted values with defaults
-    // until the user actually edits something.
-    if (loadFailedRef.current && !hasUserEditedRef.current) return;
-    const save = async () => {
-      try {
-        await invoke('set_setting', { resetRevision, key: 'view_config', value: JSON.stringify(config) });
-        bumpViewConfigVersion();
-      } catch (error) {
-        console.error('Failed to save view settings:', error);
-      }
-    };
-    pendingSaveRef.current = save;
-    const t = setTimeout(() => {
-      void runSettingsSave('view', save);
-      pendingSaveRef.current = null;
-    }, 300);
-    return () => clearTimeout(t);
-  }, [config, isLoaded, bumpViewConfigVersion, resetRevision]);
-  useEffect(() => {
-    return () => {
-      const save = pendingSaveRef.current;
-      if (save) void runSettingsSave('view', save);
-    };
-  }, []);
+  const changeConfig = (next: ViewConfig) => {
+    setConfig(next);
+    // The load replaces a change made before it ends.
+    if (isLoaded) viewDraft.edit('view_config', JSON.stringify(next));
+  };
 
   const handleReset = async () => {
     const confirmed = await ask(settingsMessages.view.confirmReset, {
@@ -128,30 +101,26 @@ export const ViewSettings: React.FC = () => {
       kind: 'warning',
     });
     if (confirmed) {
-      hasUserEditedRef.current = true;
-      setConfig(DEFAULT_CONFIG);
+      changeConfig(DEFAULT_CONFIG);
     }
   };
 
   const applyPreset = (preset: (typeof colorPresets)[number]) => {
-    hasUserEditedRef.current = true;
-    setConfig(prev => ({
-      ...prev,
-      textColor: preset.text,
-      backgroundColor: preset.bg,
-    }));
+    changeConfig({ ...config, textColor: preset.text, backgroundColor: preset.bg });
   };
 
   const updateConfig = <K extends keyof ViewConfig>(key: K, value: ViewConfig[K]) => {
-    hasUserEditedRef.current = true;
-    setConfig(prev => ({ ...prev, [key]: value }));
+    changeConfig({ ...config, [key]: value });
   };
 
   return (
     <div className="space-y-6">
       {confirmation}
       <div className={`border-b pb-4 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
-        <h2 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>{settingsMessages.view.title}</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>{settingsMessages.view.title}</h2>
+          <AutosaveStatus owner="view" onRetry={() => viewDraft.save()} />
+        </div>
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{settingsMessages.view.description}</p>
       </div>
 

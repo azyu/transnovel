@@ -5,7 +5,7 @@ import { Input } from '../../common/Input';
 import { Modal } from '../../common/Modal';
 import { useUIStore } from '../../../stores/uiStore';
 import type { ModelConfig, ProviderConfig, ModelOption } from './types';
-import { PROVIDER_PRESETS, FALLBACK_MODELS } from './types';
+import { FALLBACK_MODELS } from './types';
 import { useSettingsMessages } from '../useSettingsMessages';
 
 interface GeminiModel {
@@ -19,6 +19,8 @@ interface OpenRouterModel {
   name: string;
   context_length: number;
 }
+
+type FallbackReason = 'unsupported' | 'noKey' | 'empty' | 'failed';
 
 interface ModelModalProps {
   isOpen: boolean;
@@ -49,6 +51,8 @@ export const ModelModal: React.FC<ModelModalProps> = ({
   const [saving, setSaving] = useState(false);
   
   const [models, setModels] = useState<ModelOption[]>([]);
+  /** Why the list did not come from the provider. */
+  const [fallbackReason, setFallbackReason] = useState<FallbackReason | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const modelRequest = useRef<symbol | null>(null);
   const providerIdInputId = useId();
@@ -57,7 +61,6 @@ export const ModelModal: React.FC<ModelModalProps> = ({
 
   const selectedProvider = providers.find(p => p.id === providerId);
   const providerType = selectedProvider?.type;
-  const preset = providerType ? PROVIDER_PRESETS[providerType] : null;
   const isEditing = !!editingModel;
   const supportsModelDiscovery = providerType === 'gemini'
     || providerType === 'openrouter'
@@ -86,6 +89,7 @@ export const ModelModal: React.FC<ModelModalProps> = ({
     const request = Symbol();
     modelRequest.current = request;
     setModels([]);
+    setFallbackReason(null);
     if (isLocked) {
       setModels([]);
       setLoadingModels(false);
@@ -98,8 +102,13 @@ export const ModelModal: React.FC<ModelModalProps> = ({
       return;
     }
 
-    if (!supportsModelDiscovery) {
+    const showFallback = (reason: FallbackReason) => {
       setModels(FALLBACK_MODELS[providerType] || []);
+      setFallbackReason(reason);
+    };
+
+    if (!supportsModelDiscovery) {
+      showFallback('unsupported');
       setLoadingModels(false);
       return;
     }
@@ -109,8 +118,9 @@ export const ModelModal: React.FC<ModelModalProps> = ({
     const hasKey = !!selectedProvider.apiKeyConfigured;
     const keyArgs = { providerId: requestedProviderId };
 
-    if (!hasKey && preset?.apiKeyRequired) {
-      setModels(FALLBACK_MODELS[providerType] || []);
+    // Only an OAuth provider signs in without a key.
+    if (!hasKey && providerType !== 'openai-oauth') {
+      showFallback('noKey');
       setLoadingModels(false);
       return;
     }
@@ -119,21 +129,21 @@ export const ModelModal: React.FC<ModelModalProps> = ({
     try {
       let fetchedModels: ModelOption[] = [];
       
-      if (providerType === 'gemini' && hasKey) {
+      if (providerType === 'gemini') {
         const result = await invoke<GeminiModel[]>('fetch_gemini_models', keyArgs);
         fetchedModels = result.map(m => ({
           id: m.name,
           name: m.display_name,
           contextLength: m.input_token_limit,
         }));
-      } else if (providerType === 'openrouter' && hasKey) {
+      } else if (providerType === 'openrouter') {
         const result = await invoke<OpenRouterModel[]>('fetch_openrouter_models', keyArgs);
         fetchedModels = result.map(m => ({
           id: m.id,
           name: m.name,
           contextLength: m.context_length,
         }));
-      } else if ((providerType === 'openai' || providerType === 'custom') && hasKey) {
+      } else if (providerType === 'openai' || providerType === 'custom') {
         const result = await invoke<OpenRouterModel[]>('fetch_openai_compatible_models', keyArgs);
         fetchedModels = result.map(m => ({
           id: m.id,
@@ -156,18 +166,18 @@ export const ModelModal: React.FC<ModelModalProps> = ({
       if (fetchedModels.length > 0) {
         setModels(fetchedModels);
       } else {
-        setModels(FALLBACK_MODELS[providerType] || []);
+        showFallback('empty');
       }
     } catch {
       // The error is not logged: it can name the provider endpoint.
       if (request !== modelRequest.current) return;
-      setModels(FALLBACK_MODELS[providerType] || []);
+      showFallback('failed');
     } finally {
       if (request === modelRequest.current) {
         setLoadingModels(false);
       }
     }
-  }, [selectedProvider, providerType, preset, supportsModelDiscovery, isLocked]);
+  }, [selectedProvider, providerType, supportsModelDiscovery, isLocked]);
 
   useEffect(() => {
     if (!isOpen || !providerId || isLocked) return;
@@ -291,6 +301,12 @@ export const ModelModal: React.FC<ModelModalProps> = ({
             <p className={`text-sm font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
               {modelModalMessages.availableModels}
             </p>
+            {fallbackReason && (
+              <p role="status" className={`text-xs ${isDark ? 'text-amber-400' : 'text-amber-600'}`}>
+                {modelModalMessages.fallback[fallbackReason]}{' '}
+                {models.length > 0 ? modelModalMessages.fallback.builtInList : modelModalMessages.fallback.typeModelId}
+              </p>
+            )}
             <div className={`min-h-20 max-h-32 overflow-y-auto rounded-lg border ${isDark ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-slate-50'}`}>
               {models.map(m => (
                 <button

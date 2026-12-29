@@ -1,11 +1,12 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { useEffect, useId, useState } from 'react';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { Toggle } from '../common/Toggle';
 import { useUIStore } from '../../stores/uiStore';
 import { useTranslationStore } from '../../stores/translationStore';
-import { getResetRevision, runSettingsSave } from '../../utils/resetAllGate';
+import { getResetRevision } from '../../utils/resetAllGate';
+import { AutosaveStatus } from './AutosaveStatus';
+import { translationDraft } from './settingsDraft';
 import { useSettingsMessages } from './useSettingsMessages';
 
 export const TranslationSettings: React.FC = () => {
@@ -30,7 +31,7 @@ export const TranslationSettings: React.FC = () => {
   useEffect(() => {
     const loadSettings = async () => {
       try {
-        const settings = await invoke<{ key: string; value: string }[]>('get_settings');
+        const settings = await translationDraft.load();
         setResetRevision(getResetRevision(settings));
         const promptSetting = settings.find(s => s.key === 'system_prompt');
         const noteSetting = settings.find(s => s.key === 'translation_note');
@@ -60,40 +61,16 @@ export const TranslationSettings: React.FC = () => {
     loadSettings();
   }, []);
 
-  const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
+  useEffect(() => () => translationDraft.flush(), []);
 
-  useEffect(() => {
-    if (!isLoaded) return;
-    const save = async () => {
-      // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
-      const results = await Promise.allSettled([
-        invoke('set_setting', { resetRevision, key: 'system_prompt', value: systemPrompt }),
-        invoke('set_setting', { resetRevision, key: 'translation_note', value: translationNote }),
-        invoke('set_setting', { resetRevision, key: 'substitutions', value: substitutions }),
-        invoke('set_setting', {
-          resetRevision,
-          key: 'auto_proper_noun_dictionary_enabled',
-          value: autoProperNounDictionaryEnabled ? 'true' : 'false',
-        }),
-      ]);
-      const failure = results.find((result) => result.status === 'rejected');
-      if (failure) {
-        console.error('Failed to save settings:', failure.reason);
-      }
-    };
-    pendingSaveRef.current = save;
-    const t = setTimeout(() => {
-      void runSettingsSave('translation', save);
-      pendingSaveRef.current = null;
-    }, 500);
-    return () => clearTimeout(t);
-  }, [systemPrompt, translationNote, substitutions, autoProperNounDictionaryEnabled, isLoaded, resetRevision]);
-  useEffect(() => {
-    return () => {
-      const save = pendingSaveRef.current;
-      if (save) void runSettingsSave('translation', save);
-    };
-  }, []);
+  // A screen whose load failed shows defaults, which must not replace the stored values.
+  const record = (key: string, value: string) => {
+    if (isLoaded) translationDraft.edit(key, value);
+  };
+  const changeSystemPrompt = (value: string) => {
+    setSystemPrompt(value);
+    record('system_prompt', value);
+  };
 
   const handleResetPrompt = async () => {
     const confirmed = await ask(translationMessages.confirmResetPrompt, {
@@ -101,7 +78,7 @@ export const TranslationSettings: React.FC = () => {
       kind: 'warning',
     });
     if (confirmed) {
-      setSystemPrompt(translationMessages.defaultSystemPrompt);
+      changeSystemPrompt(translationMessages.defaultSystemPrompt);
     }
   };
 
@@ -115,7 +92,10 @@ export const TranslationSettings: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className={`border-b pb-4 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
-        <h2 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>{translationMessages.title}</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>{translationMessages.title}</h2>
+          <AutosaveStatus owner="translation" onRetry={() => translationDraft.save()} />
+        </div>
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{translationMessages.description}</p>
       </div>
 
@@ -128,7 +108,7 @@ export const TranslationSettings: React.FC = () => {
             <textarea
               id={systemPromptId}
               value={systemPrompt}
-              onChange={(e) => setSystemPrompt(e.target.value)}
+              onChange={(e) => changeSystemPrompt(e.target.value)}
               rows={10}
               className={textareaClass}
               placeholder={translationMessages.defaultSystemPrompt}
@@ -150,7 +130,10 @@ export const TranslationSettings: React.FC = () => {
             <Toggle
               label={translationMessages.autoProperNounToggleLabel}
               checked={autoProperNounDictionaryEnabled}
-              onChange={setAutoProperNounDictionaryEnabled}
+              onChange={(enabled) => {
+                setAutoProperNounDictionaryEnabled(enabled);
+                record('auto_proper_noun_dictionary_enabled', enabled ? 'true' : 'false');
+              }}
             />
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
               {translationMessages.autoProperNounToggleDescription}
@@ -192,7 +175,10 @@ export const TranslationSettings: React.FC = () => {
           <textarea
             id={translationNoteId}
             value={translationNote}
-            onChange={(e) => setTranslationNote(e.target.value)}
+            onChange={(e) => {
+              setTranslationNote(e.target.value);
+              record('translation_note', e.target.value);
+            }}
             rows={4}
             className={textareaClass}
             placeholder={translationMessages.translationNotePlaceholder}
@@ -207,7 +193,10 @@ export const TranslationSettings: React.FC = () => {
           <textarea
             id={substitutionsId}
             value={substitutions}
-            onChange={(e) => setSubstitutions(e.target.value)}
+            onChange={(e) => {
+              setSubstitutions(e.target.value);
+              record('substitutions', e.target.value);
+            }}
             rows={6}
             className={textareaClass}
             placeholder={translationMessages.substitutionsPlaceholder}

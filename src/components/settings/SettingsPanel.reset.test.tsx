@@ -5,6 +5,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { ask, message } from '@tauri-apps/plugin-dialog';
 import { SettingsPanel } from './SettingsPanel';
 import { messages } from '../../i18n';
+import { translationDraft, viewDraft } from './settingsDraft';
+import { unsavedLlm } from './llm/unsavedEdits';
 import { useUIStore } from '../../stores/uiStore';
 import { useCacheDeletionStore } from '../../stores/cacheDeletionStore';
 import { reloadApp } from '../../utils/reloadApp';
@@ -100,6 +102,9 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
       root.unmount();
     });
     container.remove();
+    translationDraft.discard();
+    viewDraft.discard();
+    unsavedLlm.discard();
     endResetAll();
     resumeAfterResetAll();
     consoleErrorSpy.mockRestore();
@@ -124,9 +129,13 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
       root.render(<SettingsPanel />);
     });
     await flush();
-    // The LLM tab saves only after a user edit.
+    // A tab saves only after a user edit.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('button[aria-labelledby="llm-streaming-heading"]')!.click();
+      const prompt = container.querySelector<HTMLTextAreaElement>('#settings-panel-translation textarea')!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt, 'edited prompt');
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+      container.querySelector<HTMLButtonElement>('#settings-panel-view [role="switch"]')!.click();
     });
   };
 
