@@ -227,7 +227,7 @@ commands::chapter_persistence:: get_persisted_chapter
 commands::series::       start_batch_translation, pause_translation, resume_translation, stop_translation,
                          get_translation_progress, get_completed_chapters
 commands::export::       export_novel, save_chapter, save_chapter_with_dialog
-commands::settings::     get_settings, set_setting, get_api_keys, add_api_key, remove_api_key,
+commands::settings::     get_settings, set_setting, save_llm_settings, get_api_keys, add_api_key, remove_api_key,
                          open_url,
                          fetch_gemini_models, fetch_openrouter_models, fetch_openai_compatible_models,
                          get_cache_stats, get_cache_stats_detailed, clear_cache, clear_cache_by_novel, reset_all,
@@ -448,17 +448,26 @@ preserves the address. Replacing a key embedded in the address requires a new ad
 previous key. Stored keys stay in the backend. The read writes nothing.
 Backend code reads the full settings through `load_settings`.
 
-After Reset All, the view includes a `reset_revision` string. Each `set_setting` call sends that
+After Reset All, the view includes a `reset_revision` string. Each `set_setting` and
+`save_llm_settings` call sends that
 snapshot's `resetRevision`. The write transaction rejects older snapshots so a delayed save in
 another app instance cannot restore deleted settings.
 
-For `llm_providers` and `llm_models`, `set_setting` receives changes and not the complete list: `value` holds the
-added and edited entries, and `removedIds` holds the ids of the deleted entries. The write transaction applies them to
-the stored list. Every other stored entry stays, so a save does not remove an entry that another app instance
-added. A deleted provider also removes its stored models. If the stored active model is deleted, the first remaining
-model becomes active. If two instances edit the same entry, the later save wins. An entry without an `id` rejects the save.
+`save_llm_settings` saves the edits of the LLM settings screen. `set_setting` refuses `llm_providers` and `llm_models`.
+The `changes` argument is `{ providers?, models?, activeModelId?, useStreaming? }`. Each list is
+`{ changed, removedIds }`: the added and edited entries, and the ids of the deleted entries. One write transaction applies
+the changes to the stored values and settles the references:
+- Every other stored entry stays, so a save does not remove an entry that another app instance added.
+- A deleted provider also removes the models that use it in the stored list.
+- An added or edited model is dropped if its provider no longer exists.
+- `activeModelId` is a selection of the user. If that model does not exist, the stored active model stays. If the stored
+  active model does not exist either, the first added model or the first remaining model becomes active.
+- If two instances edit the same entry, the later save wins. An entry without an `id` rejects the save.
 
-A `set_setting("llm_providers")` entry handles `apiKey` as follows:
+The command returns the settings view after the save. An error means that no change was stored, unless only the read of
+the view failed.
+
+A provider entry handles `apiKey` as follows:
 - A non-blank value is a new key. A blank value rejects the save.
 - `""` removes the key.
 - Without `apiKey`, the entry keeps the stored key of the same id while type and key destination stay the
@@ -477,8 +486,9 @@ time; current entries stay unchanged. The conversion does nothing while `config.
 database stays available. Until the conversion runs, a `llm_providers` save over an unreadable stored value
 is refused, and a `llm_models` save keeps the stored legacy entries, also those it sends back without `providerId`.
 
-The LLM settings screen saves only the values that differ from those it last loaded or saved (`llm/storedList.ts`). It
-does not show the changes of another app instance until it loads the settings again. Its autosaves run one at a time, and a save
+The LLM settings screen saves only the values that differ from those it last loaded or saved (`llm/storedList.ts`). After a
+save it shows the returned view, which includes the changes of another app instance, unless the user made a later edit or has a
+form open. Its autosaves run one at a time, and a save
 requested meanwhile replaces the waiting one. All mounts of the screen share this queue (`llm/saveQueue.ts`), and
 the screen loads the settings only when no save runs or waits. The screen holds a typed key only until a save
 stores it (`llm/pendingKeys.ts`); the provider list and queued saves carry a revision number instead of the key. A failed provider save shows a localized message.

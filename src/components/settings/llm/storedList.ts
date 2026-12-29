@@ -31,6 +31,11 @@ export class StoredList<T extends { id: string }> {
     if (!this.contents.has(id)) this.contents.set(id, '');
   }
 
+  /** Keeps a later save from removing the entries. */
+  forget(ids: string[]): void {
+    for (const id of ids) this.contents.delete(id);
+  }
+
   /** The changes that `entries` needs, or null without any. */
   changes(entries: T[]): ListChanges<T> | null {
     const ids = new Set(entries.map(({ id }) => id));

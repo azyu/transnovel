@@ -35,6 +35,41 @@ vi.mock('./llm/ModelModal', () => ({
   },
 }));
 
+type Entry = Record<string, unknown> & { id: string };
+type Changes = {
+  providers?: { changed: Entry[]; removedIds: string[] };
+  models?: { changed: Entry[]; removedIds: string[] };
+  activeModelId?: string;
+  useStreaming?: boolean;
+};
+const changesOf = (args: unknown) => (args as { changes: Changes }).changes;
+
+/** `save_llm_settings` of the backend, applied to its settings view. */
+const applyChanges = (view: Record<string, string>, changes: Changes) => {
+  const merge = (key: string, list: Changes['providers']) => {
+    let entries = JSON.parse(view[key] ?? '[]') as Entry[];
+    entries = entries.filter(({ id }) => !list?.removedIds.includes(id));
+    for (const { apiKey, ...entry } of list?.changed ?? []) {
+      const index = entries.findIndex(({ id }) => id === entry.id);
+      const saved = key === 'llm_providers'
+        ? { ...entry, apiKeyConfigured: Boolean(apiKey) || Boolean(entry.apiKeyConfigured) }
+        : entry;
+      if (index >= 0) entries[index] = saved;
+      else entries.push(saved);
+    }
+    return entries;
+  };
+  const models = merge('llm_models', changes.models).filter(
+    ({ providerId }) => !changes.providers?.removedIds.includes(providerId as string),
+  );
+  view.llm_providers = JSON.stringify(merge('llm_providers', changes.providers));
+  view.llm_models = JSON.stringify(models);
+  const exists = (id?: string) => models.some((model) => model.id === id);
+  view.active_model_id = [changes.activeModelId, view.active_model_id, models[0]?.id].find(exists) ?? '';
+  if (changes.useStreaming !== undefined) view.use_streaming = String(changes.useStreaming);
+};
+const toSettings = (view: Record<string, string>) => Object.entries(view).map(([key, value]) => ({ key, value }));
+
 describe('LLMSettings', () => {
   const invokeMock = vi.mocked(invoke);
   let container: HTMLDivElement;
@@ -145,7 +180,7 @@ describe('LLMSettings', () => {
     expect(addProviderButtonAfterLoad).toBeTruthy();
     expect(addProviderButtonAfterLoad).toBeDisabled();
 
-    const setSettingCallsBeforeUnmount = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
+    const setSettingCallsBeforeUnmount = invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings');
     expect(setSettingCallsBeforeUnmount).toHaveLength(0);
 
     await act(async () => {
@@ -156,7 +191,7 @@ describe('LLMSettings', () => {
       vi.runOnlyPendingTimers();
     });
 
-    const setSettingCallsAfterUnmount = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
+    const setSettingCallsAfterUnmount = invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings');
     expect(setSettingCallsAfterUnmount).toHaveLength(0);
   });
 
@@ -478,9 +513,7 @@ describe('LLMSettings', () => {
 
     const activeModelSaveCalls = invokeMock.mock.calls.filter(
       ([command, payload]) =>
-        command === 'set_setting'
-        && (payload as { key?: string; value?: string } | undefined)?.key === 'active_model_id'
-        && (payload as { key?: string; value?: string } | undefined)?.value === 'model-2',
+        command === 'save_llm_settings' && changesOf(payload).activeModelId === 'model-2',
     );
     expect(activeModelSaveCalls).toHaveLength(0);
   });
@@ -599,6 +632,9 @@ describe('LLMSettings', () => {
           { key: 'use_streaming', value: 'false' },
         ];
       }
+      if (command === 'save_llm_settings') {
+        return [{ key: 'llm_providers', value: JSON.stringify(viewProviders) }, { key: 'use_streaming', value: 'true' }];
+      }
       return undefined;
     });
 
@@ -616,9 +652,9 @@ describe('LLMSettings', () => {
       await Promise.resolve();
     });
 
-    const saves = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
+    const saves = invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings');
     expect(saves.map(([, args]) => args)).toEqual([
-      { resetRevision: undefined, key: 'use_streaming', value: 'true', removedIds: undefined },
+      { resetRevision: undefined, changes: { useStreaming: true } },
     ]);
     expect(container.textContent).toContain('••••••••');
   });
@@ -645,12 +681,15 @@ describe('LLMSettings', () => {
 
     const providerSaves = () =>
       invokeMock.mock.calls
-        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers')
-        .map(([, args]) => JSON.parse((args as { value: string }).value) as Record<string, unknown>[]);
+        .filter(([command, args]) => command === 'save_llm_settings' && changesOf(args).providers)
+        .map(([, args]) => changesOf(args).providers!.changed);
 
     const runSession = async (failKeySave: boolean) => {
       vi.useFakeTimers();
       let failNext = failKeySave;
+      const view: Record<string, string> = {
+        llm_providers: JSON.stringify([{ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: false }]),
+      };
       invokeMock.mockImplementation(async (command: string, args?: unknown) => {
         if (command === 'get_settings') {
           return [
@@ -661,10 +700,13 @@ describe('LLMSettings', () => {
             { key: 'llm_models', value: '[]' },
           ];
         }
-        const value = (args as { key?: string; value?: string } | undefined)?.value ?? '';
-        if (command === 'set_setting' && failNext && value.includes('fake-typed-157')) {
-          failNext = false;
-          throw new Error('database is locked');
+        if (command === 'save_llm_settings') {
+          if (failNext && JSON.stringify(args).includes('fake-typed-157')) {
+            failNext = false;
+            throw new Error('database is locked');
+          }
+          applyChanges(view, changesOf(args));
+          return toSettings(view);
         }
         return undefined;
       });
@@ -716,8 +758,8 @@ describe('LLMSettings', () => {
       };
     const providerSaves = () =>
       invokeMock.mock.calls
-        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'llm_providers')
-        .map(([, args]) => (JSON.parse((args as { value: string }).value) as Record<string, unknown>[])[0]);
+        .filter(([command, args]) => command === 'save_llm_settings' && changesOf(args).providers)
+        .map(([, args]) => changesOf(args).providers!.changed[0]);
 
     let inFlight = 0;
     let maxInFlight = 0;
@@ -736,6 +778,9 @@ describe('LLMSettings', () => {
       maxInFlight = 0;
       const pending: Deferred[] = [];
       outstanding = pending;
+      const view: Record<string, string> = {
+        llm_providers: JSON.stringify([{ id: 'p-g', type: 'gemini', name: 'G', baseUrl: '', apiKeyConfigured: false }]),
+      };
       invokeMock.mockImplementation((command: string, args?: unknown) => {
         if (command === 'get_settings') {
           return Promise.resolve([
@@ -746,10 +791,14 @@ describe('LLMSettings', () => {
             { key: 'llm_models', value: '[]' },
           ]);
         }
-        if (command === 'set_setting' && (args as { key: string }).key === 'llm_providers') {
+        if (command === 'save_llm_settings' && !changesOf(args).providers) {
+          applyChanges(view, changesOf(args));
+          return Promise.resolve(toSettings(view));
+        }
+        if (command === 'save_llm_settings') {
           inFlight += 1;
           maxInFlight = Math.max(maxInFlight, inFlight);
-          return new Promise<void>((resolve, reject) => {
+          return new Promise((resolve, reject) => {
             let settled = false;
             const done = () => {
               if (settled) return false;
@@ -759,7 +808,9 @@ describe('LLMSettings', () => {
             };
             pending.push({
               resolve: () => {
-                if (done()) resolve();
+                if (!done()) return;
+                applyChanges(view, changesOf(args));
+                resolve(toSettings(view));
               },
               reject: (error) => {
                 if (done()) reject(error);
@@ -874,8 +925,8 @@ describe('LLMSettings', () => {
     };
     const streamingSaves = () =>
       invokeMock.mock.calls
-        .filter(([command, args]) => command === 'set_setting' && (args as { key: string }).key === 'use_streaming')
-        .map(([, args]) => (args as { value: string }).value);
+        .filter(([command, args]) => command === 'save_llm_settings' && changesOf(args).useStreaming !== undefined)
+        .map(([, args]) => String(changesOf(args).useStreaming));
 
     it('runs one provider save at a time and an unrelated edit does not resend the key', async () => {
       const pending = await start();
@@ -981,7 +1032,7 @@ describe('LLMSettings', () => {
   });
 
   describe('when Settings is reopened during a save', () => {
-    type Save = { key: string; value: string; removedIds?: string[]; commit: () => void; fail: () => void };
+    type Save = { changed: Entry[]; removedIds: string[]; commit: () => void; fail: () => void };
 
     let stored: Record<string, string>;
     let providerSaves: Save[];
@@ -1003,27 +1054,21 @@ describe('LLMSettings', () => {
         if (command === 'get_settings') {
           return Promise.resolve(Object.entries(stored).map(([key, value]) => ({ key, value })));
         }
-        if (command !== 'set_setting') return Promise.resolve(undefined);
-        const { key, value, removedIds } = args as { key: string; value: string; removedIds?: string[] };
-        if (key !== 'llm_providers') {
-          stored[key] = value;
-          return Promise.resolve(undefined);
-        }
-        return new Promise<void>((resolve, reject) => {
+        if (command !== 'save_llm_settings') return Promise.resolve(undefined);
+        const changes = changesOf(args);
+        const commit = () => {
+          applyChanges(stored, changes);
+          return toSettings(stored);
+        };
+        if (!changes.providers) return Promise.resolve(commit());
+        return new Promise((resolve, reject) => {
+          let settled = false;
           providerSaves.push({
-            key,
-            value,
-            removedIds,
+            ...changes.providers!,
             commit: () => {
-              const changed = (JSON.parse(value) as Record<string, unknown>[]).map(({ apiKey, ...provider }) => ({
-                ...provider,
-                apiKeyConfigured: Boolean(apiKey) || provider.apiKeyConfigured,
-              }) as Record<string, unknown>);
-              const kept = storedProviders().filter(
-                ({ id }) => !removedIds?.includes(id as string) && !changed.some((provider) => provider.id === id),
-              );
-              stored[key] = JSON.stringify([...kept, ...changed]);
-              resolve();
+              if (settled) return;
+              settled = true;
+              resolve(commit());
             },
             fail: () => reject(new Error('database is locked')),
           });
@@ -1095,7 +1140,7 @@ describe('LLMSettings', () => {
       // Both saves finish within the autosave delay of the reopened screen.
       await open();
       await settle(providerSaves[0]);
-      expect(JSON.parse(providerSaves[1].value)).toEqual([expect.objectContaining({ id: 'p-new', apiKey: 'fake-new-176' })]);
+      expect(providerSaves[1].changed).toEqual([expect.objectContaining({ id: 'p-new', apiKey: 'fake-new-176' })]);
       await settle(providerSaves[1]);
       await advance(1_000);
       for (const save of providerSaves.slice(2)) await settle(save);
@@ -1133,7 +1178,7 @@ describe('LLMSettings', () => {
       await close();
       await open();
       await advance(1_000);
-      expect(commands).not.toContain('set_setting');
+      expect(commands).not.toContain('save_llm_settings');
 
       await toggleStreaming();
       await advance(300);
@@ -1183,6 +1228,62 @@ describe('LLMSettings', () => {
       expect(storedProviders().map(({ id }) => id)).toEqual(['p-other', 'p-new']);
       expect(stored.llm_models).toContain('m-other');
       expect(stored.active_model_id).toBe('m-other');
+      // The saved view also shows them.
+      expect(container.textContent).toContain('Other');
+    });
+
+    it.each(['provider', 'model'])(
+      'leaves the active model and moved models to the backend when a %s is deleted',
+      async (deleted) => {
+        const model = (id: string, providerId: string) => ({ id, name: id, providerId, modelId: 'g' });
+        stored.llm_providers = JSON.stringify([
+          ...storedProviders(),
+          { id: 'p-keep', type: 'gemini', name: 'Keep', baseUrl: '', apiKeyConfigured: true },
+        ]);
+        stored.llm_models = JSON.stringify([model('m-1', 'p-old'), model('m-2', 'p-old'), model('m-3', 'p-keep')]);
+        stored.active_model_id = 'm-1';
+        await open();
+        // Another app instance moves m-2 to the other provider and selects it.
+        stored.llm_models = JSON.stringify([model('m-1', 'p-old'), model('m-2', 'p-keep'), model('m-3', 'p-keep')]);
+        stored.active_model_id = 'm-2';
+
+        await act(async () => {
+          (container.querySelector(`button[aria-label="${deleted === 'provider' ? 'Old' : 'm-1'} 삭제"]`) as HTMLButtonElement).click();
+        });
+        await advance(300);
+        for (const save of providerSaves) await settle(save);
+
+        const changes = invokeMock.mock.calls
+          .filter(([command]) => command === 'save_llm_settings')
+          .map(([, args]) => changesOf(args));
+        expect(changes).toEqual([
+          deleted === 'provider'
+            ? { providers: { changed: [], removedIds: ['p-old'] } }
+            : { models: { changed: [], removedIds: ['m-1'] } },
+        ]);
+        expect(stored.active_model_id).toBe('m-2');
+        expect(container.textContent).toContain('m-2');
+
+        // A click on a model is saved as the selection of the user.
+        await act(async () => {
+          Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('m-3'))!.click();
+        });
+        await advance(300);
+        expect(stored.active_model_id).toBe('m-3');
+      },
+    );
+
+    it('keeps an edit made while a save runs', async () => {
+      await open();
+      await renameProvider();
+      await advance(300);
+      await toggleStreaming();
+      await settle(providerSaves[0]);
+      expect(container.querySelector('button[role="switch"]')).toHaveAttribute('aria-checked', 'false');
+      await advance(300);
+      expect(stored.use_streaming).toBe('false');
+      expect(storedProviders()[0]).toMatchObject({ name: 'Renamed' });
+      expect(providerSaves).toHaveLength(1);
     });
 
     it('removes a provider that was added and deleted before a save stored it', async () => {
@@ -1193,7 +1294,7 @@ describe('LLMSettings', () => {
       });
       await advance(300);
       expect(providerSaves).toHaveLength(1);
-      expect(providerSaves[0]).toMatchObject({ value: '[]', removedIds: ['p-new'] });
+      expect(providerSaves[0]).toMatchObject({ changed: [], removedIds: ['p-new'] });
     });
 
     it('reports a failed save of the closed screen and then loads the stored settings', async () => {

@@ -377,6 +377,7 @@ mod tests {
         for command in [
             "reset_all",
             "set_setting",
+            "save_llm_settings",
             "get_api_keys",
             "add_api_key",
             "remove_api_key",

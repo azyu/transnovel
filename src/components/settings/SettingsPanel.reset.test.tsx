@@ -36,7 +36,7 @@ const STORED_SETTINGS = [
   { key: 'system_prompt', value: 'stored prompt' },
   { key: 'view_config', value: '{}' },
   { key: 'llm_providers', value: '[]' },
-  { key: 'llm_models', value: JSON.stringify([{ id: 'm-1', name: 'Model A', providerId: 'p-1', modelId: 'g' }]) },
+  { key: 'llm_models', value: '[]' },
 ];
 
 const deferred = () => {
@@ -81,6 +81,11 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
         const key = (args as { key: string }).key;
         events.push(`set_setting:${key}`);
         return setSettingImpl(key);
+      }
+      if (command === 'save_llm_settings') {
+        events.push(command);
+        await setSettingImpl(command);
+        return STORED_SETTINGS;
       }
       if (command === 'reset_all') {
         events.push('reset_all');
@@ -148,9 +153,9 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
   it('binds debounced saves to the reset revision read by each tab', async () => {
     await renderLoadedPanel();
     await advance(1_000);
-    const saves = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
-    expect(saves.map(([, args]) => (args as { key: string }).key)).toEqual(
-      expect.arrayContaining(['use_streaming', 'system_prompt', 'view_config']),
+    const saves = invokeMock.mock.calls.filter(([command]) => /^(set_setting|save_llm_settings)$/.test(command));
+    expect(saves.map(([command, args]) => (args as { key?: string }).key ?? command)).toEqual(
+      expect.arrayContaining(['save_llm_settings', 'system_prompt', 'view_config']),
     );
     for (const [, args] of saves) {
       expect(args).toMatchObject({ resetRevision: '123' });
@@ -191,20 +196,14 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
     expect(settingWritesAfterReset()).toEqual([]);
   });
 
-  it('waits for every IPC of a tab save even after one of them failed', async () => {
+  it('waits for the save of one tab after the save of another tab failed', async () => {
     askMock.mockResolvedValue(true);
     const hanging = deferred();
-    setSettingImpl = (key) => {
-      if (key === 'use_streaming') return Promise.reject(new Error('disk full'));
-      if (key === 'active_model_id') return hanging.promise;
-      return Promise.resolve();
-    };
+    setSettingImpl = (key) =>
+      key === 'save_llm_settings' ? hanging.promise : Promise.reject(new Error('disk full'));
     await renderLoadedPanel();
-    await act(async () => {
-      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Model A'))!.click();
-    });
     await advance(600);
-    expect(events).toEqual(expect.arrayContaining(['set_setting:use_streaming', 'set_setting:active_model_id']));
+    expect(events).toEqual(expect.arrayContaining(['save_llm_settings', 'set_setting:system_prompt']));
 
     await clickReset();
     expect(events).not.toContain('reset_all');
@@ -246,7 +245,7 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
     await advance(0);
     expect(events).toContain('set_setting:system_prompt');
     expect(events).toContain('set_setting:view_config');
-    expect(events).toContain('set_setting:use_streaming');
+    expect(events).toContain('save_llm_settings');
     expect(vi.mocked(reloadApp)).not.toHaveBeenCalled();
   });
 
@@ -260,6 +259,6 @@ describe('SettingsPanel reset with loaded settings tabs', () => {
     expect(events).not.toContain('reset_all');
     expect(events).toContain('set_setting:system_prompt');
     expect(events).toContain('set_setting:view_config');
-    expect(events).toContain('set_setting:use_streaming');
+    expect(events).toContain('save_llm_settings');
   });
 });

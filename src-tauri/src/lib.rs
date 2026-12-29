@@ -49,6 +49,7 @@ pub fn run() {
             commands::export::save_chapter_with_dialog,
             commands::settings::get_settings,
             commands::settings::set_setting,
+            commands::settings::save_llm_settings,
             commands::settings::get_api_keys,
             commands::settings::add_api_key,
             commands::settings::remove_api_key,

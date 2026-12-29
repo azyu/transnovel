@@ -431,7 +431,13 @@ describe('ProviderModal', () => {
 
     it('saves only the new key and discovers models by the new provider id', async () => {
       vi.useFakeTimers();
-      invokeMock.mockResolvedValue([]);
+      const savedProviders = (args: unknown) =>
+        (args as { changes: { providers: { changed: ProviderConfig[] } } }).changes.providers.changed;
+      invokeMock.mockImplementation(async (command, args) => {
+        if (command !== 'save_llm_settings') return [];
+        const view = savedProviders(args).map(({ id, type, name }) => ({ id, type, name, apiKeyConfigured: true }));
+        return [{ key: 'llm_providers', value: JSON.stringify(view) }];
+      });
       await act(async () => root.render(<LLMSettings />));
       const add = (title: string) => {
         const heading = Array.from(container.querySelectorAll('h3')).find((item) => item.textContent === title)!;
@@ -447,10 +453,8 @@ describe('ProviderModal', () => {
       await act(async () => button('저장').click());
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
 
-      const save = invokeMock.mock.calls.find(([command, args]) =>
-        command === 'set_setting' && (args as { key: string }).key === 'llm_providers',
-      );
-      const providers = JSON.parse((save![1] as { value: string }).value) as ProviderConfig[];
+      const save = invokeMock.mock.calls.find(([command]) => command === 'save_llm_settings');
+      const providers = savedProviders(save![1]);
       expect(providers).toEqual([expect.objectContaining({ type: 'openrouter', apiKey: 'fake-openrouter-160' })]);
       await act(async () => add('모델').click());
       expect(invokeMock.mock.calls.filter(([command]) => command.startsWith('fetch_'))).toEqual([

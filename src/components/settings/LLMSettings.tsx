@@ -38,6 +38,20 @@ function parseList<T>(json: string | undefined): T[] {
   }
 }
 
+type SettingsView = { key: string; value: string }[];
+
+const readView = (settings: SettingsView) => {
+  const value = (key: string) => settings.find((s) => s.key === key)?.value;
+  return {
+    providers: parseList<ProviderConfig>(value('llm_providers')),
+    models: parseList<ModelConfig>(value('llm_models')),
+    activeModelId: value('active_model_id') || null,
+    useStreaming: value('use_streaming') !== 'false',
+    managed: value('llm_config_managed') === 'true',
+    configPath: value('llm_config_path') ?? null,
+  };
+};
+
 export const LLMSettings: React.FC = () => {
   const isDark = useUIStore((state) => state.theme) === 'dark';
   const showError = useUIStore((state) => state.showError);
@@ -73,9 +87,30 @@ export const LLMSettings: React.FC = () => {
   const storedRef = useRef<{
     providers: StoredList<ProviderConfig>;
     models: StoredList<ModelConfig>;
-    activeModelId: string | null;
     useStreaming: boolean;
   } | null>(null);
+  /** A model that the user clicked and no save stored yet. The backend settles every other change of the active model. */
+  const selectionRef = useRef<string | null>(null);
+  /** What the screen shows now, for a save that ends after a later edit. */
+  const shownRef = useRef<unknown[]>([]);
+  useEffect(() => {
+    shownRef.current = [providers, models, activeModelId, useStreaming, providerModalOpen || modelModalOpen];
+  }, [providers, models, activeModelId, useStreaming, providerModalOpen, modelModalOpen]);
+
+  const applyView = useCallback((settings: SettingsView) => {
+    const view = readView(settings);
+    storedRef.current = {
+      providers: new StoredList(view.providers),
+      models: new StoredList(view.models),
+      useStreaming: view.useStreaming,
+    };
+    setLlmConfigManaged(view.managed);
+    setLlmConfigPath(view.configPath);
+    setProviders(view.providers);
+    setModels(view.models);
+    setActiveModelId(view.activeModelId);
+    setUseStreaming(view.useStreaming);
+  }, []);
 
   const handleSaveAll = useCallback(async () => {
     const stored = storedRef.current;
@@ -84,54 +119,50 @@ export const LLMSettings: React.FC = () => {
     const { providers: sentProviders, revisions } = pendingKeys.payload(providers);
     const providerChanges = stored.providers.changes(sentProviders);
     const modelChanges = stored.models.changes(models);
+    const selection = selectionRef.current;
+    const streamingChanged = stored.useStreaming !== useStreaming;
+    if (!providerChanges && !modelChanges && selection === null && !streamingChanged) return;
 
-    const saves: Promise<void>[] = [];
-    const save = async (key: string, value: string, onStored: () => void, removedIds?: string[]) => {
-      await invoke('set_setting', { resetRevision, key, value, removedIds });
-      onStored();
-    };
-    if (providerChanges) {
-      const { changed, removedIds } = providerChanges;
-      saves.push(
-        save('llm_providers', JSON.stringify(changed), () => {
-          stored.providers.settle(providerChanges, (provider) => {
-            if (!revisions.has(provider.id)) return provider;
-            const withoutKey = { ...provider };
-            delete withoutKey.apiKey;
-            return withoutKey;
-          });
-          pendingKeys.settle(revisions);
-          setProviders((current) => markKeysSaved(current, revisions));
-        }, removedIds).catch((error) => {
-          // The typed keys stay pending, so the next save sends them again.
-          showError(getMessages(useUIStore.getState().language).settings.llm.providers.saveFailed);
-          throw error;
-        }),
-      );
-    }
-    if (modelChanges) {
-      const { changed, removedIds } = modelChanges;
-      saves.push(
-        save('llm_models', JSON.stringify(changed), () => stored.models.settle(modelChanges), removedIds),
-      );
-    }
-    if (stored.activeModelId !== activeModelId) {
-      saves.push(save('active_model_id', activeModelId || '', () => { stored.activeModelId = activeModelId; }));
-    }
-    if (stored.useStreaming !== useStreaming) {
-      saves.push(save('use_streaming', useStreaming ? 'true' : 'false', () => { stored.useStreaming = useStreaming; }));
-    }
-    if (saves.length === 0) return;
-
-    // allSettled: the save ends only after every IPC settled, so Reset All waits for all of them.
-    const results = await Promise.allSettled(saves);
-    const failure = results.find((result) => result.status === 'rejected');
-    if (failure) {
-      console.error('Failed to save settings:', failure.reason);
+    let view: SettingsView;
+    try {
+      view = await invoke<SettingsView>('save_llm_settings', {
+        resetRevision,
+        changes: {
+          ...(providerChanges && { providers: providerChanges }),
+          ...(modelChanges && { models: modelChanges }),
+          ...(selection !== null && { activeModelId: selection }),
+          ...(streamingChanged && { useStreaming }),
+        },
+      });
+    } catch (error) {
+      // Nothing was stored. The edits and the typed keys stay pending for the next save.
+      showError(getMessages(useUIStore.getState().language).settings.llm.providers.saveFailed);
+      console.error('Failed to save settings:', error);
       return;
     }
+
+    pendingKeys.settle(revisions);
+    if (selectionRef.current === selection) selectionRef.current = null;
+    const shown = [providers, models, activeModelId, useStreaming, false];
+    if (shown.every((value, index) => shownRef.current[index] === value)) {
+      // The view also holds what another app instance changed and what a deletion removed.
+      applyView(view);
+    } else {
+      // A later edit or an open form stays on the screen.
+      if (providerChanges) {
+        stored.providers.settle(providerChanges, (provider) => {
+          if (!revisions.has(provider.id)) return provider;
+          const withoutKey = { ...provider };
+          delete withoutKey.apiKey;
+          return withoutKey;
+        });
+        setProviders((current) => markKeysSaved(current, revisions));
+      }
+      if (modelChanges) stored.models.settle(modelChanges);
+      stored.useStreaming = useStreaming;
+    }
     window.dispatchEvent(new Event('settings-changed'));
-  }, [providers, models, activeModelId, useStreaming, showError, pendingKeys, resetRevision]);
+  }, [providers, models, activeModelId, useStreaming, showError, pendingKeys, resetRevision, applyView]);
 
   useEffect(() => {
     let active = true;
@@ -139,35 +170,12 @@ export const LLMSettings: React.FC = () => {
       try {
         await llmSavesSettled();
         if (!active) return;
-        const settings = await invoke<{ key: string; value: string }[]>('get_settings');
+        const settings = await invoke<SettingsView>('get_settings');
         if (!active) return;
         setResetRevision(getResetRevision(settings));
         setLoadErrorDetail(null);
 
-        const providersJson = settings.find(s => s.key === 'llm_providers')?.value;
-        const modelsJson = settings.find(s => s.key === 'llm_models')?.value;
-        const managed = settings.find(s => s.key === 'llm_config_managed')?.value === 'true';
-        const configPath = settings.find(s => s.key === 'llm_config_path')?.value ?? null;
-
-        setLlmConfigManaged(managed);
-        setLlmConfigPath(configPath);
-
-        const loaded = {
-          providers: parseList<ProviderConfig>(providersJson),
-          models: parseList<ModelConfig>(modelsJson),
-          activeModelId: settings.find(s => s.key === 'active_model_id')?.value || null,
-          useStreaming: settings.find(s => s.key === 'use_streaming')?.value !== 'false',
-        };
-        storedRef.current = {
-          ...loaded,
-          providers: new StoredList(loaded.providers),
-          models: new StoredList(loaded.models),
-        };
-        setProviders(loaded.providers);
-        setModels(loaded.models);
-        setActiveModelId(loaded.activeModelId);
-        setUseStreaming(loaded.useStreaming);
-
+        applyView(settings);
         setIsLoaded(true);
       } catch (error) {
         if (!active) return;
@@ -180,7 +188,7 @@ export const LLMSettings: React.FC = () => {
     return () => {
       active = false;
     };
-  }, []);
+  }, [applyView]);
 
   const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
 
@@ -265,6 +273,8 @@ export const LLMSettings: React.FC = () => {
     pendingKeys.discard(id);
     // Finishing an OAuth sign-in stores a new provider before the first save of this screen.
     storedRef.current?.providers.expectStored(id);
+    // The backend deletes the models that use the provider when the save runs, which can differ from these.
+    storedRef.current?.models.forget(associatedModels.map((model) => model.id));
     setProviders(prev => prev.filter(p => p.id !== id));
     setModels(prev => {
       const remaining = prev.filter(m => m.providerId !== id);
@@ -321,6 +331,7 @@ export const LLMSettings: React.FC = () => {
       return;
     }
 
+    selectionRef.current = id;
     setActiveModelId(id);
   };
 

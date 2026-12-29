@@ -245,6 +245,18 @@ pub(crate) fn keep_legacy_models(incoming: &str, current: Option<&str>) -> Resul
     Ok(Value::Array(models).to_string())
 }
 
+fn entry_id(entry: &Value) -> Option<&str> {
+    entry.get("id").and_then(Value::as_str)
+}
+
+pub(crate) fn entry_ids(entries: &[Value]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(entry_id)
+        .map(str::to_string)
+        .collect()
+}
+
 /// Applies a frontend save to the stored list: removes `removed_ids`, replaces the stored entries
 /// with the id of a `changed` entry and appends the new ones. Every other stored entry stays.
 pub(crate) fn apply_list_changes(
@@ -252,9 +264,6 @@ pub(crate) fn apply_list_changes(
     removed_ids: &[String],
     current: Option<&str>,
 ) -> Result<String, String> {
-    fn entry_id(entry: &Value) -> Option<&str> {
-        entry.get("id").and_then(Value::as_str)
-    }
     let changed: Vec<Value> = serde_json::from_str(changed).map_err(|_| INVALID_LIST)?;
     if changed
         .iter()
