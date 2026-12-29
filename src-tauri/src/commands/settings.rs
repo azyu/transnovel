@@ -138,7 +138,7 @@ pub(crate) async fn set_setting_with_pool(
     save_setting(pool, key, value, revision.as_deref()).await
 }
 
-async fn current_reset_revision(
+pub(crate) async fn current_reset_revision(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Option<String>, String> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
@@ -306,10 +306,16 @@ pub async fn check_openai_oauth_status(provider_id: String) -> Result<OpenAIOAut
     // Try to get a valid token (auto-refreshes if expired)
     match openai_oauth::ensure_valid_token_typed(&provider_id).await {
         Ok(access_token) => {
-            let email = openai_oauth::get_or_fetch_email(&provider_id, &access_token).await?;
-            Ok(OpenAIOAuthStatus {
-                authenticated: true,
-                email,
+            let account = openai_oauth::get_or_fetch_email(&provider_id, access_token).await?;
+            Ok(match account {
+                openai_oauth::OAuthAccount::SignedIn { email } => OpenAIOAuthStatus {
+                    authenticated: true,
+                    email,
+                },
+                openai_oauth::OAuthAccount::SignedOut => OpenAIOAuthStatus {
+                    authenticated: false,
+                    email: None,
+                },
             })
         }
         Err(openai_oauth::OAuthError::Store(error)) => Err(error.to_string()),
@@ -2452,15 +2458,28 @@ mod tests {
             .await
             .expect("sign out");
 
-        openai_oauth::cache_identity_with(&pool, NEW_PROVIDER, "late@example.com")
-            .await
-            .expect("a skipped cache write is not an error");
+        let current = openai_oauth::cache_identity_with(
+            &store,
+            &pool,
+            NEW_PROVIDER,
+            "fake-email-access-155",
+            Some("late@example.com"),
+        )
+        .await
+        .expect("a skipped cache write is not an error");
+        assert_eq!(current, None);
         assert_eq!(setting_keys(&pool).await, ["llm_providers"]);
 
         sign_in_new_provider(&store, &pool, "email-again").await;
-        openai_oauth::cache_identity_with(&pool, NEW_PROVIDER, "now@example.com")
-            .await
-            .expect("cache identity");
+        openai_oauth::cache_identity_with(
+            &store,
+            &pool,
+            NEW_PROVIDER,
+            "fake-email-again-access-155",
+            Some("now@example.com"),
+        )
+        .await
+        .expect("cache identity");
         assert!(setting_keys(&pool)
             .await
             .contains(&"openai_oauth_provider-new_email".to_string()));

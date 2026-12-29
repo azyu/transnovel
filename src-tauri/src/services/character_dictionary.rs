@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Pool, Sqlite, SqliteConnection};
 
-use crate::db::get_pool;
+use crate::commands::settings::{current_reset_revision, API_LOG_FENCE_KEY};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CharacterDictionaryEntry {
@@ -13,49 +13,62 @@ pub struct CharacterDictionaryEntry {
     pub note: Option<String>,
 }
 
+/// The dictionary of a work with the reset revision of the same read. A save sends the revision
+/// back, so an edit of a dictionary that a reset deleted is refused.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelCharacterDictionary {
+    pub entries: Vec<CharacterDictionaryEntry>,
+    pub reset_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SaveDictionaryOutcome {
+    Saved,
+    /// Nothing changed: Reset All ran after the dictionary was read, or the work is not stored.
+    Refused,
+}
+
 pub async fn get_novel_character_dictionary(
+    pool: &Pool<Sqlite>,
     site: &str,
     novel_id: &str,
-) -> Result<Vec<CharacterDictionaryEntry>, String> {
-    let pool = get_pool()?;
-
-    let row = sqlx::query(
-        "SELECT entries_json FROM novel_character_dictionary WHERE site = ? AND novel_id = ?",
+) -> Result<NovelCharacterDictionary, String> {
+    // One statement reads one snapshot, so a reset cannot fall between the two values.
+    let (entries_json, reset_revision): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT
+           (SELECT entries_json FROM novel_character_dictionary WHERE site = ? AND novel_id = ?),
+           (SELECT value FROM settings WHERE key = ?)",
     )
     .bind(site)
     .bind(novel_id)
-    .fetch_optional(pool)
+    .bind(API_LOG_FENCE_KEY)
+    .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let Some(row) = row else {
-        return Ok(vec![]);
+    let entries = match entries_json {
+        Some(json) => normalize_entries(serde_json::from_str(&json).map_err(|e| e.to_string())?),
+        None => vec![],
     };
-
-    let entries_json: String = row.get("entries_json");
-    let entries: Vec<CharacterDictionaryEntry> =
-        serde_json::from_str(&entries_json).map_err(|e| e.to_string())?;
-    Ok(normalize_entries(entries))
+    Ok(NovelCharacterDictionary {
+        entries,
+        reset_revision,
+    })
 }
 
+/// Saves the dictionary only when no reset ran since the read that returned `reset_revision` and
+/// the work is stored. The checks and the write are one transaction, so a reset of another app
+/// instance cannot run between them.
 pub async fn save_novel_character_dictionary(
+    pool: &Pool<Sqlite>,
     site: &str,
     novel_id: &str,
     entries: &[CharacterDictionaryEntry],
-) -> Result<(), String> {
-    let mut connection = get_pool()?.acquire().await.map_err(|e| e.to_string())?;
-    write_entries(&mut connection, site, novel_id, entries).await
-}
-
-/// Saves the dictionary only when the work is stored, and returns whether it is. The check and
-/// the write are one transaction, so a reset cannot delete the work between them.
-#[cfg(desktop)]
-pub(crate) async fn save_stored_novel_character_dictionary(
-    site: &str,
-    novel_id: &str,
-    entries: &[CharacterDictionaryEntry],
-) -> Result<bool, String> {
-    let mut transaction = get_pool()?
+    reset_revision: Option<&str>,
+) -> Result<SaveDictionaryOutcome, String> {
+    let mut transaction = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| e.to_string())?;
@@ -66,11 +79,12 @@ pub(crate) async fn save_stored_novel_character_dictionary(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
-    if is_stored {
-        write_entries(&mut transaction, site, novel_id, entries).await?;
-        transaction.commit().await.map_err(|e| e.to_string())?;
+    if !is_stored || current_reset_revision(&mut transaction).await?.as_deref() != reset_revision {
+        return Ok(SaveDictionaryOutcome::Refused);
     }
-    Ok(is_stored)
+    write_entries(&mut transaction, site, novel_id, entries).await?;
+    transaction.commit().await.map_err(|e| e.to_string())?;
+    Ok(SaveDictionaryOutcome::Saved)
 }
 
 async fn write_entries(
@@ -207,5 +221,96 @@ mod tests {
         assert_eq!(normalized[0].reading.as_deref(), Some("あまね"));
         assert_eq!(normalized[0].target_name, "아마네");
         assert_eq!(normalized[0].note, None);
+    }
+
+    fn entry(target_name: &str) -> CharacterDictionaryEntry {
+        CharacterDictionaryEntry {
+            source_text: "周".to_string(),
+            target_name: target_name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_is_refused_after_a_reset_in_another_instance() {
+        use crate::commands::settings::{reset_all_with_pool, ResetAllOutcome};
+        use crate::db::open_test_database;
+        use crate::services::credential_store::fake::FakeStore;
+        use crate::services::novel_metadata::upsert_novel_metadata_with_pool;
+
+        const SITE: &str = "syosetu";
+        const WORK: &str = "n177";
+        let dir = std::env::temp_dir().join(format!("transnovel-177-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let url = format!("sqlite:{}", dir.join("novels.db").display());
+        let editor = open_test_database(&url).await;
+        let other = open_test_database(&url).await;
+        let open_work = || upsert_novel_metadata_with_pool(&other, SITE, WORK, None, None, None);
+        let read = || get_novel_character_dictionary(&editor, SITE, WORK);
+
+        open_work().await.unwrap();
+        // The second round resets a database that already has a reset revision.
+        for round in ["first", "second"] {
+            let before = read().await.unwrap();
+            assert_eq!(before.entries, []);
+            let save = |entries: Vec<CharacterDictionaryEntry>, revision: Option<String>| {
+                let editor = &editor;
+                async move {
+                    save_novel_character_dictionary(
+                        editor,
+                        SITE,
+                        WORK,
+                        &entries,
+                        revision.as_deref(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            assert_eq!(
+                save(vec![entry("아마네")], before.reset_revision.clone()).await,
+                SaveDictionaryOutcome::Saved,
+                "{round}"
+            );
+            assert_eq!(read().await.unwrap().entries, [entry("아마네")]);
+
+            assert_eq!(
+                reset_all_with_pool(&FakeStore::default(), &other).await,
+                Ok(ResetAllOutcome::Completed)
+            );
+            let after = read().await.unwrap();
+            assert_eq!(after.entries, []);
+            for revision in [&before.reset_revision, &after.reset_revision] {
+                assert_eq!(
+                    save(vec![entry("옛 이름")], revision.clone()).await,
+                    SaveDictionaryOutcome::Refused,
+                    "{round}: the work is not stored"
+                );
+            }
+            assert_eq!(read().await.unwrap().entries, []);
+
+            open_work().await.unwrap();
+            assert_eq!(
+                save(vec![entry("새 이름")], after.reset_revision.clone()).await,
+                SaveDictionaryOutcome::Saved,
+                "{round}"
+            );
+            for stale in [vec![entry("옛 이름")], vec![]] {
+                assert_eq!(
+                    save(stale, before.reset_revision.clone()).await,
+                    SaveDictionaryOutcome::Refused,
+                    "{round}: the work was opened again"
+                );
+            }
+            assert_eq!(read().await.unwrap().entries, [entry("새 이름")]);
+            assert_eq!(
+                save(vec![], after.reset_revision).await,
+                SaveDictionaryOutcome::Saved
+            );
+        }
+
+        editor.close().await;
+        other.close().await;
+        std::fs::remove_dir_all(dir).expect("remove temp dir");
     }
 }

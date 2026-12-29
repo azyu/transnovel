@@ -8,7 +8,7 @@ import { messages } from '../../i18n';
 import { useUIStore } from '../../stores/uiStore';
 import { useSeriesStore } from '../../stores/seriesStore';
 import { useTranslationStore } from '../../stores/translationStore';
-import type { CharacterDictionaryEntry, CharacterDictionaryReview } from '../../types';
+import type { CharacterDictionary, CharacterDictionaryEntry, CharacterDictionaryReview } from '../../types';
 
 const baseSettings = [
   { key: 'active_model_id', value: 'model-1' },
@@ -96,10 +96,10 @@ vi.mock('../../hooks/useWatchlist', () => ({
 }));
 
 const getCharacterDictionary = vi.fn<
-  (site: string, novelId: string) => Promise<CharacterDictionaryEntry[]>
+  (site: string, novelId: string) => Promise<CharacterDictionary>
 >();
 const saveCharacterDictionary = vi.fn<
-  (site: string, novelId: string, entries: CharacterDictionaryEntry[]) => Promise<void>
+  (site: string, novelId: string, entries: CharacterDictionaryEntry[], resetRevision: string | null) => Promise<void>
 >();
 
 vi.mock('../../hooks/useTranslation', async (importOriginal) => ({
@@ -118,6 +118,7 @@ describe('TranslationView', () => {
   let root: Root;
   let originalNavigationMessages: unknown;
   let originalDictionaryMessages: unknown;
+  const stored = (entries: CharacterDictionaryEntry[]): CharacterDictionary => ({ entries, resetRevision: '7' });
 
   const openDictionary = async () => {
     const button = Array.from(container.querySelectorAll('button')).find(
@@ -136,7 +137,7 @@ describe('TranslationView', () => {
     characterDictionaryModalProps = null;
     urlInputProps = null;
     getSettingsResponse = baseSettings;
-    getCharacterDictionary.mockReset().mockResolvedValue([]);
+    getCharacterDictionary.mockReset().mockResolvedValue(stored([]));
     saveCharacterDictionary.mockReset().mockResolvedValue(undefined);
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'get_settings') {
@@ -331,7 +332,7 @@ describe('TranslationView', () => {
   ])('discards an edit when a pending parse switches to $site/$novelId', async (target) => {
     const oldChapter = useTranslationStore.getState().chapter!;
     const originalEntries = [{ source_text: '葵', target_name: '아오이' }];
-    getCharacterDictionary.mockResolvedValueOnce(originalEntries);
+    getCharacterDictionary.mockResolvedValueOnce(stored(originalEntries));
 
     await act(async () => {
       root.render(<TranslationView />);
@@ -363,9 +364,9 @@ describe('TranslationView', () => {
 
   it('keeps the new editor open when an earlier dictionary response arrives late', async () => {
     const oldChapter = useTranslationStore.getState().chapter!;
-    const oldDictionary = createDeferred<CharacterDictionaryEntry[]>();
+    const oldDictionary = createDeferred<CharacterDictionary>();
     const newEntries = [{ source_text: '桃', target_name: '모모' }];
-    getCharacterDictionary.mockReturnValueOnce(oldDictionary.promise).mockResolvedValueOnce(newEntries);
+    getCharacterDictionary.mockReturnValueOnce(oldDictionary.promise).mockResolvedValueOnce(stored(newEntries));
 
     await act(async () => {
       root.render(<TranslationView />);
@@ -378,19 +379,19 @@ describe('TranslationView', () => {
     await openDictionary();
 
     await act(async () => {
-      oldDictionary.resolve([{ source_text: '葵', target_name: '아오이' }]);
+      oldDictionary.resolve(stored([{ source_text: '葵', target_name: '아오이' }]));
     });
 
     expect(characterDictionaryModalProps?.entries).toEqual(newEntries);
     await act(async () => {
       await characterDictionaryModalProps!.onSave(newEntries);
     });
-    expect(saveCharacterDictionary).toHaveBeenCalledExactlyOnceWith('syosetu', oldChapter.novelId, newEntries);
+    expect(saveCharacterDictionary).toHaveBeenCalledExactlyOnceWith('syosetu', oldChapter.novelId, newEntries, '7');
   });
 
   it('discards a pending load even when the same work is reopened before React renders', async () => {
     const chapter = useTranslationStore.getState().chapter!;
-    const dictionary = createDeferred<CharacterDictionaryEntry[]>();
+    const dictionary = createDeferred<CharacterDictionary>();
     getCharacterDictionary.mockReturnValueOnce(dictionary.promise);
 
     await act(async () => root.render(<TranslationView />));
@@ -400,7 +401,7 @@ describe('TranslationView', () => {
       useTranslationStore.setState({ chapter: { ...chapter } });
     });
     await act(async () => {
-      dictionary.resolve([{ source_text: '葵', target_name: '아오이' }]);
+      dictionary.resolve(stored([{ source_text: '葵', target_name: '아오이' }]));
     });
 
     expect(container.querySelector('[data-testid="dictionary-modal"]')).toBeNull();
@@ -427,6 +428,7 @@ describe('TranslationView', () => {
       oldChapter.site,
       oldChapter.novelId,
       editedEntries,
+      '7',
     );
     expect(container.querySelector('[data-testid="dictionary-modal"]')).toBeNull();
   });
@@ -441,9 +443,10 @@ describe('TranslationView', () => {
         novel_id: chapter.novelId,
         chapter_number: chapter.chapterNumber,
         entries,
+        reset_revision: '7',
       });
     });
-    getCharacterDictionary.mockResolvedValueOnce([{ source_text: '葵', target_name: '아오이' }]);
+    getCharacterDictionary.mockResolvedValueOnce(stored([{ source_text: '葵', target_name: '아오이' }]));
     await act(async () => root.render(<TranslationView />));
     await openDictionary();
 
@@ -474,7 +477,7 @@ describe('TranslationView', () => {
     if (action === 'save') {
       expect(saveCharacterDictionary).toHaveBeenCalledExactlyOnceWith(chapter.site, chapter.novelId, [
         { source_text: '葵', target_name: '수동으로 입력한 이름' },
-      ]);
+      ], '7');
     } else {
       expect(saveCharacterDictionary).not.toHaveBeenCalled();
     }
@@ -493,9 +496,10 @@ describe('TranslationView', () => {
         novel_id: chapter.novelId,
         chapter_number: chapter.chapterNumber,
         entries: candidates,
+        reset_revision: '6',
       },
     });
-    getCharacterDictionary.mockResolvedValueOnce(existingEntries);
+    getCharacterDictionary.mockResolvedValueOnce(stored(existingEntries));
 
     await act(async () => {
       root.render(<TranslationView />);
@@ -509,6 +513,7 @@ describe('TranslationView', () => {
       chapter.site,
       chapter.novelId,
       [...existingEntries, ...candidates],
+      '6',
     );
     expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toBeNull();
     expect(container.querySelector('[data-testid="dictionary-modal"]')).toBeNull();
@@ -517,12 +522,13 @@ describe('TranslationView', () => {
   it('rejects a review save that is still loading the dictionary when the work changes', async () => {
     const oldChapter = useTranslationStore.getState().chapter!;
     const oldEntries = [{ source_text: '葵', target_name: '아오이' }];
-    const oldDictionary = createDeferred<CharacterDictionaryEntry[]>();
+    const oldDictionary = createDeferred<CharacterDictionary>();
     const oldReview = {
       site: oldChapter.site,
       novel_id: oldChapter.novelId,
       chapter_number: oldChapter.chapterNumber,
       entries: oldEntries,
+      reset_revision: '7',
     };
     const newReview: CharacterDictionaryReview = {
       ...oldReview,
@@ -548,7 +554,7 @@ describe('TranslationView', () => {
       });
     });
     await act(async () => {
-      oldDictionary.resolve([]);
+      oldDictionary.resolve(stored([]));
     });
 
     expect(saveCharacterDictionary).not.toHaveBeenCalled();
@@ -566,6 +572,7 @@ describe('TranslationView', () => {
       novel_id: oldChapter.novelId,
       chapter_number: oldChapter.chapterNumber,
       entries: [{ source_text: '桃', target_name: '모모' }],
+      reset_revision: '7',
     };
     saveCharacterDictionary.mockReturnValueOnce(oldSave.promise);
 
@@ -580,6 +587,7 @@ describe('TranslationView', () => {
       oldChapter.site,
       oldChapter.novelId,
       oldEntries,
+      '7',
     );
 
     await act(async () => {

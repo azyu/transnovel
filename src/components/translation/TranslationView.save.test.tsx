@@ -39,7 +39,7 @@ vi.mock('../../hooks/useTranslation', () => ({
   useTranslation: () => ({
     parseAndTranslate: vi.fn(async () => {}),
     retryFailedParagraphs: vi.fn(async () => {}),
-    getCharacterDictionary: vi.fn(async () => []),
+    getCharacterDictionary: vi.fn(async () => ({ entries: [], resetRevision: null })),
     saveCharacterDictionary: vi.fn(async () => {}),
   }),
   mergeCharacterDictionaryEntries: (entries: unknown[]) => entries,

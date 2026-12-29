@@ -9,6 +9,8 @@ export const translationMessages = {
     loading: '사전 불러오는 중...',
     loadFailed: '사전 불러오기 실패',
     saveFailed: '사전 저장 실패',
+    saveRefused:
+      '다른 창에서 데이터를 초기화했거나 저장된 작품이 없어 사전을 저장하지 않았습니다. 입력한 내용은 편집창에 남아 있습니다. 필요한 내용을 복사한 뒤 작품을 다시 불러오고 사전을 다시 여세요.',
     saveSuccess: '사용자 정의 고유명사 사전을 저장했습니다.',
     missingTarget: '저장할 작품 정보를 확인할 수 없습니다.',
     reviewTitle: '고유명사 사전 후보 확인',

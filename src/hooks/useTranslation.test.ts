@@ -148,9 +148,11 @@ describe('useTranslation interactive flow', () => {
       root.render(createElement(TranslationHarness));
     });
 
-    await dictionary!.saveCharacterDictionary('syosetu', 'n1234', []);
+    await dictionary!.saveCharacterDictionary('syosetu', 'n1234', [], '7');
 
-    expect(invokeMock.mock.calls.map(([command]) => command)).toContain('save_novel_character_dictionary');
+    expect(invokeMock).toHaveBeenCalledWith('save_novel_character_dictionary', {
+      site: 'syosetu', novelId: 'n1234', entries: [], resetRevision: '7',
+    });
   });
 
   it('refuses a review save whose dictionary read finished after a reset started', async () => {
@@ -161,7 +163,7 @@ describe('useTranslation interactive flow', () => {
         await new Promise<void>((resolve) => {
           finishRead = resolve;
         });
-        return [] as never;
+        return { entries: [], resetRevision: null } as never;
       }
       return defaultInvoke(command);
     });
@@ -172,7 +174,7 @@ describe('useTranslation interactive flow', () => {
     // TranslationView reads the stored entries before a review save.
     const reviewSave = (async () => {
       const stored = await dictionary!.getCharacterDictionary('syosetu', 'n1234');
-      await dictionary!.saveCharacterDictionary('syosetu', 'n1234', stored);
+      await dictionary!.saveCharacterDictionary('syosetu', 'n1234', stored.entries, stored.resetRevision);
     })();
     await Promise.resolve();
     await suspendForResetAll();
@@ -192,7 +194,7 @@ describe('useTranslation interactive flow', () => {
         await new Promise<void>((resolve) => {
           finishSave = resolve;
         });
-        return { cleared_cache: true } as never;
+        return 'saved' as never;
       }
       return defaultInvoke(command);
     });
@@ -200,7 +202,7 @@ describe('useTranslation interactive flow', () => {
       root.render(createElement(TranslationHarness));
     });
 
-    const save = dictionary!.saveCharacterDictionary('syosetu', 'n1234', []);
+    const save = dictionary!.saveCharacterDictionary('syosetu', 'n1234', [], null);
     let drained = false;
     const suspended = suspendForResetAll().then(() => {
       drained = true;
@@ -351,7 +353,10 @@ describe('useTranslation interactive flow', () => {
         return result;
       }
       if (command === 'get_settings') options.onSettings?.();
-      if (command === 'get_novel_character_dictionary') options.onDictionary?.();
+      if (command === 'get_novel_character_dictionary') {
+        options.onDictionary?.();
+        return { entries: [], resetRevision: '7' };
+      }
       if (command === 'extract_character_dictionary_candidates') {
         options.onExtract?.();
         return [candidate];
@@ -373,7 +378,7 @@ describe('useTranslation interactive flow', () => {
       },
     });
     expect(useTranslationStore.getState().pendingCharacterDictionaryReview).toEqual({
-      site: 'syosetu', novel_id: 'n1234', chapter_number: 2, entries: [candidate],
+      site: 'syosetu', novel_id: 'n1234', chapter_number: 2, entries: [candidate], reset_revision: '7',
     });
   });
 
@@ -407,7 +412,7 @@ describe('useTranslation interactive flow', () => {
   );
 
   it('does not replace a new work’s dictionary review with a late extraction', async () => {
-    const nextReview = { site: 'nocturne', novel_id: 'n1234', chapter_number: 2, entries: [] };
+    const nextReview = { site: 'nocturne', novel_id: 'n1234', chapter_number: 2, entries: [], reset_revision: null };
     await runDictionaryTranslation({ success: true, translated }, {
       onExtract: () => {
         const chapter = useTranslationStore.getState().chapter!;
@@ -433,11 +438,11 @@ describe('useTranslation interactive flow', () => {
 
   it('keeps the original chapter error if the failed URL cannot identify a work', async () => {
     useSeriesStore.setState({ watchlistItems: [watchedWork] });
-    invokeMock.mockRejectedValueOnce(new Error('Invalid chapter')).mockRejectedValueOnce(new Error('Unknown URL'));
+    invokeMock.mockRejectedValueOnce(new Error('Invalid chapter'));
     await act(async () => root.render(createElement(TranslationHarness)));
     await act(async () => parseChapter('https://example.com/invalid'));
     expect(useUIStore.getState().toast?.detail).toBe('Invalid chapter');
-    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['parse_chapter', 'parse_url']);
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['parse_chapter']);
   });
 
   it.each(['translate', 'parse only'])('keeps a committed catalog when the chapter body fails (%s)', async (mode) => {
@@ -450,7 +455,6 @@ describe('useTranslation interactive flow', () => {
     await act(async () => root.render(createElement(TranslationHarness)));
     await invokeMock.withImplementation(async (command) => {
       if (command === 'parse_chapter') throw new Error('Body unavailable');
-      if (command === 'parse_url') return { site: item.site, novel_id: item.novelId };
       if (command === 'list_watchlist_items') return [{ ...item, lastKnownChapter: 2, newEpisodeCount: 1 }];
       if (command === 'get_watchlist_episodes') return saved;
       throw new Error('Unexpected command ' + command);
@@ -678,7 +682,7 @@ describe('next chapter prefetch', () => {
           value: autoDictionaryEnabled ? 'true' : 'false',
         }];
       }
-      if (command === 'get_novel_character_dictionary') return [];
+      if (command === 'get_novel_character_dictionary') return { entries: [], resetRevision: null };
       if (command === 'extract_character_dictionary_candidates') {
         if (extractionGate) return extractionGate;
         return [{ source_text: '太郎', reading: 'たろう', target_name: '타로' }];
@@ -941,6 +945,7 @@ describe('next chapter prefetch', () => {
         novel_id: 'n1234',
         chapter_number: 1,
         entries: [{ source_text: '太郎', reading: 'たろう', target_name: '타로' }],
+        reset_revision: null,
       });
     });
 
@@ -2159,7 +2164,7 @@ describe('resolveCharacterDictionaryTarget', () => {
       resolveCharacterDictionaryTarget(
         'review',
         { site: 'kakuyomu', novelId: 'current-work' },
-        { site: 'syosetu', novel_id: 'review-work', chapter_number: 3, entries: [] },
+        { site: 'syosetu', novel_id: 'review-work', chapter_number: 3, entries: [], reset_revision: null },
       ),
     ).toEqual({
       site: 'syosetu',
@@ -2172,7 +2177,7 @@ describe('resolveCharacterDictionaryTarget', () => {
       resolveCharacterDictionaryTarget(
         'manual',
         { site: 'kakuyomu', novelId: 'current-work' },
-        { site: 'syosetu', novel_id: 'review-work', chapter_number: 3, entries: [] },
+        { site: 'syosetu', novel_id: 'review-work', chapter_number: 3, entries: [], reset_revision: null },
       ),
     ).toEqual({
       site: 'kakuyomu',

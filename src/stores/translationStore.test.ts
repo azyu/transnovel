@@ -276,6 +276,7 @@ describe('useTranslationStore', () => {
             note: '주인공',
           },
         ],
+        reset_revision: null,
       });
 
       expect(useTranslationStore.getState().pendingCharacterDictionaryReview).not.toBeNull();

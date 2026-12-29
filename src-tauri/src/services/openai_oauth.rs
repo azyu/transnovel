@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::commands::settings::{load_settings, upsert_setting, Setting, API_LOG_FENCE_KEY};
+use crate::commands::settings::{upsert_setting, Setting, API_LOG_FENCE_KEY};
 use crate::db::get_pool;
 use crate::services::credential_store::{
     delete_chunked, read_chunked, write_chunked, CredentialStore, CredentialStoreError,
@@ -467,67 +467,100 @@ pub async fn fetch_userinfo_email(access_token: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Caches the identity shown for a signed-in provider. A status check reads the token before it
-/// fetches the identity; a sign-out or reset in between leaves no expiry row or a deletion marker,
-/// and the late identity is not written.
+/// Caches the identity that `access_token` returned, only while the credential store still holds
+/// that token. A sign-in, refresh, sign-out or reset during the identity request changes or removes
+/// the token, and the late identity is not written.
+///
+/// Returns the access token that is current now, or `None` if the provider is signed out.
 pub(crate) async fn cache_identity_with(
+    store: &dyn CredentialStore,
     pool: &Pool<Sqlite>,
     provider_id: &str,
-    identity: &str,
-) -> Result<(), String> {
+    access_token: &str,
+    identity: Option<&str>,
+) -> Result<Option<String>, String> {
     let mut tx = begin_write(pool).await?;
-    let signed_in = select_setting(&mut tx, &settings_key_expires(provider_id))
-        .await?
-        .is_some()
-        && select_setting(&mut tx, &settings_key_deleting(provider_id))
-            .await?
-            .is_none();
-    if signed_in {
+    let current = load_credentials(store, &mut tx, provider_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|credentials| credentials.access_token);
+    if let Some(identity) = identity.filter(|_| current.as_deref() == Some(access_token)) {
         upsert_setting(&mut *tx, &settings_key_email(provider_id), identity).await?;
     }
-    commit(tx).await
+    commit(tx).await?;
+    Ok(current)
 }
 
-/// Get the stored email for a provider, fetching from userinfo if not cached.
+/// Sign-in state of a provider at the time its identity was read.
+#[derive(Debug, PartialEq)]
+pub enum OAuthAccount {
+    SignedIn { email: Option<String> },
+    SignedOut,
+}
+
+/// Get the stored email for a provider, fetching from userinfo if not cached. If the token changes
+/// during the request, the identity is read again with the current token.
 pub async fn get_or_fetch_email(
     provider_id: &str,
-    access_token: &str,
-) -> Result<Option<String>, String> {
-    // Try stored first (skip if it looks like an opaque ID or a provider-only fallback label)
-    if let Some(email) = get_stored_email(provider_id).await? {
-        if !email.contains('|') && !is_friendly_provider_label(&email) {
-            return Ok(Some(email));
-        }
-        // Clear bad cached value
-        let _ = cache_identity_with(get_pool()?, provider_id, "").await;
-    }
-    // Try decoding the access_token itself as JWT for concrete user identity
-    if let Some(identity) = extract_identity_from_jwt(access_token) {
-        let _ = cache_identity_with(get_pool()?, provider_id, &identity).await;
-        return Ok(Some(identity));
-    }
-    // Fetch from userinfo endpoint and cache
-    if let Some(identity) = fetch_userinfo_email(access_token).await {
-        let _ = cache_identity_with(get_pool()?, provider_id, &identity).await;
-        return Ok(Some(identity));
-    }
-    // Last resort: show the login provider instead of an opaque subject id.
-    if let Some(identity) = extract_friendly_label_from_jwt(access_token) {
-        let _ = cache_identity_with(get_pool()?, provider_id, &identity).await;
-        return Ok(Some(identity));
-    }
-    eprintln!("[openai_oauth] identity fetch failed for provider {}", provider_id);
-    Ok(None)
+    access_token: String,
+) -> Result<OAuthAccount, String> {
+    get_or_fetch_email_with(
+        &KeyringStore,
+        get_pool()?,
+        provider_id,
+        access_token,
+        |token| async move { fetch_userinfo_email(&token).await },
+    )
+    .await
 }
 
-/// Get the stored email for a provider from settings.
-pub async fn get_stored_email(provider_id: &str) -> Result<Option<String>, String> {
-    let settings = load_settings().await?;
-    Ok(settings
-        .iter()
-        .find(|s| s.key == settings_key_email(provider_id))
-        .map(|s| s.value.clone())
-        .filter(|v| !v.is_empty()))
+async fn get_or_fetch_email_with<F, Fut>(
+    store: &dyn CredentialStore,
+    pool: &Pool<Sqlite>,
+    provider_id: &str,
+    mut access_token: String,
+    fetch: F,
+) -> Result<OAuthAccount, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    loop {
+        // Skip a stored value that is an opaque ID or a provider-only fallback label.
+        if let Some(email) = get_stored_email(pool, provider_id).await? {
+            if !email.contains('|') && !is_friendly_provider_label(&email) {
+                return Ok(OAuthAccount::SignedIn { email: Some(email) });
+            }
+        }
+        // Last resort: show the login provider instead of an opaque subject id.
+        let identity = match extract_identity_from_jwt(&access_token) {
+            Some(identity) => Some(identity),
+            None => fetch(access_token.clone())
+                .await
+                .or_else(|| extract_friendly_label_from_jwt(&access_token)),
+        };
+        let current =
+            cache_identity_with(store, pool, provider_id, &access_token, identity.as_deref())
+                .await?;
+        match current {
+            None => return Ok(OAuthAccount::SignedOut),
+            Some(current) if current != access_token => access_token = current,
+            Some(_) => {
+                if identity.is_none() {
+                    eprintln!("[openai_oauth] identity fetch failed for provider {provider_id}");
+                }
+                return Ok(OAuthAccount::SignedIn { email: identity });
+            }
+        }
+    }
+}
+
+async fn get_stored_email(
+    pool: &Pool<Sqlite>,
+    provider_id: &str,
+) -> Result<Option<String>, String> {
+    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+    select_setting(&mut conn, &settings_key_email(provider_id)).await
 }
 
 /// Serializes token refreshes in this process. Reset All and an update restart hold it, so
@@ -797,6 +830,8 @@ pub(crate) async fn complete_login_with(
         return Err(OAuthError::Auth(LOGIN_SUPERSEDED.to_string()));
     }
     write_credentials(store, provider_id, &StoredCredentials::from(tokens))?;
+    // Without an email in `tokens`, the row would keep the identity of the previous account.
+    delete_settings(&mut tx, &[settings_key_email(provider_id)]).await?;
     record_tokens(&mut tx, provider_id, tokens).await?;
     // A new sign-in replaces a sign-out that could not finish deleting the old entry.
     delete_settings(
@@ -2746,5 +2781,189 @@ mod credential_tests {
 
         assert_eq!(next.await.unwrap().unwrap(), "fake-access-2");
         assert_eq!(stored(&store).unwrap()["refresh_token"], "fake-refresh-2");
+    }
+
+    const EMAIL_A: &str = "a@example.com";
+    const EMAIL_B: &str = "b@example.com";
+
+    /// Signs in with the token pair `access`, `fake-refresh-179` and no email, so the identity has
+    /// to be fetched.
+    async fn signed_in_without_email(access: &str) -> (Pool<Sqlite>, FakeStore) {
+        let pool = memory_pool().await;
+        let store = FakeStore::default();
+        put(&pool, "llm_providers", &providers_json("")).await;
+        sign_in(&store, &pool, PROVIDER, &tokens(access, "fake-refresh-179"))
+            .await
+            .expect("sign in");
+        (pool, store)
+    }
+
+    async fn cached_email(pool: &Pool<Sqlite>) -> Option<String> {
+        read_setting(pool, &settings_key_email(PROVIDER))
+            .await
+            .unwrap()
+    }
+
+    fn signed_in_as(email: &str) -> OAuthAccount {
+        OAuthAccount::SignedIn {
+            email: Some(email.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_response_after_a_sign_in_with_another_account_is_discarded() {
+        // The second sign-in returns its email, or leaves it to the identity request.
+        for email_of_b in [Some(EMAIL_B.to_string()), None] {
+            let (pool, store) = signed_in_without_email("fake-access-a-179").await;
+            let (s, p, email_of_b) = (&store, &pool, &email_of_b);
+
+            let account = get_or_fetch_email_with(
+                s,
+                p,
+                PROVIDER,
+                "fake-access-a-179".to_string(),
+                |token| async move {
+                    if token == "fake-access-b-179" {
+                        return Some(EMAIL_B.to_string());
+                    }
+                    let b = OAuthTokens {
+                        email: email_of_b.clone(),
+                        ..tokens("fake-access-b-179", "fake-refresh-b-179")
+                    };
+                    sign_in(s, p, PROVIDER, &b).await.expect("sign in with B");
+                    Some(EMAIL_A.to_string())
+                },
+            )
+            .await
+            .expect("status");
+
+            assert_eq!(cached_email(p).await.as_deref(), Some(EMAIL_B));
+            assert_eq!(account, signed_in_as(EMAIL_B));
+            assert_eq!(stored(s).unwrap()["access_token"], "fake-access-b-179");
+            assert_no_secret(
+                &all_settings(p).await,
+                &[
+                    "fake-access-a-179",
+                    "fake-access-b-179",
+                    "fake-refresh-b-179",
+                ],
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_without_an_email_drops_the_identity_of_the_previous_account() {
+        let (pool, store) = signed_in_without_email("fake-access-a-179").await;
+        put(&pool, &settings_key_email(PROVIDER), EMAIL_A).await;
+
+        sign_in(
+            &store,
+            &pool,
+            PROVIDER,
+            &tokens("fake-access-b-179", "fake-refresh-b-179"),
+        )
+        .await
+        .expect("sign in with B");
+
+        let account = get_or_fetch_email_with(
+            &store,
+            &pool,
+            PROVIDER,
+            "fake-access-b-179".to_string(),
+            |_| async { Some(EMAIL_B.to_string()) },
+        )
+        .await
+        .expect("status");
+        assert_eq!(account, signed_in_as(EMAIL_B));
+    }
+
+    #[tokio::test]
+    async fn an_unusable_cached_identity_does_not_erase_the_one_of_a_newer_sign_in() {
+        let (pool, store) = signed_in_without_email("fake-access-a-179").await;
+        put(&pool, &settings_key_email(PROVIDER), "google-oauth2|a").await;
+        let (s, p) = (&store, &pool);
+
+        let account = get_or_fetch_email_with(
+            s,
+            p,
+            PROVIDER,
+            "fake-access-a-179".to_string(),
+            |_| async move {
+                let b = OAuthTokens {
+                    email: Some(EMAIL_B.to_string()),
+                    ..tokens("fake-access-b-179", "fake-refresh-b-179")
+                };
+                sign_in(s, p, PROVIDER, &b).await.expect("sign in with B");
+                None
+            },
+        )
+        .await
+        .expect("status");
+
+        assert_eq!(cached_email(p).await.as_deref(), Some(EMAIL_B));
+        assert_eq!(account, signed_in_as(EMAIL_B));
+    }
+
+    #[tokio::test]
+    async fn identity_is_cached_when_the_token_is_refreshed_during_the_request() {
+        let (pool, store) = signed_in_without_email("fake-access-a-179").await;
+        let (s, p) = (&store, &pool);
+
+        let account = get_or_fetch_email_with(
+            s,
+            p,
+            PROVIDER,
+            "fake-access-a-179".to_string(),
+            |token| async move {
+                if token == "fake-access-a-179" {
+                    expire(p).await;
+                    ensure_valid_token_with(s, p, PROVIDER, |_| async {
+                        Ok(tokens("fake-access-a2-179", "fake-refresh-a2-179"))
+                    })
+                    .await
+                    .expect("refresh");
+                }
+                Some(EMAIL_A.to_string())
+            },
+        )
+        .await
+        .expect("status");
+
+        assert_eq!(account, signed_in_as(EMAIL_A));
+        assert_eq!(cached_email(p).await.as_deref(), Some(EMAIL_A));
+    }
+
+    #[tokio::test]
+    async fn identity_response_after_a_sign_out_or_reset_reports_signed_out() {
+        for (reset, partial) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (pool, store) = signed_in_without_email("fake-access-a-179").await;
+            let (s, p) = (&store, &pool);
+            FakeStore::switch(&s.fail_delete, partial);
+
+            let account = get_or_fetch_email_with(
+                s,
+                p,
+                PROVIDER,
+                "fake-access-a-179".to_string(),
+                |_| async move {
+                    let deleted = if reset {
+                        delete_all_credentials_with(s, p).await
+                    } else {
+                        sign_out_with(s, p, PROVIDER).await
+                    };
+                    assert_eq!(deleted.is_err(), partial);
+                    Some(EMAIL_A.to_string())
+                },
+            )
+            .await
+            .expect("status");
+
+            assert_eq!(cached_email(p).await, None);
+            assert_eq!(
+                account,
+                OAuthAccount::SignedOut,
+                "reset={reset} partial={partial}"
+            );
+        }
     }
 }

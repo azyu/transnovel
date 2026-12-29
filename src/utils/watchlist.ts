@@ -18,6 +18,15 @@ export const buildWatchlistWorkUrl = (site: string, novelId: string): string | n
   return null;
 };
 
+export const getKakuyomuWorkId = (url: string): string | null => {
+  try {
+    // Same URL forms as `WORK_URL` in the Rust Kakuyomu parser. The browser server also normalizes the URL first.
+    return /^https?:\/\/kakuyomu\.jp\/works\/([0-9]+)(?:\/episodes\/[0-9]+)?\/?(?:[?#].*)?$/.exec(new URL(url).href)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export const formatWatchlistSiteLabel = (site: string): string => {
   if (site === 'syosetu') {
     return 'Syosetu';
