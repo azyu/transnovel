@@ -491,7 +491,19 @@ includes the changes of another app instance, unless the user made a later edit.
 the form closes. Its autosaves run one at a time, and a save
 requested meanwhile replaces the waiting one. All mounts of the screen share this queue (`llm/saveQueue.ts`), and
 the screen loads the settings only when no save runs or waits. The screen holds a typed key only until a save
-stores it (`llm/pendingKeys.ts`); the provider list and queued saves carry a revision number instead of the key. A failed provider save shows a localized message.
+stores it (`llm/pendingKeys.ts`); the provider list and queued saves carry a revision number instead of the key.
+
+The translation and view screens record edits by setting key (`settingsDraft.ts`). An edit leaves the draft only after
+`set_setting` stored that value. A screen writes nothing before the user edits a value.
+
+The LLM, translation and view screens show their save state (`autosaveStore.ts`, `AutosaveStatus.tsx`): `dirty`, `saving`,
+`saved` or `failed`. A failed save shows an error toast. The unsaved edits, including a typed API key, stay in memory outside
+the component. Therefore the screen shows them again when it reopens. The next edit or the retry button saves them. The next
+load drops them if the `reset_revision` changed, and drops LLM edits if `config.yaml` manages the settings. They do not
+survive an app restart.
+
+The model form names the reason when its list does not come from the provider: no lookup support, no API key, a key that is
+not saved yet, an empty result or a failed lookup.
 
 Changing the type of a new provider clears the key and starts a new draft with a fresh ID.
 `prepare_openai_oauth_login` returns a webview resource ID before the browser opens. The screen passes it

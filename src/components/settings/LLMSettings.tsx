@@ -10,10 +10,12 @@ import { ModelList } from './llm/ModelList';
 import { ProviderModal } from './llm/ProviderModal';
 import { ProviderList } from './llm/ProviderList';
 import { PendingEdits } from './llm/pendingEdits';
-import { PendingKeys } from './llm/pendingKeys';
+import { unsavedLlm } from './llm/unsavedEdits';
 import { llmSavesSettled, queueLlmSave } from './llm/saveQueue';
 import { sameKeyDestination, type ModelConfig, type ProviderConfig } from './llm/types';
 import { getMessages } from '../../i18n';
+import { useAutosaveStore } from '../../stores/autosaveStore';
+import { AutosaveStatus } from './AutosaveStatus';
 import { useSettingsMessages } from './useSettingsMessages';
 
 /** Marks the providers whose key a successful save stored as configured, unless edited since. */
@@ -55,12 +57,12 @@ const readView = (settings: SettingsView) => {
 export const LLMSettings: React.FC = () => {
   const isDark = useUIStore((state) => state.theme) === 'dark';
   const showError = useUIStore((state) => state.showError);
+  const setAutosaveStatus = useAutosaveStore((state) => state.setStatus);
   const isTranslating = useTranslationStore((state) => state.isTranslating);
   const settingsMessages = useSettingsMessages();
   const llmMessages = settingsMessages.llm;
 
   const [isLoaded, setIsLoaded] = useState(false);
-  const [resetRevision, setResetRevision] = useState<string>();
   const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null);
   const loadError = loadErrorDetail === null
     ? null
@@ -81,9 +83,6 @@ export const LLMSettings: React.FC = () => {
   const editingProvider = providers.find((p) => p.id === editingProviderId) ?? null;
   const isLocked = !isLoaded || llmConfigManaged;
 
-  const [pendingKeys] = useState(() => new PendingKeys());
-
-  const editsRef = useRef(new PendingEdits());
   /** The current list and modal state, for handlers and saves that end after a later render. */
   const shownRef = useRef({ providers, modalOpen: false });
   useLayoutEffect(() => {
@@ -93,8 +92,7 @@ export const LLMSettings: React.FC = () => {
   /** The view of the last save, while an open form keeps it off the screen. */
   const heldViewRef = useRef<SettingsView | null>(null);
 
-  const applyView = useCallback((settings: SettingsView) => {
-    const view = readView(settings);
+  const applyView = useCallback((view: ReturnType<typeof readView>) => {
     setLlmConfigManaged(view.managed);
     setLlmConfigPath(view.configPath);
     setProviders(view.providers);
@@ -105,12 +103,13 @@ export const LLMSettings: React.FC = () => {
 
   /** Sends the edits that no other save took. */
   const saveEdits = async () => {
-    const edits = editsRef.current;
+    const { edits, keys, resetRevision } = unsavedLlm;
     if (edits.isEmpty) return;
-    editsRef.current = new PendingEdits();
+    unsavedLlm.edits = new PendingEdits();
+    setAutosaveStatus('llm', 'saving');
     heldViewRef.current = null;
     // Keys are looked up when the save runs, for the revisions of these edits only.
-    const { providers: changedProviders, revisions } = pendingKeys.payload([...edits.providers.changed.values()]);
+    const { providers: changedProviders, revisions } = keys.payload([...edits.providers.changed.values()]);
 
     let view: SettingsView;
     try {
@@ -129,19 +128,25 @@ export const LLMSettings: React.FC = () => {
       });
     } catch (error) {
       // Nothing was stored. The edits and the typed keys stay pending for the next save.
-      editsRef.current.addOlder(edits);
-      showError(getMessages(useUIStore.getState().language).settings.llm.providers.saveFailed);
+      unsavedLlm.edits.addOlder(edits);
+      setAutosaveStatus('llm', 'failed');
+      // Without the error text: it can name the provider endpoint.
+      showError(getMessages(useUIStore.getState().language).settings.autosave.failedToast);
       console.error('Failed to save settings:', error);
       return;
     }
 
-    pendingKeys.settle(revisions);
-    if (editsRef.current.isEmpty && !shownRef.current.modalOpen) {
+    keys.settle(revisions);
+    // A provider edited during the save still names the key that is stored now.
+    const { changed } = unsavedLlm.edits.providers;
+    for (const provider of markKeysSaved([...changed.values()], revisions)) changed.set(provider.id, provider);
+    setAutosaveStatus('llm', unsavedLlm.edits.isEmpty ? 'saved' : 'dirty');
+    if (unsavedLlm.edits.isEmpty && !shownRef.current.modalOpen) {
       // The view also holds what another app instance changed and what a deletion removed.
-      applyView(view);
+      applyView(readView(view));
     } else {
       // A later edit or an open form stays on the screen. The save of a later edit returns a newer view.
-      if (editsRef.current.isEmpty) heldViewRef.current = view;
+      if (unsavedLlm.edits.isEmpty) heldViewRef.current = view;
       setProviders((current) => markKeysSaved(current, revisions));
     }
     window.dispatchEvent(new Event('settings-changed'));
@@ -149,13 +154,18 @@ export const LLMSettings: React.FC = () => {
 
   const saveTimerRef = useRef<{ timer: ReturnType<typeof setTimeout>; save: () => Promise<void> } | null>(null);
 
+  const saveNow = () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current.timer);
+    saveTimerRef.current = null;
+    queueLlmSave(saveEdits);
+  };
+
   /** Saves the recorded edits 300 ms after the last one, or when the screen closes. */
   const scheduleSave = () => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current.timer);
-    const timer = setTimeout(() => {
-      saveTimerRef.current = null;
-      queueLlmSave(saveEdits);
-    }, 300);
+    // A running save sets the status when it ends.
+    if (useAutosaveStore.getState().status.llm !== 'saving') setAutosaveStatus('llm', 'dirty');
+    const timer = setTimeout(saveNow, 300);
     saveTimerRef.current = { timer, save: saveEdits };
   };
   useEffect(() => {
@@ -176,10 +186,15 @@ export const LLMSettings: React.FC = () => {
         if (!active) return;
         const settings = await invoke<SettingsView>('get_settings');
         if (!active) return;
-        setResetRevision(getResetRevision(settings));
         setLoadErrorDetail(null);
 
-        applyView(settings);
+        const view = readView(settings);
+        const resetRevision = getResetRevision(settings);
+        // Edits made before a Reset All, or before config.yaml took over, can no longer be saved.
+        if (view.managed || resetRevision !== unsavedLlm.resetRevision) unsavedLlm.discard();
+        unsavedLlm.resetRevision = resetRevision;
+        if (unsavedLlm.edits.isEmpty) setAutosaveStatus('llm', 'idle');
+        applyView(unsavedLlm.edits.applyTo(view));
         setIsLoaded(true);
       } catch (error) {
         if (!active) return;
@@ -192,12 +207,12 @@ export const LLMSettings: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [applyView]);
+  }, [applyView, setAutosaveStatus]);
 
   const showHeldView = () => {
     const view = heldViewRef.current;
     heldViewRef.current = null;
-    if (view && editsRef.current.isEmpty) applyView(view);
+    if (view && unsavedLlm.edits.isEmpty) applyView(readView(view));
   };
 
   const handleAddProvider = () => {
@@ -217,19 +232,19 @@ export const LLMSettings: React.FC = () => {
    */
   const handleSaveProvider = ({ apiKey, ...provider }: ProviderConfig) => {
     const typedKey = apiKey && provider.type !== 'openai-oauth' ? apiKey : undefined;
-    const typedRevision = typedKey === undefined ? undefined : pendingKeys.stage(provider.id, typedKey);
+    const typedRevision = typedKey === undefined ? undefined : unsavedLlm.keys.stage(provider.id, typedKey);
     const current = shownRef.current.providers.find((p) => p.id === provider.id);
     const keepsKey = !!current && sameKeyDestination(current, provider);
     const saved: ProviderConfig = { ...provider, apiKeyConfigured: keepsKey && !!current.apiKeyConfigured };
     if (apiKey !== undefined && typedKey === undefined) saved.apiKey = apiKey;
     const keyRevision = typedRevision ?? (keepsKey ? current.keyRevision : undefined);
     if (keyRevision === undefined) {
-      pendingKeys.discard(provider.id);
+      unsavedLlm.keys.discard(provider.id);
       delete saved.keyRevision;
     } else {
       saved.keyRevision = keyRevision;
     }
-    editsRef.current.providers.change(saved);
+    unsavedLlm.edits.providers.change(saved);
     setProviders((prev) =>
       prev.some((p) => p.id === saved.id) ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved]);
     scheduleSave();
@@ -253,8 +268,8 @@ export const LLMSettings: React.FC = () => {
       }
     }
 
-    pendingKeys.discard(id);
-    editsRef.current.removeProvider(id);
+    unsavedLlm.keys.discard(id);
+    unsavedLlm.edits.removeProvider(id);
     setProviders(prev => prev.filter(p => p.id !== id));
     setModels(prev => {
       const remaining = prev.filter(m => m.providerId !== id);
@@ -277,7 +292,7 @@ export const LLMSettings: React.FC = () => {
   };
 
   const handleSaveModel = (model: ModelConfig) => {
-    editsRef.current.models.change(model);
+    unsavedLlm.edits.models.change(model);
     scheduleSave();
     setModels(prev => {
       const existing = prev.findIndex(m => m.id === model.id);
@@ -301,7 +316,7 @@ export const LLMSettings: React.FC = () => {
     });
     if (!confirmed) return;
 
-    editsRef.current.models.remove(id);
+    unsavedLlm.edits.models.remove(id);
     scheduleSave();
     setModels(prev => prev.filter(m => m.id !== id));
 
@@ -317,13 +332,13 @@ export const LLMSettings: React.FC = () => {
       return;
     }
 
-    editsRef.current.activeModelId = id;
+    unsavedLlm.edits.activeModelId = id;
     scheduleSave();
     setActiveModelId(id);
   };
 
   const handleToggleStreaming = () => {
-    editsRef.current.useStreaming = !useStreaming;
+    unsavedLlm.edits.useStreaming = !useStreaming;
     scheduleSave();
     setUseStreaming(!useStreaming);
   };
@@ -331,7 +346,10 @@ export const LLMSettings: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className={`border-b pb-4 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
-        <h2 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>{llmMessages.title}</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className={`text-xl font-semibold ${isDark ? 'text-white' : 'text-slate-900'}`}>{llmMessages.title}</h2>
+          {!isLocked && <AutosaveStatus owner="llm" onRetry={saveNow} />}
+        </div>
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
           {llmMessages.description}
         </p>

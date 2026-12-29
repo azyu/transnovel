@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { LLMSettings } from './LLMSettings';
 import { messages } from '../../i18n';
+import { unsavedLlm } from './llm/unsavedEdits';
 import { useTranslationStore } from '../../stores/translationStore';
 import { useUIStore } from '../../stores/uiStore';
 import { resumeAfterResetAll, suspendForResetAll } from '../../utils/resetAllGate';
@@ -128,6 +129,7 @@ describe('LLMSettings', () => {
       root.unmount();
     });
     container.remove();
+    unsavedLlm.discard();
     consoleErrorSpy.mockRestore();
     (messages as { settings: unknown }).settings = originalSettingsMessages;
     vi.clearAllMocks();
@@ -1009,7 +1011,7 @@ describe('LLMSettings', () => {
       await finish(pending[0], new Error('저장된 프로바이더 설정을 읽을 수 없어 fake-raw-157'));
 
       const toast = useUIStore.getState().toast;
-      expect(toast).toMatchObject({ type: 'error', message: messages.settings.llm.providers.saveFailed });
+      expect(toast).toMatchObject({ type: 'error', message: messages.settings.autosave.failedToast });
       expect(JSON.stringify(toast)).not.toContain('fake-raw-157');
       expect(JSON.stringify(toast)).not.toContain('fake-typed-157');
       await saveFromModal({ name: 'Renamed' });
@@ -1119,6 +1121,14 @@ describe('LLMSettings', () => {
     };
     const settle = async (save: Save, outcome: 'commit' | 'fail' = 'commit') => {
       await act(async () => save[outcome]());
+      await advance(0);
+    };
+    const autosaveStatus = () => container.querySelector('[data-autosave]')?.getAttribute('data-autosave');
+    const clickSaveAgain = async () => {
+      await act(async () => {
+        Array.from(container.querySelectorAll('button'))
+          .find((button) => button.textContent === messages.settings.autosave.retry)!.click();
+      });
       await advance(0);
     };
     const loads = () => commands.filter((command) => command === 'get_settings').length;
@@ -1490,7 +1500,7 @@ describe('LLMSettings', () => {
       expect(providerSaves[0]).toMatchObject({ changed: [], removedIds: ['p-new'] });
     });
 
-    it('reports a failed save of the closed screen and then loads the stored settings', async () => {
+    it('reports a failed save of the closed screen and keeps its edits for a retry', async () => {
       await closeWithWaitingProvider();
       await open();
       await settle(providerSaves[0], 'fail');
@@ -1500,10 +1510,106 @@ describe('LLMSettings', () => {
 
       expect(useUIStore.getState().toast).toMatchObject({
         type: 'error',
-        message: messages.settings.llm.providers.saveFailed,
+        message: messages.settings.autosave.failedToast,
       });
       expect(loads()).toBe(2);
       expect(container.querySelector('button[role="switch"]')).not.toBeDisabled();
+      expect(autosaveStatus()).toBe('failed');
+      expect(container.textContent).toContain('Renamed');
+      expect(container.textContent).toContain('New');
+
+      await clickSaveAgain();
+      expect(autosaveStatus()).toBe('saving');
+      expect(providerSaves[2].changed).toEqual([
+        expect.objectContaining({ id: 'p-old', name: 'Renamed' }),
+        expect.objectContaining({ id: 'p-new', apiKey: 'fake-new-176' }),
+      ]);
+      await settle(providerSaves[2]);
+      expect(autosaveStatus()).toBe('saved');
+      expect(storedProviders().map(({ name }) => name)).toEqual(['Renamed', 'New']);
+    });
+
+    it('reports a form change as saved only after the save succeeded', async () => {
+      await open();
+      expect(autosaveStatus()).toBe('idle');
+      await renameProvider();
+      expect(autosaveStatus()).toBe('dirty');
+      await advance(300);
+      expect(autosaveStatus()).toBe('saving');
+      await settle(providerSaves[0], 'fail');
+      expect(autosaveStatus()).toBe('failed');
+
+      await clickSaveAgain();
+      await settle(providerSaves[1]);
+      expect(autosaveStatus()).toBe('saved');
+      expect(storedProviders()[0].name).toBe('Renamed');
+    });
+
+    it.each([
+      ['a Reset All in another window', { reset_revision: 'rev-2' }],
+      ['config.yaml took over', { llm_config_managed: 'true' }],
+    ])('drops the unsaved edits after %s', async (_, change) => {
+      await open();
+      await addProvider();
+      await advance(300);
+      await settle(providerSaves[0], 'fail');
+      await close();
+      Object.assign(stored, change);
+      await open();
+      await advance(1_000);
+
+      expect(container.textContent).not.toContain('New');
+      expect(unsavedLlm.edits.isEmpty).toBe(true);
+      expect(unsavedLlm.keys.waiting()).toEqual([]);
+      expect(providerSaves).toHaveLength(1);
+    });
+
+    it('does not show an active model that is not stored', async () => {
+      seedModels();
+      stored.active_model_id = '';
+      await open();
+      await clickModel('m-1');
+      await advance(300);
+      expect(stored.active_model_id).toBe('m-1');
+    });
+
+    it('shows a stored key as stored when a later rename failed', async () => {
+      await open();
+      await addProvider();
+      await advance(300);
+      await act(async () => {
+        (providerModalProps as unknown as { onSave: (provider: unknown) => void }).onSave({
+          id: 'p-new', type: 'gemini', name: 'New name', baseUrl: '',
+        });
+      });
+      await settle(providerSaves[0]);
+      await advance(300);
+      await settle(providerSaves[1], 'fail');
+      await close();
+      await open();
+
+      const { providers } = modelModalProps as unknown as { providers: Record<string, unknown>[] };
+      const shown = providers.find(({ id }) => id === 'p-new')!;
+      expect(shown).toMatchObject({ name: 'New name', apiKeyConfigured: true });
+      expect(shown).not.toHaveProperty('keyRevision');
+    });
+
+    it('shows unsaved deletions and selections again after the screen reopens', async () => {
+      seedModels();
+      await open();
+      await clickModel('m-2');
+      await deleteProvider('Bee');
+      await advance(300);
+      await settle(providerSaves[0], 'fail');
+      await close();
+      await open();
+
+      expect(container.querySelector('button[aria-label="Bee 삭제"]')).toBeNull();
+      expect(unsavedLlm.edits.activeModelId).toBe('m-2');
+      await clickSaveAgain();
+      await settle(providerSaves[1]);
+      expect(stored.active_model_id).toBe('m-2');
+      expect(storedProviders().map(({ id }) => id)).toEqual(['p-old']);
     });
 
     it('lets Reset All run while a reopened screen waits, and loads after the held save', async () => {

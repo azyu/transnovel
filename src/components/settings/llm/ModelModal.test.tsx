@@ -151,6 +151,7 @@ describe('ModelModal', () => {
           modelIdPlaceholder: 'Model ID placeholder sentinel',
           refreshModels: 'Refresh models sentinel',
           availableModels: 'Available models sentinel',
+          fallback: originalSettings.llm.modelModal.fallback,
           displayNameLabel: 'Display name sentinel',
           optional: 'Optional model sentinel',
           displayNameAutoPlaceholder: 'Auto display sentinel',
@@ -440,5 +441,51 @@ describe('ModelModal', () => {
     expect(logged).not.toContain('fake-secret-157');
     expect(logged).not.toContain(destination.password);
     consoleSpies.forEach((spy) => spy.mockRestore());
+  });
+
+  describe('source of the model list', () => {
+    const labels = messages.settings.llm.modelModal.fallback;
+    const show = async (provider: Partial<ProviderConfig>) => {
+      await act(async () => {
+        root.render(
+          <ModelModal
+            isOpen
+            onClose={() => {}}
+            onSave={() => {}}
+            providers={[{ id: 'p', type: 'openai', name: 'P', apiKeyConfigured: true, ...provider }]}
+          />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      return container.ownerDocument.querySelector('p[role="status"]')?.textContent ?? null;
+    };
+
+    it('shows no notice for an online list, and clears the notice when a retry succeeds', async () => {
+      vi.mocked(invoke).mockRejectedValueOnce(new Error('offline'));
+      expect(await show({})).toBe(`${labels.failed} ${labels.builtInList}`);
+
+      vi.mocked(invoke).mockResolvedValue([{ id: 'online', name: 'Online', context_length: 0 }]);
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>(
+          `button[aria-label="${messages.settings.llm.modelModal.refreshModels}"]`,
+        )!.click();
+      });
+      expect(document.querySelector('p[role="status"]')).toBeNull();
+      expect(document.body.textContent).toContain('Online');
+    });
+
+    it.each([
+      ['an empty result', {}, `${labels.empty} ${labels.builtInList}`],
+      ['a missing key', { apiKeyConfigured: false }, `${labels.noKey} ${labels.builtInList}`],
+      ['a key that is not saved yet', { keyRevision: 1 }, `${labels.keyPending} ${labels.typeModelId}`],
+      ['an empty OAuth result', { type: 'openai-oauth', apiKeyConfigured: false }, `${labels.empty} ${labels.builtInList}`],
+      ['a provider without lookup', { type: 'anthropic' }, `${labels.unsupported} ${labels.builtInList}`],
+      ['a custom provider without a list', { type: 'custom' }, `${labels.empty} ${labels.typeModelId}`],
+    ] as [string, Partial<ProviderConfig>, string][])('names %s', async (_, provider, notice) => {
+      expect(await show(provider)).toBe(notice);
+    });
   });
 });
