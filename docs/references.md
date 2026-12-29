@@ -464,8 +464,7 @@ the changes to the stored values and settles the references:
   active model does not exist either, the first added model or the first remaining model becomes active.
 - If two instances edit the same entry, the later save wins. An entry without an `id` rejects the save.
 
-The command returns the settings view after the save. An error means that no change was stored, unless only the read of
-the view failed.
+The command returns the settings view after the save. An error means that no change was stored.
 
 A provider entry handles `apiKey` as follows:
 - A non-blank value is a new key. A blank value rejects the save.

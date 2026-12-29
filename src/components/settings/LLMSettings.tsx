@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
@@ -89,13 +89,16 @@ export const LLMSettings: React.FC = () => {
     models: StoredList<ModelConfig>;
     useStreaming: boolean;
   } | null>(null);
-  /** A model that the user clicked and no save stored yet. The backend settles every other change of the active model. */
-  const selectionRef = useRef<string | null>(null);
+  /**
+   * A click on a model that no save stored yet; a new object for each click. The backend settles every
+   * other change of the active model.
+   */
+  const [selection, setSelection] = useState<{ id: string } | null>(null);
   /** What the screen shows now, for a save that ends after a later edit. */
   const shownRef = useRef<unknown[]>([]);
-  useEffect(() => {
-    shownRef.current = [providers, models, activeModelId, useStreaming, providerModalOpen || modelModalOpen];
-  }, [providers, models, activeModelId, useStreaming, providerModalOpen, modelModalOpen]);
+  useLayoutEffect(() => {
+    shownRef.current = [providers, models, activeModelId, selection, useStreaming, providerModalOpen || modelModalOpen];
+  }, [providers, models, activeModelId, selection, useStreaming, providerModalOpen, modelModalOpen]);
 
   const applyView = useCallback((settings: SettingsView) => {
     const view = readView(settings);
@@ -119,9 +122,15 @@ export const LLMSettings: React.FC = () => {
     const { providers: sentProviders, revisions } = pendingKeys.payload(providers);
     const providerChanges = stored.providers.changes(sentProviders);
     const modelChanges = stored.models.changes(models);
-    const selection = selectionRef.current;
+    // The backend deletes the models that use a deleted provider when the save runs. This screen can miss
+    // that another app instance moved one of them.
+    const removedModelIds = modelChanges?.removedIds.filter((id) => {
+      const providerId = stored.models.get(id)?.providerId;
+      return providerId === undefined || !providerChanges?.removedIds.includes(providerId);
+    }) ?? [];
+    const sendsModels = !!modelChanges && (modelChanges.changed.length > 0 || removedModelIds.length > 0);
     const streamingChanged = stored.useStreaming !== useStreaming;
-    if (!providerChanges && !modelChanges && selection === null && !streamingChanged) return;
+    if (!providerChanges && !modelChanges && !selection && !streamingChanged) return;
 
     let view: SettingsView;
     try {
@@ -129,8 +138,8 @@ export const LLMSettings: React.FC = () => {
         resetRevision,
         changes: {
           ...(providerChanges && { providers: providerChanges }),
-          ...(modelChanges && { models: modelChanges }),
-          ...(selection !== null && { activeModelId: selection }),
+          ...(sendsModels && { models: { changed: modelChanges.changed, removedIds: removedModelIds } }),
+          ...(selection && { activeModelId: selection.id }),
           ...(streamingChanged && { useStreaming }),
         },
       });
@@ -142,8 +151,8 @@ export const LLMSettings: React.FC = () => {
     }
 
     pendingKeys.settle(revisions);
-    if (selectionRef.current === selection) selectionRef.current = null;
-    const shown = [providers, models, activeModelId, useStreaming, false];
+    setSelection((current) => (current === selection ? null : current));
+    const shown = [providers, models, activeModelId, selection, useStreaming, false];
     if (shown.every((value, index) => shownRef.current[index] === value)) {
       // The view also holds what another app instance changed and what a deletion removed.
       applyView(view);
@@ -162,7 +171,7 @@ export const LLMSettings: React.FC = () => {
       stored.useStreaming = useStreaming;
     }
     window.dispatchEvent(new Event('settings-changed'));
-  }, [providers, models, activeModelId, useStreaming, showError, pendingKeys, resetRevision, applyView]);
+  }, [providers, models, activeModelId, selection, useStreaming, showError, pendingKeys, resetRevision, applyView]);
 
   useEffect(() => {
     let active = true;
@@ -203,7 +212,7 @@ export const LLMSettings: React.FC = () => {
       pendingSaveRef.current = null;
     }, 300);
     return () => clearTimeout(t);
-  }, [providers, models, activeModelId, useStreaming, isLocked, handleSaveAll]);
+  }, [providers, models, activeModelId, selection, useStreaming, isLocked, handleSaveAll]);
   useEffect(() => {
     return () => {
       const save = pendingSaveRef.current;
@@ -273,8 +282,6 @@ export const LLMSettings: React.FC = () => {
     pendingKeys.discard(id);
     // Finishing an OAuth sign-in stores a new provider before the first save of this screen.
     storedRef.current?.providers.expectStored(id);
-    // The backend deletes the models that use the provider when the save runs, which can differ from these.
-    storedRef.current?.models.forget(associatedModels.map((model) => model.id));
     setProviders(prev => prev.filter(p => p.id !== id));
     setModels(prev => {
       const remaining = prev.filter(m => m.providerId !== id);
@@ -326,12 +333,13 @@ export const LLMSettings: React.FC = () => {
   };
 
   const handleSelectModel = (id: string) => {
-    if (id !== activeModelId && isTranslating) {
+    if (id === activeModelId) return;
+    if (isTranslating) {
       showError(llmMessages.models.changeBlockedWhileTranslating);
       return;
     }
 
-    selectionRef.current = id;
+    setSelection({ id });
     setActiveModelId(id);
   };
 

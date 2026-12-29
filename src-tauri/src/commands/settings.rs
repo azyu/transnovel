@@ -47,7 +47,17 @@ async fn frontend_settings_with_pool(
     pool: &Pool<Sqlite>,
     config_path: Option<&std::path::Path>,
 ) -> Result<Vec<Setting>, String> {
-    let (settings, revision) = settings_snapshot(pool).await?;
+    frontend_settings(pool, config_path).await
+}
+
+async fn frontend_settings<'e, E>(
+    executor: E,
+    config_path: Option<&std::path::Path>,
+) -> Result<Vec<Setting>, String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let (settings, revision) = settings_snapshot(executor).await?;
     let mut settings = llm_config::load_effective_settings_at_path(settings, config_path)?;
     add_reset_revision(&mut settings, revision);
     Ok(settings_view::for_frontend(settings))
@@ -66,8 +76,11 @@ async fn settings_or_defaults(pool: &Pool<Sqlite>) -> Result<Vec<Setting>, Strin
     Ok(settings_snapshot(pool).await?.0)
 }
 
-async fn settings_snapshot(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<String>), String> {
-    let (mut settings, revision) = read_settings_rows(pool).await?;
+async fn settings_snapshot<'e, E>(executor: E) -> Result<(Vec<Setting>, Option<String>), String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let (mut settings, revision) = read_settings_rows(executor).await?;
     if settings.is_empty() {
         settings = get_default_settings();
     }
@@ -75,9 +88,12 @@ async fn settings_snapshot(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<
 }
 
 /// Read the revision and the values in one SQLite snapshot so a reset cannot split them.
-async fn read_settings_rows(pool: &Pool<Sqlite>) -> Result<(Vec<Setting>, Option<String>), String> {
+async fn read_settings_rows<'e, E>(executor: E) -> Result<(Vec<Setting>, Option<String>), String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     let rows = sqlx::query("SELECT key, value FROM settings")
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -133,10 +149,14 @@ pub async fn save_llm_settings(
     changes: LlmChanges,
     reset_revision: Option<String>,
 ) -> Result<Vec<Setting>, String> {
-    let pool = get_pool()?;
-    save_llm_changes(pool, &changes, reset_revision.as_deref()).await?;
     let config_path = llm_config::config_file_path().ok();
-    frontend_settings_with_pool(pool, config_path.as_deref()).await
+    save_llm_changes(
+        get_pool()?,
+        &changes,
+        reset_revision.as_deref(),
+        config_path.as_deref(),
+    )
+    .await
 }
 
 /// The edits of one LLM settings screen. The lists hold changes and not the complete lists: another
@@ -189,7 +209,9 @@ pub(crate) async fn set_setting_with_pool(
     } else {
         changes.models = list;
     }
-    save_llm_changes(pool, &changes, revision.as_deref()).await
+    save_llm_changes(pool, &changes, revision.as_deref(), None)
+        .await
+        .map(drop)
 }
 
 pub(crate) async fn current_reset_revision(
@@ -246,7 +268,8 @@ async fn save_llm_changes(
     pool: &Pool<Sqlite>,
     changes: &LlmChanges,
     reset_revision: Option<&str>,
-) -> Result<(), String> {
+    config_path: Option<&std::path::Path>,
+) -> Result<Vec<Setting>, String> {
     let mut tx = begin_settings_write(pool, reset_revision).await?;
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT key, value FROM settings
@@ -288,8 +311,17 @@ async fn save_llm_changes(
         let mut added = Vec::new();
         if !changes.models.is_empty() {
             let mut changed = changes.models.changed.clone();
-            changed.retain(|model| !provider_missing(model));
+            // An entry without an id stays here, so that `apply_list_changes` refuses the save.
+            let has_id =
+                |model: &serde_json::Value| model["id"].as_str().is_some_and(|id| !id.is_empty());
+            changed.retain(|model| !has_id(model) || !provider_missing(model));
+            let known = settings_view::entry_ids(
+                &current
+                    .and_then(|json| serde_json::from_str::<Vec<_>>(json).ok())
+                    .unwrap_or_default(),
+            );
             added = settings_view::entry_ids(&changed);
+            added.retain(|id| !known.contains(id));
             let changed = settings_view::keep_legacy_models(&to_json(&changed)?, current)?;
             let removed = &changes.models.removed_ids;
             json = Some(settings_view::apply_list_changes(
@@ -334,7 +366,10 @@ async fn save_llm_changes(
         let value = if use_streaming { "true" } else { "false" };
         upsert_setting(&mut *tx, "use_streaming", value).await?;
     }
-    tx.commit().await.map_err(|e| e.to_string())
+    // Read the view before the commit, so an error always means that nothing was stored.
+    let view = frontend_settings(&mut *tx, config_path).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(view)
 }
 
 pub(crate) async fn upsert_setting<'e, E>(executor: E, key: &str, value: &str) -> Result<(), String>
@@ -2479,7 +2514,7 @@ mod tests {
         } else {
             changes.models = list;
         }
-        save_llm_changes(pool, &changes, None).await
+        save_llm_changes(pool, &changes, None, None).await.map(drop)
     }
 
     #[tokio::test]
@@ -2622,7 +2657,7 @@ mod tests {
             "providers": {"changed": [{"id": "p-3", "type": "gemini", "apiKey": "fake-3"}], "removedIds": []},
             "models": {"changed": [model("m-5", "p-3"), model("m-6", "p-3")], "removedIds": []},
         }));
-        save_llm_changes(&pool, &add, None).await.unwrap();
+        save_llm_changes(&pool, &add, None, None).await.unwrap();
         assert_eq!(
             state().await,
             (vec!["m-5".into(), "m-6".into()], "m-5".into())
@@ -2633,7 +2668,7 @@ mod tests {
             "models": {"changed": [model("m-7", "p-gone")], "removedIds": []},
             "activeModelId": "m-7", "useStreaming": false,
         }));
-        save_llm_changes(&pool, &stale, None).await.unwrap();
+        save_llm_changes(&pool, &stale, None, None).await.unwrap();
         assert_eq!(
             state().await,
             (vec!["m-5".into(), "m-6".into()], "m-5".into())
@@ -2644,7 +2679,7 @@ mod tests {
             "providers": {"changed": [{"id": "p-3", "type": "gemini"}], "removedIds": ["p-3"]},
             "activeModelId": "m-6",
         }));
-        save_llm_changes(&pool, &select, None).await.unwrap();
+        save_llm_changes(&pool, &select, None, None).await.unwrap();
         assert_eq!(
             state().await,
             (vec!["m-5".into(), "m-6".into()], "m-6".into())
@@ -2652,6 +2687,42 @@ mod tests {
         remove_llm_entries(&pool, "llm_providers", &["p-3"])
             .await
             .unwrap();
+
+        // An edited model is not an added one.
+        put_setting(&pool, "llm_providers", providers).await;
+        put_setting(&pool, "llm_models", &models.to_string()).await;
+        put_setting(&pool, "active_model_id", "m-1").await;
+        let mut edited = model("m-3", "p-1");
+        edited["name"] = "Edited".into();
+        let replace = changes(serde_json::json!({
+            "models": {"changed": [edited, model("m-8", "p-2")], "removedIds": ["m-1"]},
+        }));
+        save_llm_changes(&pool, &replace, None, None).await.unwrap();
+        assert_eq!(state().await.1, "m-8");
+        let edit = changes(serde_json::json!({
+            "models": {"changed": [model("m-3", "p-1")], "removedIds": ["m-8"]},
+        }));
+        save_llm_changes(&pool, &edit, None, None).await.unwrap();
+        assert_eq!(state().await.1, "m-2");
+
+        // A missing provider does not hide an entry without an id.
+        let invalid = r#"[{"id":"","providerId":"p-gone"}]"#;
+        set_setting_with_pool(&pool, "llm_models", invalid)
+            .await
+            .expect_err("no id");
+        remove_llm_entries(&pool, "llm_providers", &["p-1", "p-2"])
+            .await
+            .unwrap();
+
+        // A view that cannot be read rolls the save back.
+        let config =
+            std::env::temp_dir().join(format!("transnovel-181-{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&config, "not: [valid").unwrap();
+        save_llm_changes(&pool, &add, None, Some(&config))
+            .await
+            .expect_err("unreadable config");
+        std::fs::remove_file(&config).unwrap();
+        assert_eq!(state().await.0, Vec::<String>::new());
 
         // An unreadable model list survives, and the provider and its key still go away.
         set_setting_with_pool(&pool, "llm_providers", providers)
@@ -2697,7 +2768,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let stale = save_llm_changes(&second, &pending, revision.as_deref()).await;
+        let stale = save_llm_changes(&second, &pending, revision.as_deref(), None).await;
         let stale_prompt = save_setting(&second, "system_prompt", "old", revision.as_deref()).await;
         let (remaining, latest) = read_settings_rows(&first).await.unwrap();
         assert!(latest.is_some());

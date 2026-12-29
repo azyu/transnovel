@@ -1273,6 +1273,94 @@ describe('LLMSettings', () => {
       },
     );
 
+    const saveModel = async (id: string, providerId: string) => {
+      await act(async () => {
+        (modelModalProps as unknown as { onSave: (model: unknown) => void }).onSave({
+          id, name: id, providerId, modelId: 'g',
+        });
+      });
+    };
+    const clickModel = async (id: string) => {
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes(id))!.click();
+      });
+    };
+    const deleteProvider = async (name: string) => {
+      await act(async () => {
+        (container.querySelector(`button[aria-label="${name} 삭제"]`) as HTMLButtonElement).click();
+      });
+    };
+    const seedModels = () => {
+      stored.llm_providers = JSON.stringify([
+        ...storedProviders(),
+        { id: 'p-b', type: 'gemini', name: 'Bee', baseUrl: '', apiKeyConfigured: true },
+      ]);
+      stored.llm_models = JSON.stringify([
+        { id: 'm-1', name: 'm-1', providerId: 'p-old', modelId: 'g' },
+        { id: 'm-2', name: 'm-2', providerId: 'p-old', modelId: 'g' },
+      ]);
+      stored.active_model_id = 'm-1';
+    };
+    const lastChanges = () =>
+      changesOf(invokeMock.mock.calls.filter(([command]) => command === 'save_llm_settings').at(-1)![1]);
+
+    it('keeps the selection of a new model while an older save waits', async () => {
+      seedModels();
+      await open();
+      await renameProvider('First');
+      await advance(300);
+      await renameProvider('Second');
+      await advance(300);
+      expect(providerSaves).toHaveLength(1);
+
+      // The waiting save starts before the save with the new model is due.
+      await saveModel('m-new', 'p-old');
+      await clickModel('m-new');
+      await settle(providerSaves[0]);
+      await settle(providerSaves[1]);
+      await advance(300);
+
+      expect(stored.llm_models).toContain('m-new');
+      expect(stored.active_model_id).toBe('m-new');
+    });
+
+    it('does not send a click on the active model with a later save', async () => {
+      seedModels();
+      await open();
+      await clickModel('m-1');
+      await advance(300);
+      stored.active_model_id = 'm-2';
+      await toggleStreaming();
+      await advance(300);
+      expect(lastChanges()).toEqual({ useStreaming: false });
+      expect(stored.active_model_id).toBe('m-2');
+    });
+
+    it('deletes a model that moved to the deleted provider before a save stored the move', async () => {
+      seedModels();
+      await open();
+      await saveModel('m-2', 'p-b');
+      await deleteProvider('Bee');
+      await advance(300);
+      await settle(providerSaves[0]);
+      expect(stored.llm_models).not.toContain('m-2');
+      expect(container.textContent).not.toContain('m-2');
+    });
+
+    it('leaves the models of a deleted provider to the backend when an earlier save runs', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await saveModel('m-new', 'p-b');
+      await advance(300);
+      await deleteProvider('Bee');
+      await settle(providerSaves[0]);
+      await advance(300);
+      expect(lastChanges()).toEqual({ providers: { changed: [], removedIds: ['p-b'] } });
+      await settle(providerSaves[1]);
+      expect(stored.llm_models).not.toContain('m-new');
+    });
+
     it('keeps an edit made while a save runs', async () => {
       await open();
       await renameProvider();
