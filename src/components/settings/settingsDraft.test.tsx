@@ -241,6 +241,24 @@ describe('autosave of the translation and view settings', () => {
     },
   );
 
+  it('saves an edit made during the load when the screen closes before the load ends', async () => {
+    delete stored.translation_note;
+    const finishLoad = await openLoading();
+    await type(PROMPT, 'early');
+    await type(NOTE, 'early note');
+    await act(async () => root.unmount());
+    await finishLoad();
+    expect(stored).toMatchObject({ system_prompt: 'stored prompt', translation_note: 'early note' });
+  });
+
+  it('saves a view change made during the load when the screen closes before the load ends', async () => {
+    const finishLoad = await openLoading(<ViewSettings />);
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    await act(async () => root.unmount());
+    await finishLoad();
+    expect(JSON.parse(stored.view_config)).toMatchObject({ showOriginal: false });
+  });
+
   it('sends no known revision for a view change made after a failed load', async () => {
     stored.view_config = JSON.stringify({ fontSize: '30' });
     await open(<ViewSettings />);

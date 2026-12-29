@@ -36,7 +36,7 @@ export const TranslationSettings: React.FC = () => {
     let active = true;
     const loadSettings = async () => {
       try {
-        const settings = await translationDraft.load();
+        const settings = await translationDraft.load(earlyEditsRef.current);
         if (!active) return;
         setResetRevision(getResetRevision(settings));
         const promptSetting = settings.find(s => s.key === 'system_prompt');
@@ -56,9 +56,6 @@ export const TranslationSettings: React.FC = () => {
           settings.find(s => s.key === 'prefetch_next_chapter_enabled')?.value === 'true',
         );
 
-        for (const [key, value] of earlyEditsRef.current) {
-          if (!settings.some((s) => s.key === key)) translationDraft.edit(key, value);
-        }
         isLoadedRef.current = true;
         setIsLoaded(true);
       } catch (error) {

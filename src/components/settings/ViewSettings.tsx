@@ -72,29 +72,24 @@ export const ViewSettings: React.FC = () => {
   /** For handlers that end after a later render. */
   const isLoadedRef = useRef(false);
   /** A change made before the load ended. A stored config replaces it on the screen. */
-  const earlyConfigRef = useRef<ViewConfig | null>(null);
+  const earlyEditsRef = useRef(new Map<string, string>());
 
   useEffect(() => {
-    const saveEarlyConfig = () => {
-      if (earlyConfigRef.current) viewDraft.edit('view_config', JSON.stringify(earlyConfigRef.current));
-    };
     let active = true;
     const loadSettings = async () => {
       try {
-        const settings = await viewDraft.load();
+        const settings = await viewDraft.load(earlyEditsRef.current);
         if (!active) return;
         const viewConfig = settings.find(s => s.key === 'view_config');
         if (viewConfig) {
           setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(viewConfig.value) });
-        } else {
-          saveEarlyConfig();
         }
       } catch (error) {
         console.error('Failed to load view settings:', error);
         if (!active) return;
         const unsaved = viewDraft.unsaved('view_config');
         if (unsaved) setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(unsaved) });
-        else saveEarlyConfig();
+        else earlyEditsRef.current.forEach((value, key) => viewDraft.edit(key, value));
       } finally {
         if (active) isLoadedRef.current = true;
       }
@@ -110,7 +105,7 @@ export const ViewSettings: React.FC = () => {
   const changeConfig = (next: ViewConfig) => {
     setConfig(next);
     if (isLoadedRef.current) viewDraft.edit('view_config', JSON.stringify(next));
-    else earlyConfigRef.current = next;
+    else earlyEditsRef.current.set('view_config', JSON.stringify(next));
   };
 
   const handleReset = async () => {
