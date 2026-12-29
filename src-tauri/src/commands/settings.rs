@@ -194,7 +194,56 @@ async fn save_setting(
     };
     let value = settings_view::apply_list_changes(&value, removed_ids, current.as_deref())?;
     upsert_setting(&mut *tx, key, &value).await?;
+    if !removed_ids.is_empty() {
+        remove_references(&mut tx, key, removed_ids).await?;
+    }
     tx.commit().await.map_err(|e| e.to_string())
+}
+
+/// Removes the models of deleted providers and replaces a deleted active model. The caller can
+/// miss a model that another app instance added or selected; without this, translation fails on it.
+async fn remove_references(
+    conn: &mut sqlx::SqliteConnection,
+    key: &str,
+    removed_ids: &[String],
+) -> Result<(), String> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key IN ('llm_models', 'active_model_id')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    let stored = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    // An unreadable list stays as it is: it can hold legacy keys.
+    let Some(mut models) = stored("llm_models")
+        .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
+    else {
+        return Ok(());
+    };
+    let is_removed = |id: &serde_json::Value| removed_ids.iter().any(|removed| id == removed);
+    let active = stored("active_model_id").unwrap_or_default();
+    let active_removed = if key == "llm_providers" {
+        let count = models.len();
+        let active_removed = models
+            .iter()
+            .any(|m| m["id"] == active && is_removed(&m["providerId"]));
+        models.retain(|m| !is_removed(&m["providerId"]));
+        if models.len() != count {
+            let json = serde_json::Value::Array(models.clone()).to_string();
+            upsert_setting(&mut *conn, "llm_models", &json).await?;
+        }
+        active_removed
+    } else {
+        removed_ids.iter().any(|id| id == active)
+    };
+    if active_removed {
+        let next = models
+            .iter()
+            .find_map(|m| m["id"].as_str())
+            .unwrap_or_default();
+        upsert_setting(&mut *conn, "active_model_id", next).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn upsert_setting<'e, E>(executor: E, key: &str, value: &str) -> Result<(), String>
@@ -2400,6 +2449,74 @@ mod tests {
         first.close().await;
         second.close().await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_deletion_covers_the_models_another_instance_added_or_selected() {
+        let pool = setup_test_pool().await;
+        let model = |id: &str, provider: &str| serde_json::json!({"id": id, "name": id, "providerId": provider, "modelId": "g"});
+        let providers = r#"[{"id":"p-1","type":"gemini","apiKey":"fake-1"},{"id":"p-2","type":"gemini","apiKey":"fake-2"}]"#;
+        let models = serde_json::json!([
+            model("m-1", "p-1"),
+            model("m-2", "p-2"),
+            model("m-3", "p-1"),
+            model("m-4", "p-2")
+        ]);
+        let state = || async {
+            let (settings, _) = read_settings_rows(&pool).await.unwrap();
+            let models: Vec<serde_json::Value> =
+                serde_json::from_str(&setting_value(&settings, "llm_models").unwrap()).unwrap();
+            let ids: Vec<String> = models
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect();
+            (ids, setting_value(&settings, "active_model_id").unwrap())
+        };
+        for (key, value) in [
+            ("llm_providers", providers),
+            ("llm_models", &models.to_string()),
+            ("active_model_id", "m-2"),
+        ] {
+            set_setting_with_pool(&pool, key, value).await.unwrap();
+        }
+
+        // The caller does not know that another instance selected m-2.
+        save_setting(&pool, "llm_models", "[]", &["m-2".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state().await,
+            (vec!["m-1".into(), "m-3".into(), "m-4".into()], "m-1".into())
+        );
+        // A deletion of another model keeps the selection.
+        save_setting(&pool, "llm_models", "[]", &["m-3".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(state().await.1, "m-1");
+
+        // The caller does not know the models of the provider.
+        save_setting(&pool, "llm_providers", "[]", &["p-1".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(state().await, (vec!["m-4".into()], "m-4".into()));
+        save_setting(&pool, "llm_providers", "[]", &["p-2".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(state().await, (vec![], String::new()));
+
+        // An unreadable model list survives, and the provider and its key still go away.
+        set_setting_with_pool(&pool, "llm_providers", providers)
+            .await
+            .unwrap();
+        put_setting(&pool, "llm_models", "not json").await;
+        save_setting(&pool, "llm_providers", "[]", &["p-1".into()], None)
+            .await
+            .unwrap();
+        let (settings, _) = read_settings_rows(&pool).await.unwrap();
+        assert_eq!(setting_value(&settings, "llm_models").unwrap(), "not json");
+        assert!(!setting_value(&settings, "llm_providers")
+            .unwrap()
+            .contains("fake-1"));
     }
 
     #[tokio::test]

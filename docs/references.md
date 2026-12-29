@@ -455,7 +455,8 @@ another app instance cannot restore deleted settings.
 For `llm_providers` and `llm_models`, `set_setting` receives changes and not the complete list: `value` holds the
 added and edited entries, and `removedIds` holds the ids of the deleted entries. The write transaction applies them to
 the stored list. Every other stored entry stays, so a save does not remove an entry that another app instance
-added. If two instances edit the same entry, the later save wins. An entry without an `id` rejects the save.
+added. A deleted provider also removes its stored models. If the stored active model is deleted, the first remaining
+model becomes active. If two instances edit the same entry, the later save wins. An entry without an `id` rejects the save.
 
 A `set_setting("llm_providers")` entry handles `apiKey` as follows:
 - A non-blank value is a new key. A blank value rejects the save.
