@@ -24,6 +24,7 @@ export class SettingsDraft {
   private saveAgain = false;
   /** Changes with each discard, so a save that still runs then does not touch later edits. */
   private generation = 0;
+  private lastLoad = 0;
 
   constructor(owner: Extract<AutosaveOwner, 'translation' | 'view'>, delayMs: number, onStored = () => {}) {
     this.owner = owner;
@@ -35,14 +36,17 @@ export class SettingsDraft {
   async load(): Promise<SettingEntry[]> {
     // A save can end while the read runs, after the read took the older value.
     const editsBefore = new Map(this.edits);
+    const load = ++this.lastLoad;
     let settings: SettingEntry[];
     try {
       settings = await invoke<SettingEntry[]>('get_settings');
     } catch (error) {
       // The screen now shows defaults. They belong to no known revision.
-      if (this.edits.size === 0) this.revision = undefined;
+      if (load === this.lastLoad && this.edits.size === 0) this.revision = undefined;
       throw error;
     }
+    // A load of a closed screen can end after the load of the reopened one.
+    if (load !== this.lastLoad) return settings;
     const revision = getResetRevision(settings);
     if (revision !== this.revision) {
       this.discard();
@@ -55,6 +59,11 @@ export class SettingsDraft {
       ...settings.filter(({ key }) => !unsaved.has(key)),
       ...[...unsaved].map(([key, value]) => ({ key, value })),
     ];
+  }
+
+  /** The unsaved value of a setting, for a screen whose load failed. */
+  unsaved(key: string): string | undefined {
+    return this.edits.get(key);
   }
 
   /** Records an edit and saves it when no other edit follows within the delay. */

@@ -293,6 +293,50 @@ describe('autosave of the translation and view settings', () => {
     expect(stored.system_prompt).toBe(messages.settings.translation.defaultSystemPrompt);
   });
 
+  it('shows an unsaved view again when the load of the reopened screen fails', async () => {
+    failing.add('view_config');
+    stored.view_config = JSON.stringify({ fontFamily: 'Stored font' });
+    await open(<ViewSettings />);
+    const toggle = (index: number) => container.querySelectorAll<HTMLButtonElement>('[role="switch"]')[index];
+    await act(async () => toggle(0).click());
+    await advance(300);
+    await act(async () => root.unmount());
+    const finishLoad = await openLoading(<ViewSettings />);
+    await finishLoad(new Error('load failed'));
+    failing.clear();
+    await act(async () => toggle(1).click());
+    await advance(300);
+
+    expect(JSON.parse(stored.view_config)).toMatchObject({
+      fontFamily: 'Stored font', showOriginal: false, forceDialogueBreak: true,
+    });
+  });
+
+  it('shows the toggle as it is saved when it changed during the load', async () => {
+    const finishLoad = await openLoading();
+    const toggle = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    await act(async () => toggle().click());
+    await finishLoad();
+    expect(stored.auto_proper_noun_dictionary_enabled).toBe('false');
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('ignores a load of the closed screen that ends after the load of the reopened one', async () => {
+    const older = Object.entries(stored).map(([key, value]) => ({ key, value }));
+    let finishOldLoad!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finishOldLoad = () => resolve(older); }));
+    await open();
+    await act(async () => root.unmount());
+    stored = { reset_revision: '2' };
+    await open();
+    await type(PROMPT, 'edited');
+    await act(async () => finishOldLoad());
+    await advance(500);
+
+    expect(saves()).toEqual([{ key: 'system_prompt', value: 'edited', resetRevision: '2' }]);
+    expect(status()).toBe('saved');
+  });
+
   it('retries a failed view save and refreshes the reader only after it is stored', async () => {
     const version = () => useUIStore.getState().viewConfigVersion;
     failing.add('view_config');

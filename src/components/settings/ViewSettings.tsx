@@ -78,9 +78,11 @@ export const ViewSettings: React.FC = () => {
     const saveEarlyConfig = () => {
       if (earlyConfigRef.current) viewDraft.edit('view_config', JSON.stringify(earlyConfigRef.current));
     };
+    let active = true;
     const loadSettings = async () => {
       try {
         const settings = await viewDraft.load();
+        if (!active) return;
         const viewConfig = settings.find(s => s.key === 'view_config');
         if (viewConfig) {
           setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(viewConfig.value) });
@@ -89,12 +91,18 @@ export const ViewSettings: React.FC = () => {
         }
       } catch (error) {
         console.error('Failed to load view settings:', error);
-        saveEarlyConfig();
+        if (!active) return;
+        const unsaved = viewDraft.unsaved('view_config');
+        if (unsaved) setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(unsaved) });
+        else saveEarlyConfig();
       } finally {
-        isLoadedRef.current = true;
+        if (active) isLoadedRef.current = true;
       }
     };
     loadSettings();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => () => viewDraft.flush(), []);

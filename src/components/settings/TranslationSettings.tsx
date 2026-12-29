@@ -33,9 +33,11 @@ export const TranslationSettings: React.FC = () => {
   const earlyEditsRef = useRef(new Map<string, string>());
 
   useEffect(() => {
+    let active = true;
     const loadSettings = async () => {
       try {
         const settings = await translationDraft.load();
+        if (!active) return;
         setResetRevision(getResetRevision(settings));
         const promptSetting = settings.find(s => s.key === 'system_prompt');
         const noteSetting = settings.find(s => s.key === 'translation_note');
@@ -47,11 +49,9 @@ export const TranslationSettings: React.FC = () => {
         if (promptSetting) setSystemPrompt(promptSetting.value);
         if (noteSetting) setTranslationNote(noteSetting.value);
         if (subSetting) setSubstitutions(subSetting.value);
-        setAutoProperNounDictionaryEnabled(
-          autoProperNounDictionarySetting
-            ? autoProperNounDictionarySetting.value !== 'false'
-            : true,
-        );
+        if (autoProperNounDictionarySetting) {
+          setAutoProperNounDictionaryEnabled(autoProperNounDictionarySetting.value !== 'false');
+        }
         setStoredPrefetchEnabled(
           settings.find(s => s.key === 'prefetch_next_chapter_enabled')?.value === 'true',
         );
@@ -67,6 +67,9 @@ export const TranslationSettings: React.FC = () => {
       }
     };
     loadSettings();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => () => translationDraft.flush(), []);
