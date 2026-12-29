@@ -9,9 +9,9 @@ import { ModelModal } from './llm/ModelModal';
 import { ModelList } from './llm/ModelList';
 import { ProviderModal } from './llm/ProviderModal';
 import { ProviderList } from './llm/ProviderList';
+import { PendingEdits } from './llm/pendingEdits';
 import { PendingKeys } from './llm/pendingKeys';
 import { llmSavesSettled, queueLlmSave } from './llm/saveQueue';
-import { StoredList } from './llm/storedList';
 import { sameKeyDestination, type ModelConfig, type ProviderConfig } from './llm/types';
 import { getMessages } from '../../i18n';
 import { useSettingsMessages } from './useSettingsMessages';
@@ -83,30 +83,15 @@ export const LLMSettings: React.FC = () => {
 
   const [pendingKeys] = useState(() => new PendingKeys());
 
-  /** The values as this screen last loaded or saved them; null until the settings are loaded. */
-  const storedRef = useRef<{
-    providers: StoredList<ProviderConfig>;
-    models: StoredList<ModelConfig>;
-    useStreaming: boolean;
-  } | null>(null);
-  /**
-   * A click on a model that no save stored yet; a new object for each click. The backend settles every
-   * other change of the active model.
-   */
-  const [selection, setSelection] = useState<{ id: string } | null>(null);
-  /** What the screen shows now, for a save that ends after a later edit. */
-  const shownRef = useRef<unknown[]>([]);
+  const editsRef = useRef(new PendingEdits());
+  /** The current list and modal state, for handlers and saves that end after a later render. */
+  const shownRef = useRef({ providers, modalOpen: false });
   useLayoutEffect(() => {
-    shownRef.current = [providers, models, activeModelId, selection, useStreaming, providerModalOpen || modelModalOpen];
-  }, [providers, models, activeModelId, selection, useStreaming, providerModalOpen, modelModalOpen]);
+    shownRef.current = { providers, modalOpen: providerModalOpen || modelModalOpen };
+  }, [providers, providerModalOpen, modelModalOpen]);
 
   const applyView = useCallback((settings: SettingsView) => {
     const view = readView(settings);
-    storedRef.current = {
-      providers: new StoredList(view.providers),
-      models: new StoredList(view.models),
-      useStreaming: view.useStreaming,
-    };
     setLlmConfigManaged(view.managed);
     setLlmConfigPath(view.configPath);
     setProviders(view.providers);
@@ -115,63 +100,68 @@ export const LLMSettings: React.FC = () => {
     setUseStreaming(view.useStreaming);
   }, []);
 
-  const handleSaveAll = useCallback(async () => {
-    const stored = storedRef.current;
-    if (!stored) return;
-    // Keys are looked up when the save runs, for the revisions in this snapshot only.
-    const { providers: sentProviders, revisions } = pendingKeys.payload(providers);
-    const providerChanges = stored.providers.changes(sentProviders);
-    const modelChanges = stored.models.changes(models);
-    // The backend deletes the models that use a deleted provider when the save runs. This screen can miss
-    // that another app instance moved one of them.
-    const removedModelIds = modelChanges?.removedIds.filter((id) => {
-      const providerId = stored.models.get(id)?.providerId;
-      return providerId === undefined || !providerChanges?.removedIds.includes(providerId);
-    }) ?? [];
-    const sendsModels = !!modelChanges && (modelChanges.changed.length > 0 || removedModelIds.length > 0);
-    const streamingChanged = stored.useStreaming !== useStreaming;
-    if (!providerChanges && !modelChanges && !selection && !streamingChanged) return;
+  /** Sends the edits that no other save took. */
+  const saveEdits = async () => {
+    const edits = editsRef.current;
+    if (edits.isEmpty) return;
+    editsRef.current = new PendingEdits();
+    // Keys are looked up when the save runs, for the revisions of these edits only.
+    const { providers: changedProviders, revisions } = pendingKeys.payload([...edits.providers.changed.values()]);
 
     let view: SettingsView;
     try {
       view = await invoke<SettingsView>('save_llm_settings', {
         resetRevision,
         changes: {
-          ...(providerChanges && { providers: providerChanges }),
-          ...(sendsModels && { models: { changed: modelChanges.changed, removedIds: removedModelIds } }),
-          ...(selection && { activeModelId: selection.id }),
-          ...(streamingChanged && { useStreaming }),
+          ...(!edits.providers.isEmpty && {
+            providers: { changed: changedProviders, removedIds: [...edits.providers.removed] },
+          }),
+          ...(!edits.models.isEmpty && {
+            models: { changed: [...edits.models.changed.values()], removedIds: [...edits.models.removed] },
+          }),
+          ...(edits.activeModelId !== undefined && { activeModelId: edits.activeModelId }),
+          ...(edits.useStreaming !== undefined && { useStreaming: edits.useStreaming }),
         },
       });
     } catch (error) {
       // Nothing was stored. The edits and the typed keys stay pending for the next save.
+      editsRef.current.addOlder(edits);
       showError(getMessages(useUIStore.getState().language).settings.llm.providers.saveFailed);
       console.error('Failed to save settings:', error);
       return;
     }
 
     pendingKeys.settle(revisions);
-    setSelection((current) => (current === selection ? null : current));
-    const shown = [providers, models, activeModelId, selection, useStreaming, false];
-    if (shown.every((value, index) => shownRef.current[index] === value)) {
+    if (editsRef.current.isEmpty && !shownRef.current.modalOpen) {
       // The view also holds what another app instance changed and what a deletion removed.
       applyView(view);
     } else {
       // A later edit or an open form stays on the screen.
-      if (providerChanges) {
-        stored.providers.settle(providerChanges, (provider) => {
-          if (!revisions.has(provider.id)) return provider;
-          const withoutKey = { ...provider };
-          delete withoutKey.apiKey;
-          return withoutKey;
-        });
-        setProviders((current) => markKeysSaved(current, revisions));
-      }
-      if (modelChanges) stored.models.settle(modelChanges);
-      stored.useStreaming = useStreaming;
+      setProviders((current) => markKeysSaved(current, revisions));
     }
     window.dispatchEvent(new Event('settings-changed'));
-  }, [providers, models, activeModelId, selection, useStreaming, showError, pendingKeys, resetRevision, applyView]);
+  };
+
+  const saveTimerRef = useRef<{ timer: ReturnType<typeof setTimeout>; save: () => Promise<void> } | null>(null);
+
+  /** Saves the recorded edits 300 ms after the last one, or when the screen closes. */
+  const scheduleSave = () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current.timer);
+    const timer = setTimeout(() => {
+      saveTimerRef.current = null;
+      queueLlmSave(saveEdits);
+    }, 300);
+    saveTimerRef.current = { timer, save: saveEdits };
+  };
+  useEffect(() => {
+    return () => {
+      const scheduled = saveTimerRef.current;
+      if (!scheduled) return;
+      clearTimeout(scheduled.timer);
+      saveTimerRef.current = null;
+      queueLlmSave(scheduled.save);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -199,27 +189,6 @@ export const LLMSettings: React.FC = () => {
     };
   }, [applyView]);
 
-  const pendingSaveRef = useRef<(() => Promise<void>) | null>(null);
-
-  useEffect(() => {
-    if (isLocked) {
-      pendingSaveRef.current = null;
-      return;
-    }
-    pendingSaveRef.current = handleSaveAll;
-    const t = setTimeout(() => {
-      queueLlmSave(handleSaveAll);
-      pendingSaveRef.current = null;
-    }, 300);
-    return () => clearTimeout(t);
-  }, [providers, models, activeModelId, selection, useStreaming, isLocked, handleSaveAll]);
-  useEffect(() => {
-    return () => {
-      const save = pendingSaveRef.current;
-      if (save) queueLlmSave(save);
-    };
-  }, []);
-
   const handleAddProvider = () => {
     setEditingProviderId(null);
     setProviderModalOpen(true);
@@ -238,27 +207,21 @@ export const LLMSettings: React.FC = () => {
   const handleSaveProvider = ({ apiKey, ...provider }: ProviderConfig) => {
     const typedKey = apiKey && provider.type !== 'openai-oauth' ? apiKey : undefined;
     const typedRevision = typedKey === undefined ? undefined : pendingKeys.stage(provider.id, typedKey);
-    setProviders(prev => {
-      const existing = prev.findIndex(p => p.id === provider.id);
-      const current = existing >= 0 ? prev[existing] : undefined;
-      const keepsKey = !!current && sameKeyDestination(current, provider);
-      const saved: ProviderConfig = { ...provider, apiKeyConfigured: keepsKey && !!current.apiKeyConfigured };
-      if (apiKey !== undefined && typedKey === undefined) saved.apiKey = apiKey;
-      const keyRevision = typedRevision ?? (keepsKey ? current.keyRevision : undefined);
-      if (keyRevision === undefined) {
-        // Idempotent, so a repeated updater call is harmless.
-        pendingKeys.discard(provider.id);
-        delete saved.keyRevision;
-      } else {
-        saved.keyRevision = keyRevision;
-      }
-      if (existing >= 0) {
-        const updated = [...prev];
-        updated[existing] = saved;
-        return updated;
-      }
-      return [...prev, saved];
-    });
+    const current = shownRef.current.providers.find((p) => p.id === provider.id);
+    const keepsKey = !!current && sameKeyDestination(current, provider);
+    const saved: ProviderConfig = { ...provider, apiKeyConfigured: keepsKey && !!current.apiKeyConfigured };
+    if (apiKey !== undefined && typedKey === undefined) saved.apiKey = apiKey;
+    const keyRevision = typedRevision ?? (keepsKey ? current.keyRevision : undefined);
+    if (keyRevision === undefined) {
+      pendingKeys.discard(provider.id);
+      delete saved.keyRevision;
+    } else {
+      saved.keyRevision = keyRevision;
+    }
+    editsRef.current.providers.change(saved);
+    setProviders((prev) =>
+      prev.some((p) => p.id === saved.id) ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved]);
+    scheduleSave();
   };
 
   const handleDeleteProvider = async (id: string) => {
@@ -280,8 +243,7 @@ export const LLMSettings: React.FC = () => {
     }
 
     pendingKeys.discard(id);
-    // Finishing an OAuth sign-in stores a new provider before the first save of this screen.
-    storedRef.current?.providers.expectStored(id);
+    editsRef.current.removeProvider(id);
     setProviders(prev => prev.filter(p => p.id !== id));
     setModels(prev => {
       const remaining = prev.filter(m => m.providerId !== id);
@@ -290,6 +252,7 @@ export const LLMSettings: React.FC = () => {
       }
       return remaining;
     });
+    scheduleSave();
   };
 
   const handleAddModel = () => {
@@ -303,6 +266,8 @@ export const LLMSettings: React.FC = () => {
   };
 
   const handleSaveModel = (model: ModelConfig) => {
+    editsRef.current.models.change(model);
+    scheduleSave();
     setModels(prev => {
       const existing = prev.findIndex(m => m.id === model.id);
       if (existing >= 0) {
@@ -325,6 +290,8 @@ export const LLMSettings: React.FC = () => {
     });
     if (!confirmed) return;
 
+    editsRef.current.models.remove(id);
+    scheduleSave();
     setModels(prev => prev.filter(m => m.id !== id));
 
     if (activeModelId === id) {
@@ -339,8 +306,15 @@ export const LLMSettings: React.FC = () => {
       return;
     }
 
-    setSelection({ id });
+    editsRef.current.activeModelId = id;
+    scheduleSave();
     setActiveModelId(id);
+  };
+
+  const handleToggleStreaming = () => {
+    editsRef.current.useStreaming = !useStreaming;
+    scheduleSave();
+    setUseStreaming(!useStreaming);
   };
 
   return (
@@ -433,7 +407,7 @@ export const LLMSettings: React.FC = () => {
             aria-checked={useStreaming}
             aria-labelledby="llm-streaming-heading"
             disabled={isLocked}
-            onClick={() => setUseStreaming(!useStreaming)}
+            onClick={handleToggleStreaming}
             className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${
               useStreaming ? 'bg-blue-500' : isDark ? 'bg-slate-600' : 'bg-slate-300'
             }`}

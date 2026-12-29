@@ -485,9 +485,9 @@ time; current entries stay unchanged. The conversion does nothing while `config.
 database stays available. Until the conversion runs, a `llm_providers` save over an unreadable stored value
 is refused, and a `llm_models` save keeps the stored legacy entries, also those it sends back without `providerId`.
 
-The LLM settings screen saves only the values that differ from those it last loaded or saved (`llm/storedList.ts`). After a
-save it shows the returned view, which includes the changes of another app instance, unless the user made a later edit or has a
-form open. Its autosaves run one at a time, and a save
+The LLM settings screen records each edit of the user (`llm/pendingEdits.ts`) and saves only those. A save takes the
+recorded edits, and a failed save puts them back below the later ones. After a save the screen shows the returned view, which
+includes the changes of another app instance, unless the user made a later edit or has a form open. Its autosaves run one at a time, and a save
 requested meanwhile replaces the waiting one. All mounts of the screen share this queue (`llm/saveQueue.ts`), and
 the screen loads the settings only when no save runs or waits. The screen holds a typed key only until a save
 stores it (`llm/pendingKeys.ts`); the provider list and queued saves carry a revision number instead of the key. A failed provider save shows a localized message.

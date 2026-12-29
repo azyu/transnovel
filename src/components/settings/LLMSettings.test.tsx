@@ -1361,6 +1361,82 @@ describe('LLMSettings', () => {
       expect(stored.llm_models).not.toContain('m-new');
     });
 
+    it('does not delete what the view of a running save added when an older save waits', async () => {
+      await open();
+      await renameProvider();
+      await advance(300);
+      stored.llm_providers = JSON.stringify([
+        ...storedProviders(),
+        { id: 'p-other', type: 'gemini', name: 'Other', baseUrl: '', apiKeyConfigured: true },
+      ]);
+      // Back to the first value, so the screen shows what the running save sent.
+      await toggleStreaming();
+      await toggleStreaming();
+      await advance(300);
+      await settle(providerSaves[0]);
+      await advance(300);
+      for (const save of providerSaves) await settle(save);
+
+      // A deletion followed by an addition would restore the entry without its key.
+      expect(providerSaves.flatMap(({ removedIds }) => removedIds)).toEqual([]);
+      expect(storedProviders().map(({ id }) => id)).toEqual(['p-old', 'p-other']);
+      expect(container.textContent).toContain('Other');
+    });
+
+    it('sends a selection once when another edit waits behind its save', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await clickModel('m-2');
+      await advance(300);
+      await toggleStreaming();
+      await advance(300);
+      await settle(providerSaves[0]);
+      expect(lastChanges()).toEqual({ useStreaming: false });
+      // The view of the last save is shown, also after a save that ended behind a later edit.
+      stored.active_model_id = 'm-1';
+      await toggleStreaming();
+      await advance(300);
+      expect(container.textContent).toContain('Renamed');
+      expect(lastChanges()).toEqual({ useStreaming: true });
+      expect(stored.active_model_id).toBe('m-1');
+    });
+
+    it('deletes a model that the user deleted before its provider, after a failed save', async () => {
+      seedModels();
+      await open();
+      await renameProvider();
+      await deleteProvider('m-2');
+      await advance(300);
+      await settle(providerSaves[0], 'fail');
+      // Another app instance moves the model.
+      stored.llm_models = stored.llm_models.replace('"id":"m-2","name":"m-2","providerId":"p-old"', '"id":"m-2","name":"m-2","providerId":"p-b"');
+      await deleteProvider('Renamed');
+      await advance(300);
+      await settle(providerSaves[1]);
+      expect(stored.llm_models).toBe('[]');
+    });
+
+    it('sends the edits of a failed save again, below the later edits', async () => {
+      seedModels();
+      await open();
+      await renameProvider('First');
+      await clickModel('m-2');
+      await saveModel('m-3', 'p-b');
+      await advance(300);
+      await renameProvider('Second');
+      await deleteProvider('Bee');
+      await settle(providerSaves[0], 'fail');
+      await advance(300);
+      expect(lastChanges()).toEqual({
+        providers: { changed: [expect.objectContaining({ id: 'p-old', name: 'Second' })], removedIds: ['p-b'] },
+        models: { changed: [], removedIds: ['m-3'] },
+        activeModelId: 'm-2',
+      });
+      await settle(providerSaves[1]);
+      expect(stored.active_model_id).toBe('m-2');
+    });
+
     it('keeps an edit made while a save runs', async () => {
       await open();
       await renameProvider();
