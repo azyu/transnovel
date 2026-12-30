@@ -402,14 +402,11 @@ describe('LLMSettings', () => {
         ...originalSettings.llm,
         title: 'LLM title sentinel',
         description: 'LLM description sentinel',
-        loadFailed: (detail: string, configYamlGuidance: boolean) =>
-          `LLM load sentinel ${configYamlGuidance ? 'yaml ' : ''}${detail}`,
         managed: {
           title: 'Managed title sentinel',
           currentFile: (path: string) => `Managed path sentinel: ${path}`,
           lockedDescription: 'Managed locked sentinel',
         },
-        lockedByError: 'Locked by error sentinel',
         providers: {
           title: 'Providers title sentinel',
           add: 'Add provider sentinel',
@@ -1592,6 +1589,72 @@ describe('LLMSettings', () => {
       const shown = providers.find(({ id }) => id === 'p-new')!;
       expect(shown).toMatchObject({ name: 'New name', apiKeyConfigured: true });
       expect(shown).not.toHaveProperty('keyRevision');
+    });
+
+    const failLoad = (reason: string) => invokeMock.mockImplementationOnce((command: string) => {
+      expect(command).toBe('get_settings');
+      return Promise.reject(reason);
+    });
+    const alertText = () => container.querySelector('[role="alert"]')?.textContent;
+    const loadAgainButton = () => Array.from(container.querySelectorAll('button'))
+      .find((button) => button.textContent?.includes(messages.settings.load.retry));
+    const loadAgain = async () => {
+      await act(async () => loadAgainButton()!.click());
+      await advance(0);
+    };
+    const streamingSwitch = () => container.querySelector('button[role="switch"]');
+
+    it('stays locked after a failed load until a retry succeeds', async () => {
+      failLoad('config.yaml 파싱 실패');
+      await open();
+      expect(alertText()).toContain(messages.settings.llm.loadFailed(true));
+      expect(alertText()).toContain('config.yaml 파싱 실패');
+      expect(streamingSwitch()).toBeDisabled();
+
+      failLoad('database is locked');
+      await loadAgain();
+      expect(alertText()).toContain(messages.settings.llm.loadFailed(false));
+      expect(alertText()).toContain('database is locked');
+      expect(streamingSwitch()).toBeDisabled();
+
+      await loadAgain();
+      expect(alertText()).toBeUndefined();
+      expect(streamingSwitch()).not.toBeDisabled();
+      await toggleStreaming();
+      await advance(300);
+      expect(stored.use_streaming).toBe('false');
+      expect(autosaveStatus()).toBe('saved');
+    });
+
+    it('starts no second load while a retry runs', async () => {
+      failLoad('database is locked');
+      await open();
+      let finish!: () => void;
+      invokeMock.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(toSettings(stored)); }));
+      await loadAgain();
+      const calls = invokeMock.mock.calls.length;
+      expect(loadAgainButton()).toBeDisabled();
+      await loadAgain();
+      expect(invokeMock.mock.calls).toHaveLength(calls);
+      await act(async () => finish());
+      expect(streamingSwitch()).not.toBeDisabled();
+    });
+
+    it('shows the unsaved edits again after a load retry', async () => {
+      await open();
+      await renameProvider();
+      await advance(300);
+      await settle(providerSaves[0], 'fail');
+      await close();
+      failLoad('database is locked');
+      await open();
+      await loadAgain();
+
+      expect(container.textContent).toContain('Renamed');
+      expect(autosaveStatus()).toBe('failed');
+      await clickSaveAgain();
+      await settle(providerSaves[1]);
+      expect(storedProviders().map(({ name }) => name)).toEqual(['Renamed']);
     });
 
     it('shows unsaved deletions and selections again after the screen reopens', async () => {

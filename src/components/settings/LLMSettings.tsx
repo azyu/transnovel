@@ -16,6 +16,7 @@ import { sameKeyDestination, type ModelConfig, type ProviderConfig } from './llm
 import { getMessages } from '../../i18n';
 import { useAutosaveStore } from '../../stores/autosaveStore';
 import { AutosaveStatus } from './AutosaveStatus';
+import { LoadFailure } from './LoadFailure';
 import { useSettingsMessages } from './useSettingsMessages';
 
 /** Marks the providers whose key a successful save stored as configured, unless edited since. */
@@ -63,10 +64,8 @@ export const LLMSettings: React.FC = () => {
   const llmMessages = settingsMessages.llm;
 
   const [isLoaded, setIsLoaded] = useState(false);
-  const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null);
-  const loadError = loadErrorDetail === null
-    ? null
-    : llmMessages.loadFailed(loadErrorDetail, /config\.yaml/i.test(loadErrorDetail));
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [loadError, setLoadError] = useState<{ attempt: number; detail: string } | null>(null);
 
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelConfig[]>([]);
@@ -186,7 +185,7 @@ export const LLMSettings: React.FC = () => {
         if (!active) return;
         const settings = await invoke<SettingsView>('get_settings');
         if (!active) return;
-        setLoadErrorDetail(null);
+        setLoadError(null);
 
         const view = readView(settings);
         const resetRevision = getResetRevision(settings);
@@ -200,14 +199,14 @@ export const LLMSettings: React.FC = () => {
         if (!active) return;
         console.error('Failed to load settings:', error);
         const detail = error instanceof Error ? error.message : String(error);
-        setLoadErrorDetail(detail);
+        setLoadError({ attempt: loadAttempt, detail });
       }
     };
     loadSettings();
     return () => {
       active = false;
     };
-  }, [applyView, setAutosaveStatus]);
+  }, [applyView, setAutosaveStatus, loadAttempt]);
 
   const showHeldView = () => {
     const view = heldViewRef.current;
@@ -376,14 +375,12 @@ export const LLMSettings: React.FC = () => {
       )}
 
       {loadError && (
-        <div
-          className={`rounded-xl border px-4 py-3 text-sm ${
-            isDark ? 'border-rose-500/30 bg-rose-500/10 text-rose-200' : 'border-rose-300 bg-rose-50 text-rose-900'
-          }`}
-        >
-          <p className="font-medium">{loadError}</p>
-          <p className="mt-1">{llmMessages.lockedByError}</p>
-        </div>
+        <LoadFailure
+          title={llmMessages.loadFailed(/config\.yaml/i.test(loadError.detail))}
+          detail={loadError.detail}
+          isRetrying={loadError.attempt !== loadAttempt}
+          onRetry={() => setLoadAttempt((attempt) => attempt + 1)}
+        />
       )}
 
       <div className={`p-6 rounded-xl border ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>

@@ -495,7 +495,10 @@ stores it (`llm/pendingKeys.ts`); the provider list and queued saves carry a rev
 
 The translation and view screens record edits by setting key (`settingsDraft.ts`). An edit leaves the draft only after
 `set_setting` stored that value. A screen writes nothing before the user edits a value. The controls stay locked until the
-load succeeds (`useSettingsLoad.ts`). After a failed load, the screen shows the error with a retry button (`LoadFailure.tsx`).
+load succeeds (`useSettingsLoad.ts`).
+
+After a failed load, the LLM, translation and view screens stay locked and show the error with a retry button
+(`LoadFailure.tsx`).
 
 The LLM, translation and view screens show their save state (`autosaveStore.ts`, `AutosaveStatus.tsx`): `dirty`, `saving`,
 `saved` or `failed`. A failed save shows an error toast. The unsaved edits, including a typed API key, stay in memory outside
