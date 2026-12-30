@@ -16,6 +16,12 @@ export const settingsMessages = {
     retry: '다시 저장',
     failedToast: '설정을 저장하지 못했습니다. 설정 화면에서 다시 저장할 수 있습니다.',
   },
+  load: {
+    translationFailed: '번역 설정을 불러오지 못했습니다.',
+    viewFailed: '보기 설정을 불러오지 못했습니다.',
+    locked: '저장된 설정을 덮어쓰지 않도록, 다시 불러올 때까지 이 화면의 설정을 바꿀 수 없습니다.',
+    retry: '다시 불러오기',
+  },
   about: {
     title: '정보',
     description: '애플리케이션 정보',

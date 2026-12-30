@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useConfirmation } from '../../hooks/useConfirmation';
 import { Button } from '../common/Button';
 import { Input } from '../common/Input';
@@ -6,7 +6,9 @@ import { NumberStepper } from '../common/NumberStepper';
 import { Toggle } from '../common/Toggle';
 import { useUIStore } from '../../stores/uiStore';
 import { AutosaveStatus } from './AutosaveStatus';
-import { viewDraft } from './settingsDraft';
+import { LoadFailure } from './LoadFailure';
+import { viewDraft, type SettingEntry } from './settingsDraft';
+import { useSettingsLoad } from './useSettingsLoad';
 import { useSettingsMessages } from './useSettingsMessages';
 
 type DisplayLayout = 'sideBySide' | 'stacked';
@@ -68,44 +70,20 @@ export const ViewSettings: React.FC = () => {
     { name: settingsMessages.view.presets.amoled, text: '#e5e5e5', bg: '#000000' },
   ];
 
-
-  /** For handlers that end after a later render. */
-  const isLoadedRef = useRef(false);
-  /** A change made before the load ended. A stored config replaces it on the screen. */
-  const earlyEditsRef = useRef(new Map<string, string>());
-
-  useEffect(() => {
-    let active = true;
-    const loadSettings = async () => {
-      try {
-        const settings = await viewDraft.load(earlyEditsRef.current);
-        if (!active) return;
-        const viewConfig = settings.find(s => s.key === 'view_config');
-        if (viewConfig) {
-          setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(viewConfig.value) });
-        }
-      } catch (error) {
-        console.error('Failed to load view settings:', error);
-        if (!active) return;
-        const unsaved = viewDraft.unsaved('view_config');
-        if (unsaved) setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(unsaved) });
-        else earlyEditsRef.current.forEach((value, key) => viewDraft.edit(key, value));
-      } finally {
-        if (active) isLoadedRef.current = true;
-      }
-    };
-    loadSettings();
-    return () => {
-      active = false;
-    };
+  const showSettings = useCallback((settings: SettingEntry[]) => {
+    const stored = settings.find((s) => s.key === 'view_config')?.value;
+    if (stored === undefined) return;
+    try {
+      setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(stored) });
+    } catch (error) {
+      // The defaults stay on the screen, so the user can replace the unreadable value.
+      console.error('Failed to read the stored view settings:', error);
+    }
   }, []);
-
-  useEffect(() => () => viewDraft.flush(), []);
+  const { isLoaded, error, isRetrying, retry, edit } = useSettingsLoad(viewDraft, showSettings);
 
   const changeConfig = (next: ViewConfig) => {
-    setConfig(next);
-    if (isLoadedRef.current) viewDraft.edit('view_config', JSON.stringify(next));
-    else earlyEditsRef.current.set('view_config', JSON.stringify(next));
+    if (edit('view_config', JSON.stringify(next))) setConfig(next);
   };
 
   const handleReset = async () => {
@@ -137,7 +115,19 @@ export const ViewSettings: React.FC = () => {
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{settingsMessages.view.description}</p>
       </div>
 
-      <div className={`p-6 rounded-xl border space-y-6 ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
+      {error !== null && (
+        <LoadFailure
+          title={settingsMessages.load.viewFailed}
+          detail={error}
+          isRetrying={isRetrying}
+          onRetry={retry}
+        />
+      )}
+
+      <fieldset
+        disabled={!isLoaded}
+        className={`min-w-0 p-6 rounded-xl border space-y-6 disabled:opacity-50 disabled:pointer-events-none ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}
+      >
         <div>
           <h3 className={`text-sm font-medium mb-3 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>{settingsMessages.view.previewTitle}</h3>
           <div
@@ -376,7 +366,7 @@ export const ViewSettings: React.FC = () => {
             {settingsMessages.view.reset}
           </Button>
         </div>
-      </div>
+      </fieldset>
     </div>
   );
 };

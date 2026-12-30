@@ -32,34 +32,14 @@ export class SettingsDraft {
     this.onStored = onStored;
   }
 
-  /**
-   * Reads the stored settings with the unsaved edits on top. Drops edits made before a Reset All.
-   *
-   * `early` holds the edits that the screen collects while the read runs. An early edit of a setting
-   * without a value is saved, also when the screen closed before the read ended.
-   */
-  async load(early: ReadonlyMap<string, string>): Promise<SettingEntry[]> {
+  /** Reads the stored settings with the unsaved edits on top. Drops edits made before a Reset All. */
+  async load(): Promise<SettingEntry[]> {
     // A save can end while the read runs, after the read took the older value.
     const editsBefore = new Map(this.edits);
     const load = ++this.lastLoad;
-    let settings: SettingEntry[];
-    try {
-      settings = await invoke<SettingEntry[]>('get_settings');
-    } catch (error) {
-      // The screen now shows defaults. They belong to no known revision.
-      if (load === this.lastLoad && this.edits.size === 0) this.revision = undefined;
-      throw error;
-    }
+    const settings = await invoke<SettingEntry[]>('get_settings');
     // A load of a closed screen can end after the load of the reopened one.
     if (load !== this.lastLoad) return settings;
-    const loaded = this.merge(settings, editsBefore);
-    for (const [key, value] of early) {
-      if (!loaded.some((setting) => setting.key === key)) this.edit(key, value);
-    }
-    return loaded;
-  }
-
-  private merge(settings: SettingEntry[], editsBefore: Map<string, string>): SettingEntry[] {
     const revision = getResetRevision(settings);
     if (revision !== this.revision) {
       this.discard();
@@ -72,11 +52,6 @@ export class SettingsDraft {
       ...settings.filter(({ key }) => !unsaved.has(key)),
       ...[...unsaved].map(([key, value]) => ({ key, value })),
     ];
-  }
-
-  /** The unsaved value of a setting, for a screen whose load failed. */
-  unsaved(key: string): string | undefined {
-    return this.edits.get(key);
   }
 
   /** Records an edit and saves it when no other edit follows within the delay. */
