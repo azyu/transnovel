@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useId, useState } from 'react';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { Button } from '../common/Button';
 import { Toggle } from '../common/Toggle';
@@ -6,11 +6,12 @@ import { useUIStore } from '../../stores/uiStore';
 import { useTranslationStore } from '../../stores/translationStore';
 import { getResetRevision } from '../../utils/resetAllGate';
 import { AutosaveStatus } from './AutosaveStatus';
-import { translationDraft } from './settingsDraft';
+import { LoadFailure } from './LoadFailure';
+import { translationDraft, type SettingEntry } from './settingsDraft';
+import { useSettingsLoad } from './useSettingsLoad';
 import { useSettingsMessages } from './useSettingsMessages';
 
 export const TranslationSettings: React.FC = () => {
-  const [isLoaded, setIsLoaded] = useState(false);
   const [resetRevision, setResetRevision] = useState<string>();
   const [systemPrompt, setSystemPrompt] = useState('');
   const [translationNote, setTranslationNote] = useState('');
@@ -27,58 +28,19 @@ export const TranslationSettings: React.FC = () => {
   const settingsMessages = useSettingsMessages();
   const translationMessages = settingsMessages.translation;
 
-  /** For handlers that end after a later render. */
-  const isLoadedRef = useRef(false);
-  /** Edits made before the load ended. A stored value replaces them on the screen. */
-  const earlyEditsRef = useRef(new Map<string, string>());
-
-  useEffect(() => {
-    let active = true;
-    const loadSettings = async () => {
-      try {
-        const settings = await translationDraft.load(earlyEditsRef.current);
-        if (!active) return;
-        setResetRevision(getResetRevision(settings));
-        const promptSetting = settings.find(s => s.key === 'system_prompt');
-        const noteSetting = settings.find(s => s.key === 'translation_note');
-        const subSetting = settings.find(s => s.key === 'substitutions');
-        const autoProperNounDictionarySetting = settings.find(
-          s => s.key === 'auto_proper_noun_dictionary_enabled',
-        );
-
-        if (promptSetting) setSystemPrompt(promptSetting.value);
-        if (noteSetting) setTranslationNote(noteSetting.value);
-        if (subSetting) setSubstitutions(subSetting.value);
-        if (autoProperNounDictionarySetting) {
-          setAutoProperNounDictionaryEnabled(autoProperNounDictionarySetting.value !== 'false');
-        }
-        setStoredPrefetchEnabled(
-          settings.find(s => s.key === 'prefetch_next_chapter_enabled')?.value === 'true',
-        );
-
-        isLoadedRef.current = true;
-        setIsLoaded(true);
-      } catch (error) {
-        console.error('Failed to load settings:', error);
-
-      }
-    };
-    loadSettings();
-    return () => {
-      active = false;
-    };
+  const showSettings = useCallback((settings: SettingEntry[]) => {
+    const stored = (key: string) => settings.find((s) => s.key === key)?.value;
+    setResetRevision(getResetRevision(settings));
+    setSystemPrompt(stored('system_prompt') ?? '');
+    setTranslationNote(stored('translation_note') ?? '');
+    setSubstitutions(stored('substitutions') ?? '');
+    setAutoProperNounDictionaryEnabled(stored('auto_proper_noun_dictionary_enabled') !== 'false');
+    setStoredPrefetchEnabled(stored('prefetch_next_chapter_enabled') === 'true');
   }, []);
+  const { isLoaded, error, isRetrying, retry, edit } = useSettingsLoad(translationDraft, showSettings);
 
-  useEffect(() => () => translationDraft.flush(), []);
-
-  // A screen whose load failed shows defaults, which must not replace the stored values.
-  const record = (key: string, value: string) => {
-    if (isLoadedRef.current) translationDraft.edit(key, value);
-    else earlyEditsRef.current.set(key, value);
-  };
   const changeSystemPrompt = (value: string) => {
-    setSystemPrompt(value);
-    record('system_prompt', value);
+    if (edit('system_prompt', value)) setSystemPrompt(value);
   };
 
   const handleResetPrompt = async () => {
@@ -108,7 +70,19 @@ export const TranslationSettings: React.FC = () => {
         <p className={`text-sm mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{translationMessages.description}</p>
       </div>
 
-      <div className={`p-6 rounded-xl border space-y-4 ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
+      {error !== null && (
+        <LoadFailure
+          title={settingsMessages.load.translationFailed}
+          detail={error}
+          isRetrying={isRetrying}
+          onRetry={retry}
+        />
+      )}
+
+      <fieldset
+        disabled={!isLoaded}
+        className={`min-w-0 p-6 rounded-xl border space-y-4 disabled:opacity-50 disabled:pointer-events-none ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}
+      >
         <div>
           <label htmlFor={systemPromptId} className={`block text-sm font-medium mb-2 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
             {translationMessages.systemPromptLabel}
@@ -140,8 +114,9 @@ export const TranslationSettings: React.FC = () => {
               label={translationMessages.autoProperNounToggleLabel}
               checked={autoProperNounDictionaryEnabled}
               onChange={(enabled) => {
-                setAutoProperNounDictionaryEnabled(enabled);
-                record('auto_proper_noun_dictionary_enabled', enabled ? 'true' : 'false');
+                if (edit('auto_proper_noun_dictionary_enabled', enabled ? 'true' : 'false')) {
+                  setAutoProperNounDictionaryEnabled(enabled);
+                }
               }}
             />
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -156,8 +131,9 @@ export const TranslationSettings: React.FC = () => {
               label={translationMessages.prefetchNextChapterToggleLabel}
               checked={prefetchChoice ?? storedPrefetchEnabled}
               // Saved at once, not with the debounced fields: a prefetch costs money.
-              onChange={(enabled) => void choosePrefetch(enabled, resetRevision)}
-              disabled={!isLoaded}
+              onChange={(enabled) => {
+                if (isLoaded) void choosePrefetch(enabled, resetRevision);
+              }}
             />
             <p className={`text-xs ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
               {translationMessages.prefetchNextChapterToggleDescription}
@@ -185,8 +161,7 @@ export const TranslationSettings: React.FC = () => {
             id={translationNoteId}
             value={translationNote}
             onChange={(e) => {
-              setTranslationNote(e.target.value);
-              record('translation_note', e.target.value);
+              if (edit('translation_note', e.target.value)) setTranslationNote(e.target.value);
             }}
             rows={4}
             className={textareaClass}
@@ -203,8 +178,7 @@ export const TranslationSettings: React.FC = () => {
             id={substitutionsId}
             value={substitutions}
             onChange={(e) => {
-              setSubstitutions(e.target.value);
-              record('substitutions', e.target.value);
+              if (edit('substitutions', e.target.value)) setSubstitutions(e.target.value);
             }}
             rows={6}
             className={textareaClass}
@@ -215,7 +189,7 @@ export const TranslationSettings: React.FC = () => {
             <code className="text-blue-400">{translationMessages.substitutionsFormat}</code>
           </p>
         </div>
-      </div>
+      </fieldset>
     </div>
   );
 };

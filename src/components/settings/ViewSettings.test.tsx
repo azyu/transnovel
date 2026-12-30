@@ -51,7 +51,7 @@ describe('ViewSettings', () => {
     vi.useRealTimers();
   });
 
-  it('saves changes even if initial settings load fails', async () => {
+  it('saves no change when the initial settings load fails', async () => {
     const originalSettings = originalSettingsMessages as typeof messages.settings;
     (messages as { settings: unknown }).settings = {
       ...originalSettings,
@@ -91,6 +91,6 @@ describe('ViewSettings', () => {
     });
 
     const saveCalls = invokeMock.mock.calls.filter(([command]) => command === 'set_setting');
-    expect(saveCalls.length).toBeGreaterThan(0);
+    expect(saveCalls).toEqual([]);
   });
 });

@@ -19,6 +19,12 @@ export const settingsMessages = {
     retry: 'Save again',
     failedToast: 'The settings could not be saved. You can save them again in Settings.',
   },
+  load: {
+    translationFailed: 'The translation settings could not be loaded.',
+    viewFailed: 'The view settings could not be loaded.',
+    locked: 'To protect your stored settings, you cannot change this screen until they load.',
+    retry: 'Load again',
+  },
   about: {
     title: 'About',
     description: 'Application information',

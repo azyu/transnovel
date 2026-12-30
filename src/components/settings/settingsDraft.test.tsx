@@ -2,7 +2,6 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { ask } from '@tauri-apps/plugin-dialog';
 import { messages } from '../../i18n';
 import { useAutosaveStore } from '../../stores/autosaveStore';
 import { useUIStore } from '../../stores/uiStore';
@@ -218,59 +217,75 @@ describe('autosave of the translation and view settings', () => {
     };
   };
 
-  it('saves an edit made during the load when nothing is stored for it', async () => {
-    delete stored.translation_note;
-    const finishLoad = await openLoading();
-    await type(PROMPT, 'early');
-    await type(NOTE, 'early note');
-    await finishLoad();
+  const controls = () => Array.from(container.querySelectorAll('fieldset :is(input, textarea, button)'));
+  const locked = () => controls().map((control) => control.matches(':disabled'));
+  const loadAgainButton = () => Array.from(container.querySelectorAll('button'))
+    .find((button) => button.textContent === messages.settings.load.retry);
+  const screens = [
+    { name: 'translation', screen: <TranslationSettings />, failed: messages.settings.load.translationFailed },
+    { name: 'view', screen: <ViewSettings />, failed: messages.settings.load.viewFailed },
+  ];
 
-    // The stored prompt replaces the early one on the screen.
-    expect(field(PROMPT).value).toBe('stored prompt');
-    expect(field(NOTE).value).toBe('early note');
-    expect(stored).toMatchObject({ system_prompt: 'stored prompt', translation_note: 'early note' });
-  });
-
-  it.each([undefined, new Error('load failed')])(
-    'saves a view change made during a load without a stored view (error: %s)',
-    async (error) => {
-      const finishLoad = await openLoading(<ViewSettings />);
-      await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
-      await finishLoad(error);
-      expect(JSON.parse(saves()[0].value)).toMatchObject({ showOriginal: false });
-    },
-  );
-
-  it('saves an edit made during the load when the screen closes before the load ends', async () => {
-    delete stored.translation_note;
-    const finishLoad = await openLoading();
-    await type(PROMPT, 'early');
-    await type(NOTE, 'early note');
-    await act(async () => root.unmount());
-    await finishLoad();
-    expect(stored).toMatchObject({ system_prompt: 'stored prompt', translation_note: 'early note' });
-  });
-
-  it('saves a view change made during the load when the screen closes before the load ends', async () => {
-    const finishLoad = await openLoading(<ViewSettings />);
+  it.each(screens)('locks every $name control until the load ends', async ({ screen }) => {
+    const finishLoad = await openLoading(screen);
+    expect(locked().length).toBeGreaterThan(5);
+    expect(locked()).not.toContain(false);
     await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
-    await act(async () => root.unmount());
     await finishLoad();
-    expect(JSON.parse(stored.view_config)).toMatchObject({ showOriginal: false });
+
+    expect(container.querySelector('fieldset')!.disabled).toBe(false);
+    expect(container.querySelector('[role="switch"]')!.getAttribute('aria-checked')).toBe('true');
+    expect(saves()).toEqual([]);
   });
 
-  it('sends no known revision for a view change made after a failed load', async () => {
-    stored.view_config = JSON.stringify({ fontSize: '30' });
-    await open(<ViewSettings />);
+  it.each(screens)('keeps the $name controls locked after a failed load until a retry succeeds', async ({ screen, failed }) => {
+    const finishLoad = await openLoading(screen);
+    await finishLoad(new Error('db locked'));
+    expect(locked()).not.toContain(false);
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain(failed);
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain('db locked');
+
+    // A second failure keeps the retry.
+    invokeMock.mockRejectedValueOnce('still locked');
+    await act(async () => loadAgainButton()!.click());
+    await advance(0);
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain('still locked');
+    expect(locked()).not.toContain(false);
+
+    await act(async () => loadAgainButton()!.click());
+    await advance(0);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelector('fieldset')!.disabled).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    await advance(500);
+    expect(saves()).toHaveLength(1);
+    expect(saves()[0].resetRevision).toBe('1');
+    expect(status()).toBe('saved');
+  });
+
+  it('shows the stored values with the unsaved edit after a load retry', async () => {
+    failing.add('system_prompt');
+    await open();
+    await type(PROMPT, 'edited');
     await act(async () => root.unmount());
-    const finishLoad = await openLoading(<ViewSettings />);
-    await finishLoad(new Error('load failed'));
+    await advance(0);
+    const finishLoad = await openLoading();
+    await finishLoad(new Error('db locked'));
+    await act(async () => loadAgainButton()!.click());
+    await advance(0);
+
+    expect(field(PROMPT).value).toBe('edited');
+    expect(field(NOTE).value).toBe('stored note');
+    expect(status()).toBe('failed');
+  });
+
+  it('opens the view settings with defaults when the stored view is not readable', async () => {
+    stored.view_config = '{broken';
+    await open(<ViewSettings />);
+    expect(container.querySelector('fieldset')!.disabled).toBe(false);
     await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     await advance(300);
-
-    // The backend refuses it when a revision exists, so the defaults do not replace the stored view.
-    expect(saves()).toHaveLength(1);
-    expect(saves()[0].resetRevision).toBeUndefined();
+    expect(JSON.parse(stored.view_config)).toMatchObject({ fontFamily: 'Pretendard', showOriginal: false });
   });
 
   it.each(['fulfilled', 'rejected'])(
@@ -296,48 +311,6 @@ describe('autosave of the translation and view settings', () => {
       expect(status()).toBe('saved');
     },
   );
-
-  it('saves a prompt reset that was confirmed after the load ended', async () => {
-    let confirm!: (value: boolean) => void;
-    vi.mocked(ask).mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }));
-    const finishLoad = await openLoading();
-    await act(async () => {
-      Array.from(container.querySelectorAll('button'))
-        .find((button) => button.textContent === messages.settings.translation.resetPrompt)!.click();
-    });
-    await finishLoad();
-    await act(async () => confirm(true));
-    await advance(500);
-    expect(stored.system_prompt).toBe(messages.settings.translation.defaultSystemPrompt);
-  });
-
-  it('shows an unsaved view again when the load of the reopened screen fails', async () => {
-    failing.add('view_config');
-    stored.view_config = JSON.stringify({ fontFamily: 'Stored font' });
-    await open(<ViewSettings />);
-    const toggle = (index: number) => container.querySelectorAll<HTMLButtonElement>('[role="switch"]')[index];
-    await act(async () => toggle(0).click());
-    await advance(300);
-    await act(async () => root.unmount());
-    const finishLoad = await openLoading(<ViewSettings />);
-    await finishLoad(new Error('load failed'));
-    failing.clear();
-    await act(async () => toggle(1).click());
-    await advance(300);
-
-    expect(JSON.parse(stored.view_config)).toMatchObject({
-      fontFamily: 'Stored font', showOriginal: false, forceDialogueBreak: true,
-    });
-  });
-
-  it('shows the toggle as it is saved when it changed during the load', async () => {
-    const finishLoad = await openLoading();
-    const toggle = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    await act(async () => toggle().click());
-    await finishLoad();
-    expect(stored.auto_proper_noun_dictionary_enabled).toBe('false');
-    expect(toggle().getAttribute('aria-checked')).toBe('false');
-  });
 
   it('ignores a load of the closed screen that ends after the load of the reopened one', async () => {
     const older = Object.entries(stored).map(([key, value]) => ({ key, value }));
