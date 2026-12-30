@@ -244,14 +244,13 @@ Example:
   llm: {
     title: 'LLM settings',
     description: 'Register the AI providers and models used for translation.',
-    loadFailed: (detail: string, configYamlGuidance: boolean) =>
-      `Failed to load LLM settings.${configYamlGuidance ? ' Check your config.yaml format.' : ''}${detail ? ` (${detail})` : ''}`,
+    loadFailed: (configYamlGuidance: boolean) =>
+      `Failed to load LLM settings.${configYamlGuidance ? ' Check your config.yaml format.' : ''}`,
     managed: {
       title: 'This LLM configuration is managed by config.yaml.',
       currentFile: (path: string) => `Current file: ${path}`,
       lockedDescription: 'You cannot edit providers, models, or streaming settings on this screen.',
     },
-    lockedByError: 'LLM settings stay locked until this issue is resolved.',
     providers: {
       title: 'AI providers',
       add: '+ Add',

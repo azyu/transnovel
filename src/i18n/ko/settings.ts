@@ -241,14 +241,13 @@ export const settingsMessages = {
   llm: {
     title: 'LLM 설정',
     description: '번역에 사용할 AI 서비스 제공자와 모델을 등록합니다.',
-    loadFailed: (detail: string, configYamlGuidance: boolean) =>
-      `LLM 설정을 불러오지 못했습니다.${configYamlGuidance ? ' config.yaml 형식을 확인하세요.' : ''}${detail ? ` (${detail})` : ''}`,
+    loadFailed: (configYamlGuidance: boolean) =>
+      `LLM 설정을 불러오지 못했습니다.${configYamlGuidance ? ' config.yaml 형식을 확인하세요.' : ''}`,
     managed: {
       title: 'config.yaml이 이 LLM 설정을 관리하고 있습니다.',
       currentFile: (path: string) => `현재 적용 중인 파일: ${path}`,
       lockedDescription: '이 화면에서는 제공자, 모델, 스트리밍 설정을 수정할 수 없습니다.',
     },
-    lockedByError: '이 문제가 해결되기 전까지 LLM 설정은 잠긴 상태로 유지됩니다.',
     providers: {
       title: 'AI 서비스 제공자',
       add: '+ 추가',
