@@ -1579,8 +1579,6 @@ mod tests {
             .await
             .expect("clear syosetu cache");
 
-
-
         assert_eq!(count_rows(&pool, "translation_cache", "shared-id").await, 1);
         let remaining_completed: i64 = sqlx::query(
             "SELECT COUNT(*) AS count
@@ -2515,6 +2513,70 @@ mod tests {
             changes.models = list;
         }
         save_llm_changes(pool, &changes, None, None).await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn desktop_release_concurrent_saves_survive_a_failed_read() {
+        let (first, path) = setup_two_connection_pool().await;
+        let second = crate::db::open_test_database(&format!("sqlite:{}", path.display())).await;
+        let edit = |id: &str| {
+            let mut changes = LlmChanges::default();
+            changes.providers.changed.push(serde_json::json!({
+                "id": id, "name": id, "type": "gemini", "apiKey": format!("fake-{id}")
+            }));
+            changes
+        };
+        let a = edit("alpha");
+        let b = edit("beta");
+
+        // Hold both saves at the database until each pool has lent out its writer.
+        let lock = first.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let release = async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while first.size() < 2 || first.num_idle() != 0 || second.num_idle() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both writers must be in flight");
+            lock.commit().await.unwrap();
+        };
+        let (left, right, ()) = tokio::join!(
+            save_llm_changes(&first, &a, None, None),
+            save_llm_changes(&second, &b, None, None),
+            release,
+        );
+        let left = view_providers(&left.unwrap());
+        let right = view_providers(&right.unwrap());
+        assert_eq!(by_id(&left, "alpha")["apiKeyConfigured"], true);
+        assert_eq!(by_id(&right, "beta")["apiKeyConfigured"], true);
+        let mut counts = [left.len(), right.len()];
+        counts.sort();
+        assert_eq!(counts, [1, 2]);
+
+        // Fail the read immediately while the other instance holds an exclusive lock.
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&second)
+            .await
+            .unwrap();
+        let lock = first.begin_with("BEGIN EXCLUSIVE").await.unwrap();
+        let failure = frontend_settings_with_pool(&second, None)
+            .await
+            .unwrap_err();
+        assert!(failure.contains("locked"), "{failure}");
+        lock.commit().await.unwrap();
+
+        let view = view_providers(&frontend_settings_with_pool(&second, None).await.unwrap());
+        let stored = stored_providers(&first).await;
+        assert_eq!(view.len(), 2);
+        for id in ["alpha", "beta"] {
+            assert_eq!(by_id(&stored, id)["apiKey"], format!("fake-{id}"));
+            assert_eq!(by_id(&view, id)["apiKeyConfigured"], true);
+            assert!(by_id(&view, id).get("apiKey").is_none());
+        }
+        first.close().await;
+        second.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
